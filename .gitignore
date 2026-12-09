@@ -1,0 +1,32 @@
+# Dependencies & build artifacts
+node_modules/
+npm-debug.log*
+
+# Runtime SQLite state, traces, worktrees & plugin data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+plugin_data/
+worktrees/
+.subagent-worktrees/
+strata-models.json
+
+# Local environment & private overrides
+.env
+.env.*
+!.env.example
+mcp_config.local.json
+*.local.json
+
+# Logs & temp files
+*.log
+tmp/
+temp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

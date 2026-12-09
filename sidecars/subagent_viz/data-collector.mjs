@@ -1,0 +1,2276 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { readAppServerRateLimits, runDoctor } from '../../scripts/codex-app-client.mjs';
+import {
+  inspectWorktreeChanges,
+  integrateDetachedWorktree,
+  removeDetachedWorktree,
+} from '../../scripts/git-worktree.mjs';
+import { normalizeCwdKey } from '../../scripts/local-path-guard.mjs';
+import {
+  probeStrataHealth,
+  resolveStrataConfig,
+  startStrataServer,
+  stopStrataServer,
+} from '../../scripts/local-strata.mjs';
+import { createQuotaCache } from '../../scripts/quota-cache.mjs';
+import {
+  evaluateSubscriptionStatus,
+  inferChannelFromModelId,
+  resolveRoutingConfig,
+} from '../../scripts/routing-policy.mjs';
+import { MAX_TRACE_EVENTS, createStateStore, isOwnerAlive } from '../../scripts/state-store.mjs';
+import { resolvePriceMultiplier } from '../../scripts/workflow-guards.mjs';
+import { createTranslator } from './translator.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..', '..');
+
+const CODEX_TOOLS = new Set([
+  'subagent_delegate',
+  'subagent_direct',
+  'subagent_batch',
+  'subagent_review',
+  'subagent_wait',
+  'subagent_sessions',
+  'subagent_trace',
+  'subagent_worktree_integrate',
+  'subagent_worktree_cleanup',
+  'codex_delegate',
+  'codex_review',
+  'codex_wait',
+  'codex_sessions',
+  'codex_trace',
+  'codex_worktree_cleanup',
+]);
+
+function safeJsonParse(raw, fallback = null) {
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function unwrapArgValue(val) {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    const parsed = safeJsonParse(trimmed, undefined);
+    if (parsed !== undefined) return parsed;
+  }
+  return val;
+}
+
+function readJsonSafe(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return fallback;
+  }
+}
+
+const OPENAI_PRICING_PER_1M = {
+  'gpt-6.2-sol': { input: 2.0, cached: 0.1, output: 10.0 },
+  'gpt-6.1-sol': { input: 2.0, cached: 0.1, output: 10.0 },
+  'gpt-6.2-astra': { input: 8.0, cached: 0.4, output: 40.0 },
+  'gpt-6-astra': { input: 10.0, cached: 1.0, output: 50.0 },
+  'gpt-6.1-terra': { input: 0.5, cached: 0.025, output: 2.5 },
+  'gpt-6-luna': { input: 0.1, cached: 0.01, output: 0.5 },
+  'gpt-5.4': { input: 2.5, cached: 0.25, output: 15.0 },
+  'gpt-5.3-codex': { input: 1.75, cached: 0.175, output: 14.0 },
+  'gpt-5.2-codex': { input: 1.75, cached: 0.175, output: 14.0 },
+  'gpt-5.2': { input: 1.75, cached: 0.18, output: 14.0 },
+  'gpt-5': { input: 1.25, cached: 0.125, output: 10.0 },
+  'gpt-5-mini': { input: 0.25, cached: 0.025, output: 2.0 },
+  'gpt-4.1': { input: 2.0, cached: 0.5, output: 8.0 },
+  'gpt-4o': { input: 2.5, cached: 1.25, output: 10.0 },
+};
+
+const MODEL_ALIASES = {
+  sol: 'gpt-6.2-sol',
+  '6.2-sol': 'gpt-6.2-sol',
+  astra: 'gpt-6.2-astra',
+  '6.2-astra': 'gpt-6.2-astra',
+  terra: 'gpt-6.1-terra',
+  '6.1-terra': 'gpt-6.1-terra',
+  luna: 'gpt-6-luna',
+  '6-luna': 'gpt-6-luna',
+};
+
+export const MAX_INTERACTION_TEXT_CHARS = 16000;
+
+const TERMINAL_ACTION_LABELS = {
+  completed: '执行完成回传',
+  timed_out: '任务超时',
+  cancelled: '任务已取消',
+  interrupted: '任务中断',
+  failed: '执行异常',
+};
+
+function classifyTerminalAction(status, ok, errorText) {
+  if (ok === true || status === 'completed') return 'completed';
+  if (status === 'timed_out' || /timed?\s*out|超时/i.test(String(errorText || status || ''))) return 'timed_out';
+  if (status === 'cancelled' || status === 'aborted') return 'cancelled';
+  if (status === 'interrupted') return 'interrupted';
+  return 'failed';
+}
+
+function boundInteractionText(text, maxChars = MAX_INTERACTION_TEXT_CHARS) {
+  if (typeof text !== 'string') return '';
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n…（超出 ${maxChars} 字符展示上限，已截断）`;
+}
+
+function resolveModelPricing(modelId) {
+  const clean = String(modelId || 'gpt-6.2-sol')
+    .trim()
+    .toLowerCase()
+    .replace(/^(my-codex|codex|openai)\//, '');
+  const mapped = MODEL_ALIASES[clean] || clean;
+  if (OPENAI_PRICING_PER_1M[mapped]) {
+    return { key: mapped, ...OPENAI_PRICING_PER_1M[mapped], isFallback: false };
+  }
+  const prefixMatch = Object.keys(OPENAI_PRICING_PER_1M)
+    .sort((a, b) => b.length - a.length)
+    .find((k) => mapped.startsWith(k));
+  if (prefixMatch) {
+    return { key: prefixMatch, ...OPENAI_PRICING_PER_1M[prefixMatch], isFallback: false };
+  }
+  return { key: 'gpt-6.2-sol', ...OPENAI_PRICING_PER_1M['gpt-6.2-sol'], isFallback: true };
+}
+
+function computeJobCost(tokenUsage, modelId, multiplier, route = null) {
+  if (!tokenUsage) return null;
+  const effectiveRoute = route || inferChannelFromModelId(modelId);
+  if (effectiveRoute === 'local') {
+    return {
+      rateModel: String(modelId || 'qwen4-35b-a3b-compact'),
+      route: 'local',
+      rates: { input: 0, cached: 0, output: 0 },
+      isFallbackRate: false,
+      multiplier: 0,
+      uncachedCostUsd: 0,
+      cachedCostUsd: 0,
+      outputCostUsd: 0,
+      officialUsd: 0,
+      actualUsd: 0,
+      cacheSavedUsd: 0,
+    };
+  }
+  const rates = resolveModelPricing(modelId);
+  const isSubscription = effectiveRoute === 'subscription';
+  const effectiveMultiplier = isSubscription ? 0 : multiplier;
+  const uncached = Number(tokenUsage.uncachedInputTokens || 0);
+  const cached = Number(tokenUsage.cachedInputTokens || 0);
+  const output = Number(tokenUsage.outputTokens || 0);
+
+  const uncachedOfficial = (uncached / 1_000_000) * rates.input;
+  const cachedOfficial = (cached / 1_000_000) * rates.cached;
+  const outputOfficial = (output / 1_000_000) * rates.output;
+  const officialUsd = uncachedOfficial + cachedOfficial + outputOfficial;
+  const actualUsd = officialUsd * effectiveMultiplier;
+  const cacheSavedUsd = (cached / 1_000_000) * Math.max(0, rates.input - rates.cached) * effectiveMultiplier;
+
+  return {
+    rateModel: rates.key,
+    route: effectiveRoute,
+    rates: { input: rates.input, cached: rates.cached, output: rates.output },
+    isFallbackRate: rates.isFallback,
+    multiplier: effectiveMultiplier,
+    uncachedCostUsd: uncachedOfficial * effectiveMultiplier,
+    cachedCostUsd: cachedOfficial * effectiveMultiplier,
+    outputCostUsd: outputOfficial * effectiveMultiplier,
+    officialUsd,
+    actualUsd,
+    cacheSavedUsd,
+  };
+}
+
+export function resolvePluginPaths(env = process.env) {
+  const home = os.homedir();
+  let appDataRoot = path.join(home, '.gemini', 'antigravity');
+  let sidecarDataDir = null;
+
+  if (env.ANTIGRAVITY_EXECUTABLE_DATA_DIR) {
+    const raw = path.resolve(env.ANTIGRAVITY_EXECUTABLE_DATA_DIR);
+    sidecarDataDir = raw;
+    // Sidecar receives <appData>/sidecar_data/<plugin>/<sidecar>/data
+    let cursor = raw;
+    while (cursor !== path.dirname(cursor)) {
+      if (path.basename(cursor) === 'sidecar_data') {
+        appDataRoot = path.dirname(cursor);
+        break;
+      }
+      cursor = path.dirname(cursor);
+    }
+  }
+
+  const codexDataDir = env.SUBAGENT_HUB_DATA_DIR
+    ? path.resolve(env.SUBAGENT_HUB_DATA_DIR)
+    : env.CODEX_SUBAGENT_DATA_DIR
+      ? path.resolve(env.CODEX_SUBAGENT_DATA_DIR)
+      : path.join(appDataRoot, 'plugin_data', 'subagent-hub');
+
+  const settingsFile = sidecarDataDir
+    ? path.join(sidecarDataDir, 'settings.json')
+    : path.join(codexDataDir, 'codex_viz_settings.json');
+
+  const translationCacheFile = sidecarDataDir
+    ? path.join(sidecarDataDir, 'translation-cache.json')
+    : path.join(codexDataDir, 'codex_viz_translations.json');
+
+  const brainDir = path.join(appDataRoot, 'brain');
+  const codexHomeDir = env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : path.join(home, '.codex');
+
+  return { appDataRoot, codexDataDir, settingsFile, translationCacheFile, brainDir, codexHomeDir };
+}
+
+function shortModelName(model) {
+  if (!model) return 'gpt-6.2-sol';
+  return String(model).replace(/^my-codex\//, '');
+}
+
+function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function parseJsonFromStepContent(content) {
+  if (typeof content !== 'string') return null;
+  const idx = content.indexOf('{');
+  if (idx === -1) return null;
+  return safeJsonParse(content.slice(idx), null);
+}
+
+const isDelegateTool = (n) => n === 'subagent_delegate' || n === 'codex_delegate';
+const isDirectTool = (n) => n === 'subagent_direct';
+const isReviewTool = (n) => n === 'subagent_review' || n === 'codex_review';
+const isDispatchTool = (n) => isDelegateTool(n) || isDirectTool(n) || isReviewTool(n);
+const isWaitTool = (n) => n === 'subagent_wait' || n === 'codex_wait';
+const isWorktreeCleanupTool = (n) =>
+  n === 'subagent_worktree_cleanup' || n === 'codex_worktree_cleanup' || n === 'subagent_worktree_integrate';
+
+function parseCompletedHeaderFromStepContent(content) {
+  if (typeof content !== 'string') return null;
+  const modelMatch = content.match(
+    /\[Model:\s*([^|\]]+?)(?:\s*\|\s*Mode:\s*([^|\]]+?))?\s*\|\s*Reasoning:\s*([^|\]]+?)(?:\s*\|\s*Sandbox:\s*([^|\]]+?))?\s*\|\s*Duration:\s*([\d.]+)s(?:\s*\|\s*Exit:\s*(-?\d+))?/i
+  );
+  if (!modelMatch) return null;
+
+  const headerLineEnd = content.indexOf('\n', modelMatch.index);
+  const headerLine =
+    headerLineEnd === -1 ? content.slice(modelMatch.index) : content.slice(modelMatch.index, headerLineEnd);
+  const jobMatch = headerLine.match(/\|\s*Job:\s*([A-Za-z0-9._:-]+)/i);
+  const threadMatch = headerLine.match(/\|\s*Thread:\s*([A-Za-z0-9._:-]+)/i);
+  const sessionMatch = headerLine.match(/\|\s*Session:\s*([^|\]]+)/i);
+
+  const routeMatch = content.match(/\[Route:\s*([^\s|\]]+)/i);
+  const routeRaw = routeMatch ? routeMatch[1].trim().toLowerCase() : null;
+  const parsedRoute =
+    routeRaw === 'local-direct' || routeRaw === 'local-agent' || routeRaw === 'local'
+      ? 'local'
+      : routeRaw === 'subscription'
+      ? 'subscription'
+      : routeRaw === 'relay'
+      ? 'relay'
+      : null;
+
+  const tokensMatch = content.match(
+    /\[Tokens:\s*input=(\d+),\s*(?:uncached=(\d+),\s*)?cached=(\d+)[^,]*,\s*output=(\d+)(?:,\s*reasoning=(\d+)[^|\]]*)?(?:\s*\|\s*Context:\s*(\d+)\/(\d+))?/i
+  );
+
+  const mode = modelMatch[2] ? modelMatch[2].trim().toLowerCase() : null;
+  const exitCode = modelMatch[6] !== undefined ? Number(modelMatch[6]) : 0;
+  const durationMs = Math.round(Number(modelMatch[5]) * 1000);
+  const bodyIdx = content.indexOf('\n\n', modelMatch.index);
+  const summaryText = bodyIdx !== -1 ? content.slice(bodyIdx + 2).trim() : '';
+
+  return {
+    jobId: jobMatch ? jobMatch[1].trim() : null,
+    threadId: threadMatch ? threadMatch[1].trim() : null,
+    sessionKey: sessionMatch ? sessionMatch[1].trim() : null,
+    status: exitCode === 0 ? 'completed' : 'failed',
+    ok: exitCode === 0,
+    model: modelMatch[1].trim(),
+    mode,
+    route: parsedRoute,
+    reasoningEffort: modelMatch[3].trim(),
+    sandbox: modelMatch[4] ? modelMatch[4].trim() : (mode === 'direct' ? 'read-only' : null),
+    durationMs: Number.isFinite(durationMs) ? durationMs : null,
+    summary: boundInteractionText(summaryText),
+    tokenUsage: tokensMatch
+      ? normalizeUsage({
+          input_tokens: Number(tokensMatch[1]),
+          cached_input_tokens: Number(tokensMatch[3]),
+          output_tokens: Number(tokensMatch[4]),
+          reasoning_output_tokens: tokensMatch[5] ? Number(tokensMatch[5]) : 0,
+          context_used: tokensMatch[6] ? Number(tokensMatch[6]) : null,
+          context_window: tokensMatch[7] ? Number(tokensMatch[7]) : null,
+        })
+      : null,
+  };
+}
+
+function extractExitCode(traceEntry) {
+  if (!traceEntry || traceEntry.type !== 'cmd' || typeof traceEntry.text !== 'string') return null;
+  const m = traceEntry.text.match(/\[exit=(-?\d+)\]/);
+  return m ? Number(m[1]) : null;
+}
+
+function extractProcessSteps(trace = []) {
+  const steps = [];
+  const seenMessages = new Set();
+  const phasePrefix = /^(?:started|completed):\s*/;
+  const patchPrefix = /^(?:(?:started|completed|inProgress):\s*)+/;
+  for (const [index, entry] of trace.entries()) {
+    const { type, ts } = entry;
+    const raw = String(entry.text || '').trim();
+    if (!raw) continue;
+
+    switch (type) {
+      case 'think':
+      case 'commentary': {
+        const text = raw.replace(phasePrefix, '');
+        const key = `${type}:${text}`;
+        if (!text || /^(?:reasoning|think|commentary):(?:started|completed)$/.test(text) || seenMessages.has(key)) break;
+        seenMessages.add(key);
+        steps.push({ kind: type, text, ts });
+        break;
+      }
+      case 'cmd': {
+        if (!raw.startsWith('completed:')) break;
+        const text = raw.replace(phasePrefix, '').replace(/^\[(?:exit=-?\d+|[a-z_]+)\]\s*/i, '').replace(/^\$\s+/, '');
+        if (text) steps.push({ kind: 'cmd', text, exitCode: extractExitCode(entry), ts });
+        break;
+      }
+      case 'patch':
+      case 'diff': {
+        const text = raw.replace(patchPrefix, '');
+        if (!text) break;
+        if (raw.startsWith('started:') || raw === 'fileChange:started') {
+          const completedLater = trace.slice(index + 1).some((next) => {
+            if (next.type !== 'patch' && next.type !== 'diff') return false;
+            const nextText = String(next.text || '').trim();
+            return nextText.startsWith('completed:') &&
+              (text === 'file changes' || text === 'fileChange:started' || text === nextText.replace(patchPrefix, ''));
+          });
+          if (completedLater) break;
+        }
+        const previous = steps.at(-1);
+        if (previous?.kind !== 'patch' || previous.text !== text) steps.push({ kind: 'patch', text, ts });
+        break;
+      }
+      case 'steer':
+      case 'error':
+      case 'scope_violation':
+        steps.push({ kind: type, text: raw, ts });
+        break;
+    }
+  }
+  return steps;
+}
+
+function isTranslatableProcessStep(step) {
+  return step.kind === 'think' || step.kind === 'commentary';
+}
+
+function extractCodexCalls(step) {
+  const codexCalls = [];
+  if (!Array.isArray(step?.tool_calls)) return codexCalls;
+  step.tool_calls.forEach((tc, tcIdx) => {
+    const name = tc?.name;
+    if (name === 'call_mcp_tool') {
+      const serverName = unwrapArgValue(tc.args?.ServerName);
+      const toolName = unwrapArgValue(tc.args?.ToolName);
+      if (
+        CODEX_TOOLS.has(toolName) ||
+        (typeof serverName === 'string' && (serverName.includes('subagent-hub') || serverName.includes('codex-subagent')))
+      ) {
+        const parsedArgs = unwrapArgValue(tc.args?.Arguments);
+        const argsInvalid = tc.args?.Arguments !== undefined && !(parsedArgs && typeof parsedArgs === 'object');
+        codexCalls.push({
+          tcIdx,
+          toolName,
+          args: parsedArgs && typeof parsedArgs === 'object' ? parsedArgs : {},
+          argsInvalid,
+        });
+      }
+    } else if (CODEX_TOOLS.has(name)) {
+      const args = {};
+      if (tc.args && typeof tc.args === 'object') {
+        for (const [k, v] of Object.entries(tc.args)) args[k] = unwrapArgValue(v);
+      }
+      codexCalls.push({ tcIdx, toolName: name, args, argsInvalid: false });
+    }
+  });
+  return codexCalls;
+}
+
+export function extractParentFollowups(steps, afterIdx, { getFullStep, terminalAction, maxScanSteps = 80 } = {}) {
+  let ackEntry;
+  let acceptEntry;
+  const stopIdx = Math.min(steps.length, afterIdx + 1 + maxScanSteps);
+
+  for (let k = afterIdx + 1; k < stopIdx; k += 1) {
+    let { step } = steps[k];
+    const { lineIdx } = steps[k];
+    if (step.type === 'USER_INPUT') break;
+    if (step.type !== 'PLANNER_RESPONSE') continue;
+
+    if (Array.isArray(step.truncated_fields) && step.truncated_fields.includes('content')) {
+      step = getFullStep?.(lineIdx, step.step_index) ?? step;
+    }
+    const hasTools = Array.isArray(step.tool_calls) && step.tool_calls.length > 0;
+    const startsNewCodexTurn = hasTools && extractCodexCalls(step).some(
+      (call) =>
+        call.toolName === 'subagent_delegate' ||
+        call.toolName === 'subagent_direct' ||
+        call.toolName === 'subagent_review' ||
+        call.toolName === 'codex_delegate' ||
+        call.toolName === 'codex_review'
+    );
+    const content = typeof step.content === 'string' ? step.content.trim() : '';
+    if (content) {
+      const entry = { ts: step.created_at || null, content };
+      if (hasTools) {
+        ackEntry ??= entry;
+      } else {
+        acceptEntry = entry;
+      }
+    }
+    if (startsNewCodexTurn) break;
+  }
+
+  const [ackLabel, acceptLabel] =
+    terminalAction === 'completed' ? ['签收复核', '验收结论']
+      : terminalAction === 'timed_out' ? ['超时接管', '超时验收']
+      : ['异常排查', '异常结案'];
+  const followups = [];
+  if (ackEntry && ackEntry.content !== acceptEntry?.content) {
+    followups.push({ entry: ackEntry, action: 'parent_ack', label: ackLabel });
+  }
+  if (acceptEntry) {
+    followups.push({ entry: acceptEntry, action: 'parent_accept', label: acceptLabel });
+  }
+  return followups.map(({ entry, action, label }) => ({
+    ts: entry.ts,
+    role: 'parent',
+    action,
+    label,
+    text: boundInteractionText(entry.content),
+    meta: { terminalAction: terminalAction || 'completed', source: 'transcript_followup' },
+  }));
+}
+
+function isParentFollowup(interaction) {
+  return interaction.action === 'parent_ack' || interaction.action === 'parent_accept';
+}
+
+/**
+ * Incrementally parse Antigravity brain transcripts for subagent-hub tool interactions.
+ * - Uses byte-offset append reading on `transcript.jsonl` (only parses newly appended bytes).
+ * - Uses a lightweight byte-span index on `transcript_full.jsonl` so single truncated lines are
+ *   fetched via positioned `fs.readSync` without loading multi-megabyte full logs into V8 heap.
+ */
+function createTranscriptScanner(brainDir) {
+  const cache = new Map(); // filePath -> { mtimeMs, size, fullMtimeMs, fullSize, parsed }
+  const incrementalStepsCache = new Map(); // filePath -> { headHash, committedBytes, nextLineIdx, committedSteps }
+  const fullIndexCache = new Map(); // fullLogPath -> { headHash, scannedBytes, spans: Array<[offset, len]> }
+
+  function readHeadHash(fd, maxBytes) {
+    const len = Math.min(256, maxBytes);
+    if (len <= 0) return 'empty';
+    const buf = Buffer.allocUnsafe(len);
+    const n = fs.readSync(fd, buf, 0, len, 0);
+    return createHash('sha1').update(buf.subarray(0, n)).digest('hex');
+  }
+
+  function loadStepsIncremental(filePath) {
+    let fd;
+    try {
+      fd = fs.openSync(filePath, 'r');
+      const stat = fs.fstatSync(fd);
+      const size = stat.size;
+      const headHash = readHeadHash(fd, size);
+      let state = incrementalStepsCache.get(filePath);
+      if (!state || state.headHash !== headHash || size < state.committedBytes) {
+        state = { headHash, committedBytes: 0, nextLineIdx: 0, committedSteps: [] };
+      }
+      const unreadBytes = size - state.committedBytes;
+      let tailSteps = [];
+      if (unreadBytes > 0) {
+        const buf = Buffer.allocUnsafe(unreadBytes);
+        const bytesRead = fs.readSync(fd, buf, 0, unreadBytes, state.committedBytes);
+        const slice = buf.subarray(0, bytesRead);
+        const lastNl = slice.lastIndexOf(0x0a);
+        if (lastNl >= 0) {
+          const completeText = slice.subarray(0, lastNl).toString('utf8');
+          for (const rawLine of completeText.split(/\r?\n/)) {
+            const lineIdx = state.nextLineIdx++;
+            if (!rawLine.trim()) continue;
+            const obj = safeJsonParse(rawLine, null);
+            if (obj) state.committedSteps.push({ step: obj, lineIdx });
+          }
+          state.committedBytes += lastNl + 1;
+        }
+        const remSlice = lastNl >= 0 ? slice.subarray(lastNl + 1) : slice;
+        if (remSlice.length > 0) {
+          const remLine = remSlice.toString('utf8');
+          if (remLine.trim()) {
+            const obj = safeJsonParse(remLine, null);
+            if (obj) tailSteps = [{ step: obj, lineIdx: state.nextLineIdx }];
+          }
+        }
+      }
+      incrementalStepsCache.set(filePath, state);
+      return tailSteps.length > 0 ? [...state.committedSteps, ...tailSteps] : state.committedSteps;
+    } catch {
+      return [];
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+    }
+  }
+
+  function readSingleFullLine(fullLogPath, targetLineIdx, expectedStepIndex) {
+    if (!fs.existsSync(fullLogPath)) return null;
+    let fd;
+    try {
+      fd = fs.openSync(fullLogPath, 'r');
+      const size = fs.fstatSync(fd).size;
+      if (size <= 0) return null;
+      const headHash = readHeadHash(fd, size);
+      let idxState = fullIndexCache.get(fullLogPath);
+      if (!idxState || idxState.headHash !== headHash || size < idxState.scannedBytes) {
+        idxState = { headHash, scannedBytes: 0, lineStart: 0, spans: [] };
+      }
+      if (size > idxState.scannedBytes) {
+        const CHUNK = 65536;
+        const buf = Buffer.allocUnsafe(CHUNK);
+        let pos = idxState.scannedBytes;
+        while (pos < size) {
+          const n = fs.readSync(fd, buf, 0, Math.min(CHUNK, size - pos), pos);
+          if (n <= 0) break;
+          for (let k = 0; k < n; k += 1) {
+            if (buf[k] === 0x0a) {
+              const endOffset = pos + k;
+              idxState.spans.push([idxState.lineStart, Math.max(0, endOffset - idxState.lineStart)]);
+              idxState.lineStart = endOffset + 1;
+            }
+          }
+          pos += n;
+        }
+        idxState.scannedBytes = pos;
+        fullIndexCache.set(fullLogPath, idxState);
+      }
+
+      const allSpans =
+        idxState.lineStart < size
+          ? [...idxState.spans, [idxState.lineStart, size - idxState.lineStart]]
+          : idxState.spans;
+
+      const readSpanObj = (span) => {
+        const [offset, len] = span;
+        if (len <= 0) return null;
+        const lineBuf = Buffer.allocUnsafe(len);
+        const n = fs.readSync(fd, lineBuf, 0, len, offset);
+        const text = lineBuf.subarray(0, n).toString('utf8').trim();
+        return text ? safeJsonParse(text, null) : null;
+      };
+
+      if (targetLineIdx >= 0 && targetLineIdx < allSpans.length) {
+        const cand = readSpanObj(allSpans[targetLineIdx]);
+        if (cand && (expectedStepIndex === undefined || expectedStepIndex === null || cand.step_index === expectedStepIndex)) {
+          return cand;
+        }
+      }
+      if (expectedStepIndex !== undefined && expectedStepIndex !== null) {
+        for (let idx = 0; idx < allSpans.length; idx += 1) {
+          const parsed = readSpanObj(allSpans[idx]);
+          if (parsed && parsed.step_index === expectedStepIndex) return parsed;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+    }
+  }
+
+  function parseTranscriptFile(filePath, conversationId) {
+    const interactions = []; // raw tool invocations with matched results
+    const jobsById = new Map();
+    const steps = loadStepsIncremental(filePath);
+    if (steps.length === 0) return { interactions, jobsById };
+
+    const fullLogPath = path.join(path.dirname(filePath), 'transcript_full.jsonl');
+    const resolvedFullCache = new Map();
+    function getFullStep(lineIdx, stepIndex) {
+      const cacheKey = `${lineIdx}:${stepIndex ?? ''}`;
+      if (resolvedFullCache.has(cacheKey)) return resolvedFullCache.get(cacheKey);
+      const found = readSingleFullLine(fullLogPath, lineIdx, stepIndex);
+      resolvedFullCache.set(cacheKey, found);
+      return found;
+    }
+
+    // Track pending calls by step index to match following GENERIC responses
+    for (let i = 0; i < steps.length; i += 1) {
+      let { step } = steps[i];
+      const { lineIdx } = steps[i];
+      if (step.type !== 'PLANNER_RESPONSE' || !Array.isArray(step.tool_calls)) continue;
+
+      let codexCalls = extractCodexCalls(step);
+      if (codexCalls.length === 0) continue;
+
+      const truncatedToolCalls =
+        (Array.isArray(step.truncated_fields) && step.truncated_fields.includes('tool_calls')) ||
+        codexCalls.some((c) => c.argsInvalid);
+      if (truncatedToolCalls) {
+        const fullStep = getFullStep(lineIdx, step.step_index);
+        if (fullStep && Array.isArray(fullStep.tool_calls)) {
+          step = fullStep;
+          codexCalls = extractCodexCalls(fullStep);
+        }
+      }
+
+      // Match GENERIC response steps immediately following this PLANNER_RESPONSE
+      const totalCalls = step.tool_calls.length;
+      const responseEntries = [];
+      for (let j = i + 1; j < steps.length && responseEntries.length < totalCalls; j += 1) {
+        if (steps[j].step.type === 'GENERIC') responseEntries.push({ ...steps[j], stepIdx: j });
+        else if (steps[j].step.type === 'PLANNER_RESPONSE' || steps[j].step.type === 'USER_INPUT') break;
+      }
+
+      const lastMatchedCall = codexCalls.findLast((call) => responseEntries[call.tcIdx]);
+      const afterIdx = (responseEntries[lastMatchedCall?.tcIdx] || responseEntries.at(-1))?.stepIdx ?? i;
+
+      for (const call of codexCalls) {
+        const respEntry = responseEntries[call.tcIdx] || null;
+        let respStep = respEntry?.step || null;
+        if (
+          respStep &&
+          Array.isArray(respStep.truncated_fields) &&
+          (respStep.truncated_fields.includes('content') || respStep.truncated_fields.includes('error'))
+        ) {
+          const fullResp = getFullStep(respEntry.lineIdx, respStep.step_index);
+          if (fullResp) respStep = fullResp;
+        }
+        const respTextCombined = respStep
+          ? [respStep.content, respStep.error].filter((s) => typeof s === 'string' && s).join('\n')
+          : '';
+        const respJson = respStep ? parseJsonFromStepContent(respStep.content) : null;
+        const respCompleted = !respJson && respTextCombined ? parseCompletedHeaderFromStepContent(respTextCombined) : null;
+        const createdAt = step.created_at || null;
+        const completedAt = respStep?.created_at || null;
+
+        let jobId = respJson?.jobId || respCompleted?.jobId || call.args?.jobId || null;
+        if (!jobId && isDispatchTool(call.toolName) && respCompleted) {
+          jobId = `sync_${conversationId.slice(0, 8)}_${step.step_index}_${call.tcIdx}`;
+        }
+        const isUnknownJobError =
+          !respJson &&
+          !respCompleted &&
+          respStep?.status === 'ERROR' &&
+          typeof respStep?.error === 'string' &&
+          respStep.error.includes('Unknown or already claimed jobId');
+
+        const evt = {
+          conversationId,
+          toolName: call.toolName,
+          ts: createdAt,
+          completedAt,
+          args: call.args,
+          result: respJson || respCompleted,
+          rawResultText: respJson || respCompleted ? null : respStep?.content?.slice(0, 600) || null,
+          jobId,
+        };
+        interactions.push(evt);
+
+        if (jobId && !(isUnknownJobError && !jobsById.has(jobId))) {
+          let jobRec = jobsById.get(jobId);
+          if (!jobRec) {
+            jobRec = {
+              jobId,
+              conversationId,
+              kind: isReviewTool(call.toolName) ? 'review' : (isDirectTool(call.toolName) ? 'direct' : 'delegate'),
+              mode: isDirectTool(call.toolName) ? 'direct' : 'agent',
+              prompt: null,
+              model: isDirectTool(call.toolName) ? 'qwen4-35b-a3b-compact' : null,
+              route: isDirectTool(call.toolName) ? 'local' : null,
+              reasoningEffort: null,
+              sandbox: isDirectTool(call.toolName) ? 'read-only' : null,
+              cwd: null,
+              sessionKey: null,
+              threadId: null,
+              startedAt: createdAt,
+              finishedAt: null,
+              durationMs: null,
+              status: null,
+              ok: null,
+              tokenUsage: null,
+              diffStat: '',
+              changedFiles: [],
+              interactions: [],
+            };
+            jobsById.set(jobId, jobRec);
+          }
+
+          if (isDispatchTool(call.toolName)) {
+            jobRec.kind = isReviewTool(call.toolName) ? 'review' : (isDirectTool(call.toolName) ? 'direct' : 'delegate');
+            if (isDirectTool(call.toolName)) {
+              jobRec.mode = 'direct';
+              jobRec.route = 'local';
+            }
+            jobRec.prompt = call.args.prompt
+              ? boundInteractionText(String(call.args.prompt))
+              : isReviewTool(call.toolName)
+              ? '[Git Code Review]'
+              : null;
+            jobRec.model = call.args.model || respJson?.model || jobRec.model;
+            jobRec.reasoningEffort = call.args.reasoningEffort || jobRec.reasoningEffort || (isDirectTool(call.toolName) ? 'low' : 'high');
+            jobRec.sandbox = call.args.sandbox || respJson?.sandbox || jobRec.sandbox || (isDirectTool(call.toolName) ? 'read-only' : null);
+            jobRec.cwd = call.args.cwd || respJson?.cwd || jobRec.cwd;
+            jobRec.sessionKey = call.args.sessionKey || respJson?.sessionKey || jobRec.sessionKey;
+            jobRec.startedAt = jobRec.startedAt || createdAt;
+          }
+
+          if (respJson) {
+            if (respJson.threadId) jobRec.threadId = respJson.threadId;
+            if (respJson.model) jobRec.model = respJson.model;
+            if (respJson.route) jobRec.route = respJson.route;
+            if (respJson.routeReason) jobRec.routeReason = respJson.routeReason;
+            if (respJson.status) jobRec.status = respJson.status;
+            if (respJson.ok !== undefined) jobRec.ok = Boolean(respJson.ok);
+            if (respJson.durationMs) jobRec.durationMs = respJson.durationMs;
+            if (respJson.elapsedMs && !jobRec.durationMs) jobRec.durationMs = respJson.elapsedMs;
+            if (respJson.diffStat) jobRec.diffStat = respJson.diffStat;
+            if (Array.isArray(respJson.changedFiles)) jobRec.changedFiles = respJson.changedFiles;
+            if (respJson.status && respJson.status !== 'running') {
+              jobRec.finishedAt = completedAt || jobRec.finishedAt;
+            }
+            const usage = respJson.telemetry?.tokenUsage || respJson.tokenUsage;
+            if (usage && typeof usage === 'object') {
+              jobRec.tokenUsage = normalizeUsage(usage);
+            }
+          } else if (respCompleted) {
+            jobRec.model = respCompleted.model || jobRec.model;
+            if (respCompleted.mode) jobRec.mode = respCompleted.mode;
+            if (respCompleted.route) jobRec.route = respCompleted.route;
+            jobRec.reasoningEffort = respCompleted.reasoningEffort || jobRec.reasoningEffort;
+            jobRec.sandbox = respCompleted.sandbox || jobRec.sandbox;
+            if (respCompleted.threadId) jobRec.threadId = respCompleted.threadId;
+            if (respCompleted.sessionKey) jobRec.sessionKey = respCompleted.sessionKey;
+            jobRec.status = respCompleted.status;
+            jobRec.ok = respCompleted.ok;
+            if (respCompleted.durationMs !== null) jobRec.durationMs = respCompleted.durationMs;
+            jobRec.finishedAt = completedAt || jobRec.finishedAt;
+            if (respCompleted.tokenUsage) jobRec.tokenUsage = respCompleted.tokenUsage;
+          }
+
+          // Record readable parent <-> subagent interaction entry
+          if (isDispatchTool(call.toolName)) {
+            const dispatchLabel = isDirectTool(call.toolName)
+              ? '本地直连提问'
+              : isReviewTool(call.toolName)
+              ? '发起 Git 审查'
+              : call.args.action && call.args.action !== 'run'
+              ? `action=${call.args.action}`
+              : '派发任务';
+            jobRec.interactions.push({
+              ts: createdAt,
+              role: 'parent',
+              action: isReviewTool(call.toolName) ? 'review_dispatch' : 'dispatch',
+              label: dispatchLabel,
+              text: jobRec.prompt || '',
+              meta: {
+                model: jobRec.model,
+                effort: jobRec.reasoningEffort,
+                sandbox: jobRec.sandbox,
+                mode: jobRec.mode,
+              },
+            });
+          } else if (isWaitTool(call.toolName)) {
+            if (call.args.steer) {
+              jobRec.interactions.push({
+                ts: createdAt,
+                role: 'parent',
+                action: 'steer',
+                label: '中途纠偏 (steer)',
+                text: String(call.args.steer),
+              });
+            } else if (call.args.cancel) {
+              jobRec.interactions.push({
+                ts: createdAt,
+                role: 'parent',
+                action: 'cancel',
+                label: '中断任务 (cancel)',
+                text: '请求终止当前子代理轮次',
+              });
+            } else {
+              jobRec.interactions.push({
+                ts: createdAt,
+                role: 'parent',
+                action: 'wait',
+                label: `轮询等待 (${call.toolName})`,
+                text: respJson
+                  ? `阶段: ${respJson.telemetry?.phase || respJson.status || 'running'} · 已耗时 ${Math.round(
+                      (respJson.elapsedMs || respJson.durationMs || 0) / 1000
+                    )}s`
+                  : respCompleted
+                  ? `等待结束 · 总耗时 ${Math.round((respCompleted.durationMs || 0) / 1000)}s`
+                  : '等待任务更新',
+              });
+            }
+          } else if (isWorktreeCleanupTool(call.toolName)) {
+            jobRec.interactions.push({
+              ts: createdAt,
+              role: 'parent',
+              action: 'worktree',
+              label: '清理 Worktree',
+              text: `force=${Boolean(call.args.force)}`,
+            });
+          }
+
+          const terminalResp = respJson && respJson.status && respJson.status !== 'running' ? respJson : respCompleted;
+          if (terminalResp) {
+            const terminalStatus = terminalResp.status;
+            const errorText = terminalResp.error || terminalResp.message || respCompleted?.summary;
+            const action = classifyTerminalAction(terminalStatus, terminalResp.ok, errorText);
+            jobRec.error = terminalResp.error || null;
+            jobRec.interactions.push({
+              ts: completedAt || createdAt,
+              role: 'codex',
+              action,
+              terminalStatus,
+              label: TERMINAL_ACTION_LABELS[action],
+              text:
+                (typeof terminalResp.output === 'string' && boundInteractionText(terminalResp.output)) ||
+                (typeof terminalResp.summary === 'string' && boundInteractionText(terminalResp.summary)) ||
+                (typeof terminalResp.error === 'string' && terminalResp.error) ||
+                terminalResp.message ||
+                '',
+            });
+            if (!jobRec.interactions.some(isParentFollowup)) {
+              jobRec.interactions.push(...extractParentFollowups(steps, afterIdx, { getFullStep, terminalAction: action }));
+            }
+          }
+        }
+      }
+    }
+
+    return { interactions, jobsById };
+  }
+
+  function scanAll() {
+    const allJobs = new Map();
+    const convIds = new Set();
+
+    if (!fs.existsSync(brainDir)) return { transcriptJobs: allJobs, convIds: [] };
+
+    let dirs;
+    try {
+      dirs = fs.readdirSync(brainDir, { withFileTypes: true });
+    } catch {
+      return { transcriptJobs: allJobs, convIds: [] };
+    }
+
+    for (const dirent of dirs) {
+      if (!dirent.isDirectory()) continue;
+      const convId = dirent.name;
+      const logPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!fs.existsSync(logPath)) continue;
+
+      let stat;
+      try {
+        stat = fs.statSync(logPath);
+      } catch {
+        continue;
+      }
+
+      const fullLogPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript_full.jsonl');
+      let fullMtimeMs = 0;
+      let fullSize = 0;
+      try {
+        if (fs.existsSync(fullLogPath)) {
+          const fStat = fs.statSync(fullLogPath);
+          fullMtimeMs = fStat.mtimeMs;
+          fullSize = fStat.size;
+        }
+      } catch {}
+
+      const cached = cache.get(logPath);
+      let parsed;
+      if (
+        cached &&
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.size === stat.size &&
+        cached.fullMtimeMs === fullMtimeMs &&
+        cached.fullSize === fullSize
+      ) {
+        parsed = cached.parsed;
+      } else {
+        parsed = parseTranscriptFile(logPath, convId);
+        cache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, fullMtimeMs, fullSize, parsed });
+      }
+
+      if (parsed.jobsById.size > 0) {
+        convIds.add(convId);
+        for (const [jobId, rec] of parsed.jobsById) {
+          allJobs.set(jobId, rec);
+        }
+      }
+    }
+
+    return { transcriptJobs: allJobs, convIds: Array.from(convIds) };
+  }
+
+  return { scanAll };
+}
+
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const inputTokens = Number(raw.inputTokens ?? raw.input_tokens ?? 0) || 0;
+  const cachedInputTokens = Number(raw.cachedInputTokens ?? raw.cached_input_tokens ?? 0) || 0;
+  const outputTokens = Number(raw.outputTokens ?? raw.output_tokens ?? 0) || 0;
+  const reasoningOutputTokens = Number(raw.reasoningOutputTokens ?? raw.reasoning_output_tokens ?? 0) || 0;
+  const contextUsed = raw.contextUsed ?? raw.context_used ?? null;
+  const contextWindow = raw.contextWindow ?? raw.context_window ?? null;
+  const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
+  const cacheHitRatio = inputTokens > 0 ? Number((cachedInputTokens / inputTokens).toFixed(4)) : 0;
+  return {
+    inputTokens,
+    cachedInputTokens,
+    uncachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    contextUsed: typeof contextUsed === 'number' ? contextUsed : null,
+    contextWindow: typeof contextWindow === 'number' ? contextWindow : null,
+    cacheHitRatio,
+  };
+}
+
+/**
+ * Optionally enrich Codex thread metadata & tokens from ~/.codex/sqlite/state_5.sqlite + rollout files.
+ */
+function createCodexStoreReader(codexHomeDir) {
+  const rolloutCache = new Map();
+  const threadRowCache = new Map(); // threadId -> { row, cachedAt }
+  const THREAD_CACHE_TTL_MS = 15_000;
+
+  function lookupThreads(threadIds) {
+    const result = new Map();
+    if (!threadIds || threadIds.length === 0) return result;
+    const now = Date.now();
+    const missingIds = [];
+    for (const tid of threadIds) {
+      const hit = threadRowCache.get(tid);
+      if (hit && now - hit.cachedAt < THREAD_CACHE_TTL_MS) {
+        if (hit.row) result.set(tid, hit.row);
+      } else {
+        missingIds.push(tid);
+      }
+    }
+    if (missingIds.length === 0) return result;
+
+    const sqlitePath = path.join(codexHomeDir, 'sqlite', 'state_5.sqlite');
+    if (!fs.existsSync(sqlitePath)) return result;
+
+    let db;
+    try {
+      db = new DatabaseSync(sqlitePath, { readOnly: true });
+      const placeholders = missingIds.map(() => '?').join(',');
+      const rows = db
+        .prepare(
+          `SELECT id, rollout_path, tokens_used, model, title, first_user_message, reasoning_effort FROM threads WHERE id IN (${placeholders})`
+        )
+        .all(...missingIds);
+      const foundSet = new Set();
+      for (const row of rows) {
+        foundSet.add(row.id);
+        threadRowCache.set(row.id, { row, cachedAt: now });
+        result.set(row.id, row);
+      }
+      for (const tid of missingIds) {
+        if (!foundSet.has(tid)) threadRowCache.set(tid, { row: null, cachedAt: now });
+      }
+    } catch {
+      // Ignore busy/missing sqlite
+    } finally {
+      try {
+        db?.close();
+      } catch {}
+    }
+    return result;
+  }
+
+  function readRolloutSummary(rolloutPath) {
+    if (!rolloutPath || !fs.existsSync(rolloutPath)) return null;
+    let stat;
+    try {
+      stat = fs.statSync(rolloutPath);
+    } catch {
+      return null;
+    }
+    const cached = rolloutCache.get(rolloutPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.summary;
+    }
+
+    let tokenUsage = null;
+    let firstPrompt = null;
+    let finalAnswer = null;
+    try {
+      const lines = fs.readFileSync(rolloutPath, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const evt = safeJsonParse(line, null);
+        if (!evt) continue;
+        if (evt.type === 'token_usage_record' && evt.payload?.thread_token_usage) {
+          tokenUsage = normalizeUsage(evt.payload.thread_token_usage);
+        } else if (evt.type === 'event_msg' && evt.payload?.type === 'token_count' && evt.payload?.info?.total_token_usage) {
+          tokenUsage = normalizeUsage({
+            ...evt.payload.info.total_token_usage,
+            context_window: evt.payload.info.model_context_window,
+            context_used: evt.payload.info.last_token_usage?.input_tokens,
+          });
+        } else if (evt.type === 'response_item' && evt.payload?.type === 'message') {
+          if (evt.payload.role === 'user' && !firstPrompt) {
+            const txt = evt.payload.content?.map((c) => c.text || '').join('\n').trim();
+            if (txt) firstPrompt = txt.slice(0, 1000);
+          } else if (evt.payload.role === 'assistant') {
+            const txt = evt.payload.content?.map((c) => c.text || '').join('\n').trim();
+            if (txt) finalAnswer = txt.slice(0, 1200);
+          }
+        }
+      }
+    } catch {
+      return null;
+    }
+
+    const summary = { tokenUsage, firstPrompt, finalAnswer };
+    rolloutCache.set(rolloutPath, { mtimeMs: stat.mtimeMs, size: stat.size, summary });
+    return summary;
+  }
+
+  return { lookupThreads, readRolloutSummary };
+}
+
+function extractProjectName(cwd, originRepoRoot) {
+  const target = originRepoRoot || cwd;
+  if (!target || typeof target !== 'string') return '';
+  const parts = target.replace(/\\/g, '/').replace(/\/+$/, '').split('/').filter(Boolean);
+  return parts.pop() || '';
+}
+
+export function createCodexVizCollector(env = process.env) {
+  const paths = resolvePluginPaths(env);
+  const routingConfig = resolveRoutingConfig(env);
+  const defaultMultiplier = resolvePriceMultiplier(env);
+  const strataConfig = resolveStrataConfig(env);
+  const stateStore = createStateStore({ dataDir: paths.codexDataDir });
+  const transcriptScanner = createTranscriptScanner(paths.brainDir);
+  const codexStoreReader = createCodexStoreReader(paths.codexHomeDir);
+  const quotaCache = createQuotaCache({
+    dataDir: paths.codexDataDir,
+    fetcher: () => readAppServerRateLimits({ requestTimeoutMs: 12_000 }),
+  });
+  const translator = createTranslator({
+    cacheFile: paths.translationCacheFile,
+    gatewayUrl: env.MAGPIE_GATEWAY_URL || 'http://127.0.0.1:3425',
+    apiKey: env.MAGPIE_API_KEY || 'magpie',
+    // Passively probe if Local Qwen4 is ALREADY running & idle in the background; NEVER auto-start Qwen4 or contend with an active 1-slot local job!
+    probeLocalStrata: async () => {
+      if (stateStore.isRepoWriteLocked('strata:slot')) {
+        return { available: false, reason: 'slot_busy' };
+      }
+      const activeLocal = stateStore
+        .loadJobs()
+        .some((j) => j.status === 'running' && (j.route === 'local' || j.kind === 'direct') && isOwnerAlive(j.ownerPid, j.ownerInstanceId));
+      if (activeLocal) {
+        return { available: false, reason: 'slot_busy' };
+      }
+      return probeStrataHealth({ baseUrl: strataConfig.baseUrl, timeoutMs: 400 });
+    },
+    shouldPreferPlus() {
+      const q = quotaCache.getCached();
+      if (!q || q.available !== true) return true;
+      const subStatus = evaluateSubscriptionStatus(q, routingConfig);
+      if (!subStatus.isPlusActive) return false;
+      if (typeof q.primary?.remainingPercent === 'number' && q.primary.remainingPercent <= 5) return false;
+      if (typeof q.secondary?.remainingPercent === 'number' && q.secondary.remainingPercent <= 3) return false;
+      return true;
+    },
+  });
+
+  function sanitizeMultiplier(raw) {
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0 || num > 100) return defaultMultiplier;
+    return Number(num.toFixed(4));
+  }
+
+  function sanitizeTranslationView(raw) {
+    return raw === 'en' || raw === 'bilingual' || raw === 'zh' ? raw : 'zh';
+  }
+
+  function loadSettings() {
+    const raw = readJsonSafe(paths.settingsFile, {});
+    return {
+      multiplier: sanitizeMultiplier(raw?.multiplier ?? defaultMultiplier),
+      autoTranslate: raw?.autoTranslate === undefined ? true : Boolean(raw.autoTranslate),
+      translationView: sanitizeTranslationView(raw?.translationView),
+    };
+  }
+
+  function saveSettings(patch = {}) {
+    const current = loadSettings();
+    const next = {
+      ...current,
+      ...(patch.multiplier !== undefined ? { multiplier: sanitizeMultiplier(patch.multiplier) } : {}),
+      ...(patch.autoTranslate !== undefined ? { autoTranslate: Boolean(patch.autoTranslate) } : {}),
+      ...(patch.translationView !== undefined
+        ? { translationView: sanitizeTranslationView(patch.translationView) }
+        : {}),
+    };
+    fs.mkdirSync(path.dirname(paths.settingsFile), { recursive: true });
+    fs.writeFileSync(paths.settingsFile, JSON.stringify(next, null, 2), 'utf8');
+    return next;
+  }
+
+  function collect({ conversationId = '', scope = 'all' } = {}) {
+    const settings = loadSettings();
+    const multiplier = settings.multiplier;
+    const persistedJobs = stateStore.loadJobs();
+    const persistedSessions = stateStore.loadSessions();
+    const { transcriptJobs, convIds } = transcriptScanner.scanAll();
+
+    const mergedById = new Map();
+
+    // Seed from transcript history first
+    for (const [jobId, tJob] of transcriptJobs) {
+      mergedById.set(jobId, {
+        ...tJob,
+        // Transcript-only jobs not present in jobs.json cannot still be live running
+        status: tJob.status === 'running' ? 'archived' : tJob.status,
+        modelShort: shortModelName(tJob.model),
+        reasoningEffort: tJob.reasoningEffort || 'high',
+        trace: [],
+        source: 'transcript',
+      });
+    }
+
+    // Overlay authoritative live/persisted data from plugin_data/codex-subagent/jobs.json
+    if (Array.isArray(persistedJobs)) {
+      for (const pJob of persistedJobs) {
+        if (!pJob || !pJob.jobId) continue;
+        const existing = mergedById.get(pJob.jobId);
+        const trace = Array.isArray(pJob.trace)
+          ? pJob.trace.map((t) => ({
+              ts: t.ts,
+              type: t.type,
+              text: t.text,
+              exitCode: extractExitCode(t),
+            }))
+          : [];
+
+        let resolvedStatus = pJob.status || existing?.status || 'completed';
+        let resolvedOk = pJob.ok !== undefined ? Boolean(pJob.ok) : Boolean(existing?.ok);
+        let resolvedError = pJob.error || null;
+        if (resolvedStatus === 'running') {
+          const alive = isOwnerAlive(pJob.ownerPid, pJob.ownerInstanceId);
+          const ageMs = pJob.startedAt ? Date.now() - Date.parse(pJob.startedAt) : Infinity;
+          if ((pJob.ownerPid && !alive) || (!pJob.ownerPid && ageMs > 30 * 60 * 1000)) {
+            resolvedStatus = 'interrupted';
+            resolvedOk = false;
+            resolvedError = resolvedError || '所属 MCP 进程已退出，任务未正常结束';
+          }
+        }
+
+        const merged = {
+          jobId: pJob.jobId,
+          kind: pJob.kind || existing?.kind || 'delegate',
+          status: resolvedStatus,
+          ok: resolvedOk,
+          conversationId: pJob.conversationId || existing?.conversationId || null,
+          sessionKey: pJob.sessionKey || existing?.sessionKey || null,
+          threadId: pJob.threadId || existing?.threadId || null,
+          model: pJob.model || existing?.model || 'gpt-6.2-sol',
+          modelShort: shortModelName(pJob.model || existing?.model),
+          route: pJob.route || existing?.route || inferChannelFromModelId(pJob.model || existing?.model || 'gpt-6.2-sol'),
+          mode: pJob.mode || existing?.mode || (pJob.kind === 'direct' ? 'direct' : 'agent'),
+          routeReason: pJob.routeReason || existing?.routeReason || null,
+          routeEstimate: pJob.routeEstimate && typeof pJob.routeEstimate === 'object' ? pJob.routeEstimate : null,
+          quotaUsage: pJob.quotaUsage && typeof pJob.quotaUsage === 'object' ? pJob.quotaUsage : null,
+          reasoningEffort: pJob.reasoningEffort || existing?.reasoningEffort || 'high',
+          sandbox: pJob.sandbox || existing?.sandbox || 'read-only',
+          cwd: pJob.cwd || existing?.cwd || null,
+          project: extractProjectName(pJob.cwd || existing?.cwd, pJob.originRepoRoot),
+          worktreePath: pJob.worktreePath || existing?.worktreePath || null,
+          originRepoRoot: pJob.originRepoRoot || null,
+          startedAt: pJob.startedAt || existing?.startedAt || pJob.updatedAt,
+          updatedAt: pJob.updatedAt || pJob.finishedAt || pJob.startedAt,
+          finishedAt: pJob.finishedAt || existing?.finishedAt || null,
+          durationMs:
+            typeof pJob.durationMs === 'number'
+              ? pJob.durationMs
+              : existing?.durationMs ??
+                (pJob.status === 'running' && pJob.startedAt
+                  ? Math.max(0, Date.now() - Date.parse(pJob.startedAt))
+                  : null),
+          diffStat: pJob.diffStat || existing?.diffStat || '',
+          changedFiles:
+            Array.isArray(pJob.changedFiles) && pJob.changedFiles.length > 0
+              ? pJob.changedFiles
+              : existing?.changedFiles || [],
+          error: resolvedError,
+          scopeViolationsCount: Number(pJob.scopeViolationsTotal ?? pJob.scopeViolationsCount ?? 0),
+          prompt: existing?.prompt || null,
+          interactions: Array.isArray(existing?.interactions) ? existing.interactions.map((it) => ({ ...it })) : [],
+          tokenUsage: pJob.tokenUsage || existing?.tokenUsage || null,
+          liveThinkingSummary: pJob.liveThinkingSummary || null,
+          trace,
+          source: existing ? 'merged' : 'jobs.json',
+        };
+
+        // Backfill lifecycle interactions missing from the transcript.
+        if (merged.interactions.length === 0) {
+          merged.interactions.push({
+            ts: merged.startedAt,
+            role: 'parent',
+            action: merged.kind === 'review' ? 'review_dispatch' : 'dispatch',
+            label: merged.kind === 'review' ? '发起 Git 审查' : (merged.kind === 'direct' ? '本地直连快通道' : '派发子代理任务'),
+            text: merged.cwd ? `工作目录: ${merged.cwd}` : '通过 subagent-hub 调度执行',
+            meta: { model: merged.model, effort: merged.reasoningEffort, sandbox: merged.sandbox },
+          });
+        }
+        if (merged.status !== 'running' && !merged.interactions.some((it) => it.terminalStatus)) {
+          const terminalStatus = merged.status;
+          const action = classifyTerminalAction(terminalStatus, merged.ok, merged.error);
+          merged.interactions.push({
+            ts: merged.finishedAt || merged.updatedAt,
+            role: 'codex',
+            action,
+            terminalStatus,
+            label: TERMINAL_ACTION_LABELS[action],
+            text: merged.error || merged.diffStat || `耗时 ${Math.round((merged.durationMs || 0) / 1000)}s`,
+          });
+        }
+
+        mergedById.set(pJob.jobId, merged);
+      }
+    }
+
+    // Enrich missing tokenUsage / prompt from Codex sqlite + rollout jsonl
+    const allMerged = Array.from(mergedById.values());
+    const threadIds = [...new Set(allMerged.map((j) => j.threadId).filter(Boolean))];
+    const sqliteThreads = codexStoreReader.lookupThreads(threadIds);
+
+    for (const job of allMerged) {
+      if (!job.threadId) continue;
+      const tRow = sqliteThreads.get(job.threadId);
+      if (tRow) {
+        if (!job.prompt && tRow.first_user_message) {
+          job.prompt = boundInteractionText(String(tRow.first_user_message));
+        }
+        const rollout = codexStoreReader.readRolloutSummary(tRow.rollout_path);
+        if (rollout) {
+          if (!job.tokenUsage && rollout.tokenUsage) {
+            job.tokenUsage = rollout.tokenUsage;
+          }
+          if (!job.prompt && rollout.firstPrompt) {
+            job.prompt = boundInteractionText(String(rollout.firstPrompt));
+          }
+        } else if (!job.tokenUsage && typeof tRow.tokens_used === 'number' && tRow.tokens_used > 0) {
+          job.tokenUsage = normalizeUsage({ input_tokens: tRow.tokens_used });
+        }
+        if (job.prompt && Array.isArray(job.interactions)) {
+          const dispatchItem = job.interactions.find(
+            (it) => it.role === 'parent' && (it.action === 'dispatch' || it.action === 'review_dispatch') && !it.text
+          );
+          if (dispatchItem) dispatchItem.text = job.prompt;
+        }
+      }
+    }
+
+    // Filter by scope if requested & current conversation actually has jobs
+    const hasCurrentConvJobs = Boolean(
+      conversationId && allMerged.some((j) => j.conversationId === conversationId)
+    );
+    const effectiveScope = scope === 'current' && hasCurrentConvJobs ? 'current' : 'all';
+
+    let visibleJobs =
+      effectiveScope === 'current'
+        ? allMerged.filter((j) => j.conversationId === conversationId)
+        : allMerged;
+
+    // Sort: running first, then newest startedAt descending
+    visibleJobs.sort((a, b) => {
+      if (a.status === 'running' && b.status !== 'running') return -1;
+      if (a.status !== 'running' && b.status === 'running') return 1;
+      return Date.parse(b.startedAt || 0) - Date.parse(a.startedAt || 0);
+    });
+
+    // Aggregate Stats
+    let runningJobs = 0;
+    let completedJobs = 0;
+    let failedJobs = 0;
+    let totalDurationMs = 0;
+    let durationCount = 0;
+    let totalUncachedInput = 0;
+    let totalCachedInput = 0;
+    let totalOutput = 0;
+    let totalReasoningOutput = 0;
+    let officialCostUsd = 0;
+    let actualCostUsd = 0;
+    let uncachedCostUsd = 0;
+    let cachedCostUsd = 0;
+    let outputCostUsd = 0;
+    let cacheSavedUsd = 0;
+
+    const modelMap = new Map();
+    const traceStats = {
+      cmdTotal: 0,
+      cmdFailed: 0,
+      think: 0,
+      patch: 0,
+      search: 0,
+      steer: 0,
+      error: 0,
+    };
+
+    for (const job of visibleJobs) {
+      if (job.status === 'running') runningJobs += 1;
+      else if (job.ok) completedJobs += 1;
+      else failedJobs += 1;
+
+      if (typeof job.durationMs === 'number' && job.durationMs >= 0) {
+        totalDurationMs += job.durationMs;
+        durationCount += 1;
+      }
+
+      job.cost = computeJobCost(job.tokenUsage, job.model, multiplier, job.route);
+
+      if (job.tokenUsage) {
+        totalUncachedInput += job.tokenUsage.uncachedInputTokens || 0;
+        totalCachedInput += job.tokenUsage.cachedInputTokens || 0;
+        totalOutput += job.tokenUsage.outputTokens || 0;
+        totalReasoningOutput += job.tokenUsage.reasoningOutputTokens || 0;
+      }
+
+      if (job.cost) {
+        officialCostUsd += job.cost.officialUsd;
+        actualCostUsd += job.cost.actualUsd;
+        uncachedCostUsd += job.cost.uncachedCostUsd;
+        cachedCostUsd += job.cost.cachedCostUsd;
+        outputCostUsd += job.cost.outputCostUsd;
+        cacheSavedUsd += job.cost.cacheSavedUsd;
+      }
+
+      const mKey = `${shortModelName(job.model)} · ${job.reasoningEffort || 'high'}`;
+      if (!modelMap.has(mKey)) {
+        modelMap.set(mKey, {
+          label: mKey,
+          model: shortModelName(job.model),
+          effort: job.reasoningEffort || 'high',
+          count: 0,
+          completed: 0,
+          durationSum: 0,
+          durationCount: 0,
+          netTokens: 0,
+          officialUsd: 0,
+          actualUsd: 0,
+        });
+      }
+      const mStat = modelMap.get(mKey);
+      mStat.count += 1;
+      if (job.ok) mStat.completed += 1;
+      if (typeof job.durationMs === 'number') {
+        mStat.durationSum += job.durationMs;
+        mStat.durationCount += 1;
+      }
+      if (job.tokenUsage) {
+        mStat.netTokens += (job.tokenUsage.uncachedInputTokens || 0) + (job.tokenUsage.outputTokens || 0);
+      }
+      if (job.cost) {
+        mStat.officialUsd += job.cost.officialUsd;
+        mStat.actualUsd += job.cost.actualUsd;
+      }
+
+      for (const tr of job.trace || []) {
+        if (tr.type === 'cmd' && tr.text?.startsWith('completed:')) {
+          traceStats.cmdTotal += 1;
+          if (tr.exitCode !== null && tr.exitCode !== 0) traceStats.cmdFailed += 1;
+        } else if (tr.type === 'think' && tr.text?.startsWith('completed:')) {
+          traceStats.think += 1;
+        } else if (tr.type === 'patch' || tr.type === 'diff') {
+          traceStats.patch += 1;
+        } else if (tr.type === 'search') {
+          traceStats.search += 1;
+        } else if (tr.type === 'steer') {
+          traceStats.steer += 1;
+        } else if (tr.type === 'error') {
+          traceStats.error += 1;
+        }
+      }
+    }
+
+    const totalInput = totalUncachedInput + totalCachedInput;
+    const cacheHitRatio = totalInput > 0 ? Number((totalCachedInput / totalInput).toFixed(4)) : 0;
+
+    const sessions = (Array.isArray(persistedSessions) ? persistedSessions : []).filter((s) =>
+      effectiveScope === 'current' ? s.conversationId === conversationId : true
+    );
+    const uncleanedWorktrees = visibleJobs.filter((j) => Boolean(j.worktreePath)).length;
+
+    // Synchronously attach persisted Chinese translations (0 token overhead)
+    translator.attachCachedTranslations(visibleJobs);
+    for (const job of visibleJobs) {
+      job.processSteps = extractProcessSteps(job.trace);
+      for (const step of job.processSteps) {
+        if (!isTranslatableProcessStep(step)) continue;
+        const textZh = translator.getCached(step.text);
+        if (textZh) step.textZh = textZh;
+      }
+      for (const item of job.interactions || []) {
+        if (item.role === 'codex' && item.terminalStatus) item.processSteps = job.processSteps;
+      }
+      if (!job.promptZh && job.prompt) {
+        const snippetSrc = job.prompt.replace(/\s+/g, ' ').slice(0, 120);
+        const cachedSnippet = translator.getCached(snippetSrc);
+        if (cachedSnippet) job.snippetZh = cachedSnippet;
+      } else if (job.promptZh) {
+        job.snippetZh = job.promptZh.replace(/\s+/g, ' ').slice(0, 80);
+      }
+      job.hasUntranslated = Boolean(
+        (job.prompt && translator.needsTranslation(job.prompt) && !job.promptZh) ||
+          job.processSteps.some((step) => isTranslatableProcessStep(step) && !step.textZh && translator.needsTranslation(step.text)) ||
+          (job.interactions || []).some(
+            (it) =>
+              it.role &&
+              it.action !== 'wait' &&
+              it.action !== 'worktree' &&
+              it.action !== 'cancel' &&
+              !isParentFollowup(it) &&
+              it.text &&
+              translator.needsTranslation(it.text) &&
+              !it.textZh
+          )
+      );
+    }
+
+    // Aggregate multi-turn runs sharing the same threadId / sessionKey into unified flows
+    const sessionToThread = new Map();
+    for (const job of visibleJobs) {
+      if (job.sessionKey && job.threadId) {
+        sessionToThread.set(`${job.conversationId || 'global'}:${job.sessionKey}`, job.threadId);
+      }
+    }
+
+    const threadGroups = new Map();
+    for (const job of visibleJobs) {
+      const resolvedThread =
+        job.threadId ||
+        (job.sessionKey ? sessionToThread.get(`${job.conversationId || 'global'}:${job.sessionKey}`) : null);
+      // Group all subagent dispatches inside the same Antigravity conversation into one unified multi-agent group chat
+      const flowId = job.conversationId
+        ? `conv:${job.conversationId}`
+        : resolvedThread
+        ? `thread:${resolvedThread}`
+        : job.sessionKey
+        ? `sess:global:${job.sessionKey}`
+        : `job:${job.jobId}`;
+      job.flowId = flowId;
+      if (!threadGroups.has(flowId)) threadGroups.set(flowId, []);
+      threadGroups.get(flowId).push(job);
+    }
+
+    const threads = [];
+    for (const [flowId, groupJobs] of threadGroups.entries()) {
+      const turns = [...groupJobs].sort(
+        (a, b) => Date.parse(a.startedAt || 0) - Date.parse(b.startedAt || 0)
+      );
+      const first = turns[0];
+      const latest = turns[turns.length - 1];
+      const anyRunning = turns.some((t) => t.status === 'running');
+
+      let durSum = 0;
+      let hasDur = false;
+      let inTok = 0;
+      let uncTok = 0;
+      let cacTok = 0;
+      let outTok = 0;
+      let reaTok = 0;
+      let hasUsage = false;
+      let ctxUsed = null;
+      let ctxWin = null;
+
+      let offUsd = 0;
+      let actUsd = 0;
+      let uncUsd = 0;
+      let cacUsd = 0;
+      let outUsd = 0;
+      let savUsd = 0;
+      let hasCost = false;
+
+      const mergedInteractions = [];
+      const mergedTrace = [];
+      const processSteps = [];
+      const diffParts = [];
+      const turnSummaries = [];
+      const changedFilesMap = new Map();
+      let scopeViolationsCount = 0;
+      let subTurns = 0;
+      let measuredSubTurns = 0;
+      let quota5hSum = 0;
+      let quotaWkSum = 0;
+      let hasQuotaUsage = false;
+
+      const resolveTurnQuota = (turn) => {
+        if (turn.route !== 'subscription') return null;
+        const measured = turn.quotaUsage?.measured === true;
+        const est5h = Number(turn.routeEstimate?.estimated5hPct);
+        const estWk = Number(turn.routeEstimate?.estimatedWeeklyPct);
+        const m5h = typeof turn.quotaUsage?.used5hPct === 'number' ? turn.quotaUsage.used5hPct : null;
+        const mWk = typeof turn.quotaUsage?.usedWeeklyPct === 'number' ? turn.quotaUsage.usedWeeklyPct : null;
+        const used5hPct = m5h !== null ? m5h : (Number.isFinite(est5h) ? est5h : null);
+        const usedWeeklyPct = mWk !== null ? mWk : (Number.isFinite(estWk) ? estWk : null);
+        if (used5hPct === null && usedWeeklyPct === null) return null;
+        return {
+          measured: measured && m5h !== null && mWk !== null,
+          used5hPct: used5hPct !== null ? Number(used5hPct.toFixed(1)) : 0,
+          usedWeeklyPct: usedWeeklyPct !== null ? Number(usedWeeklyPct.toFixed(1)) : 0,
+        };
+      };
+
+      turns.forEach((turn, idx) => {
+        const turnIndex = idx + 1;
+        scopeViolationsCount += turn.scopeViolationsCount || 0;
+        const turnQuota = resolveTurnQuota(turn);
+        if (turn.route === 'subscription') {
+          subTurns += 1;
+          if (turnQuota) {
+            hasQuotaUsage = true;
+            quota5hSum += turnQuota.used5hPct || 0;
+            quotaWkSum += turnQuota.usedWeeklyPct || 0;
+            if (turnQuota.measured) measuredSubTurns += 1;
+          }
+        }
+        if (typeof turn.durationMs === 'number' && turn.durationMs >= 0) {
+          durSum += turn.durationMs;
+          hasDur = true;
+        }
+        if (turn.tokenUsage) {
+          hasUsage = true;
+          inTok += turn.tokenUsage.inputTokens || 0;
+          uncTok += turn.tokenUsage.uncachedInputTokens || 0;
+          cacTok += turn.tokenUsage.cachedInputTokens || 0;
+          outTok += turn.tokenUsage.outputTokens || 0;
+          reaTok += turn.tokenUsage.reasoningOutputTokens || 0;
+          if (turn.tokenUsage.contextUsed) ctxUsed = turn.tokenUsage.contextUsed;
+          if (turn.tokenUsage.contextWindow) ctxWin = turn.tokenUsage.contextWindow;
+        }
+        if (turn.cost) {
+          hasCost = true;
+          offUsd += turn.cost.officialUsd || 0;
+          actUsd += turn.cost.actualUsd || 0;
+          uncUsd += turn.cost.uncachedCostUsd || 0;
+          cacUsd += turn.cost.cachedCostUsd || 0;
+          outUsd += turn.cost.outputCostUsd || 0;
+          savUsd += turn.cost.cacheSavedUsd || 0;
+        }
+        if (turn.diffStat) {
+          diffParts.push(turns.length > 1 ? `[第 ${turnIndex} 轮]\n${turn.diffStat}` : turn.diffStat);
+        }
+        for (const cf of turn.changedFiles || []) {
+          if (cf && cf.path) changedFilesMap.set(cf.path, cf);
+        }
+
+        turnSummaries.push({
+          turnIndex,
+          jobId: turn.jobId,
+          status: turn.status,
+          ok: turn.ok,
+          durationMs: turn.durationMs,
+          modelShort: turn.modelShort,
+          route: turn.route || null,
+          routeReason: turn.routeReason || null,
+          quotaUsage: turnQuota,
+          reasoningEffort: turn.reasoningEffort,
+          cacheHitRatio: turn.tokenUsage?.cacheHitRatio ?? null,
+          actualUsd: turn.cost?.actualUsd ?? null,
+          startedAt: turn.startedAt,
+          processSteps: turn.processSteps,
+        });
+        for (const step of turn.processSteps) processSteps.push({ ...step, turnIndex });
+
+        for (const it of turn.interactions || []) {
+          mergedInteractions.push({
+            ...it,
+            turnIndex,
+            turnJobId: turn.jobId,
+            turnModel: turn.model,
+            turnModelShort: turn.modelShort,
+            turnRoute: turn.route || inferChannelFromModelId(turn.model),
+            turnMode: turn.mode || (turn.kind === 'direct' ? 'direct' : 'agent'),
+            turnKind: turn.kind,
+          });
+        }
+        for (const tr of turn.trace || []) {
+          mergedTrace.push({
+            ...tr,
+            turnIndex,
+            turnJobId: turn.jobId,
+          });
+        }
+      });
+
+      const mergedTokenUsage = hasUsage
+        ? {
+            inputTokens: inTok,
+            uncachedInputTokens: uncTok,
+            cachedInputTokens: cacTok,
+            outputTokens: outTok,
+            reasoningOutputTokens: reaTok,
+            cacheHitRatio: inTok > 0 ? Number((cacTok / inTok).toFixed(4)) : 0,
+            reasoningShare: outTok > 0 ? Number((reaTok / outTok).toFixed(4)) : 0,
+            contextUsed: ctxUsed,
+            contextWindow: ctxWin,
+          }
+        : null;
+
+      const mergedQuotaUsage = hasQuotaUsage
+        ? {
+            measured: subTurns > 0 && measuredSubTurns === subTurns,
+            used5hPct: Number(quota5hSum.toFixed(1)),
+            usedWeeklyPct: Number(quotaWkSum.toFixed(1)),
+          }
+        : null;
+
+      const mergedCost = hasCost
+        ? {
+            officialUsd: Number(offUsd.toFixed(6)),
+            actualUsd: Number(actUsd.toFixed(6)),
+            uncachedCostUsd: Number(uncUsd.toFixed(6)),
+            cachedCostUsd: Number(cacUsd.toFixed(6)),
+            outputCostUsd: Number(outUsd.toFixed(6)),
+            cacheSavedUsd: Number(savUsd.toFixed(6)),
+            multiplier: subTurns === turns.length ? 0 : multiplier,
+          }
+        : null;
+
+      const firstWithPrompt = turns.find((t) => t.prompt) || first;
+      const latestWithWorktree = [...turns].reverse().find((t) => t.worktreePath) || null;
+
+      let liveActivity = null;
+      if (anyRunning) {
+        let latestEntry = null;
+        let latestMeaningfulEntry = null;
+        for (const entry of mergedTrace) {
+          const ts = Date.parse(entry.ts) || 0;
+          if (!latestEntry || ts >= (Date.parse(latestEntry.ts) || 0)) latestEntry = entry;
+          if (
+            typeof entry.text === 'string' && entry.text.trim() &&
+            (!latestMeaningfulEntry || ts >= (Date.parse(latestMeaningfulEntry.ts) || 0))
+          ) {
+            latestMeaningfulEntry = entry;
+          }
+        }
+        const activity = latestMeaningfulEntry || latestEntry;
+        liveActivity = {
+          type: activity?.type || 'running',
+          text: activity ? activity.text ?? '' : '正在思考并执行任务…',
+          ts: activity?.ts || latest.updatedAt || latest.startedAt,
+          elapsedMs: Math.max(0, Date.now() - Date.parse(latest.startedAt)) || 0,
+        };
+      }
+
+      const participantSet = new Set();
+      const modelsUsedSet = new Set();
+      let hasLocal = false;
+      let hasCloud = false;
+      for (const turn of turns) {
+        const tRoute = turn.route || inferChannelFromModelId(turn.model);
+        const isQwen = tRoute === 'local' || /qwen|strata/i.test(String(turn.model || ''));
+        if (isQwen) {
+          participantSet.add('qwen');
+          hasLocal = true;
+        } else {
+          participantSet.add('gpt');
+          hasCloud = true;
+        }
+        if (turn.modelShort) modelsUsedSet.add(turn.modelShort);
+      }
+      const participants = [...participantSet];
+      const modelsUsed = [...modelsUsedSet];
+
+      const runningTurns = turns.filter((t) => t.status === 'running');
+      const runningJobIds = runningTurns.map((t) => t.jobId);
+      const activeCancelJobId = runningJobIds.at(-1) || null;
+      const activeWorktreeJobId = latestWithWorktree?.jobId || null;
+
+      threads.push({
+        id: flowId,
+        jobId: latest.jobId,
+        jobIds: turns.map((t) => t.jobId),
+        runningJobIds,
+        activeCancelJobId,
+        activeWorktreeJobId,
+        turnCount: turns.length,
+        turns: turnSummaries,
+        participants,
+        modelsUsed,
+        hasLocal,
+        hasCloud,
+        isMultiAgent: participants.length > 1,
+        kind: latest.kind,
+        mode: latest.mode || (latest.kind === 'direct' ? 'direct' : 'agent'),
+        status: anyRunning ? 'running' : latest.status,
+        ok: anyRunning ? false : latest.ok,
+        conversationId: latest.conversationId || first.conversationId || null,
+        sessionKey: turns.find((t) => t.sessionKey)?.sessionKey || null,
+        threadId: turns.find((t) => t.threadId)?.threadId || null,
+        model: latest.model,
+        modelShort: latest.modelShort,
+        route: latest.route || inferChannelFromModelId(latest.model),
+        routeReason: latest.routeReason || null,
+        quotaUsage: mergedQuotaUsage,
+        reasoningEffort: latest.reasoningEffort,
+        sandbox: latest.sandbox,
+        cwd: latest.cwd || first.cwd || null,
+        project: extractProjectName(latest.cwd || first.cwd, latest.originRepoRoot || first.originRepoRoot),
+        worktreePath: latestWithWorktree?.worktreePath || null,
+        startedAt: first.startedAt,
+        updatedAt: latest.updatedAt || latest.finishedAt || latest.startedAt,
+        finishedAt: anyRunning ? null : latest.finishedAt || latest.updatedAt || null,
+        durationMs: hasDur ? durSum : latest.durationMs,
+        error: latest.error || null,
+        scopeViolationsCount,
+        liveActivity,
+        liveThinkingSummary: anyRunning ? latest.liveThinkingSummary || null : null,
+        liveProcessSteps: anyRunning ? latest.processSteps.slice(-12) : [],
+        prompt: firstWithPrompt.prompt || null,
+        promptZh: firstWithPrompt.promptZh || null,
+        snippetZh: firstWithPrompt.snippetZh || null,
+        tokenUsage: mergedTokenUsage,
+        cost: mergedCost,
+        diffStat: diffParts.join('\n\n'),
+        changedFiles: Array.from(changedFilesMap.values()),
+        interactions: mergedInteractions,
+        trace: mergedTrace,
+        processSteps,
+        hasUntranslated: turns.some((t) => t.hasUntranslated),
+      });
+    }
+
+    threads.sort((a, b) => {
+      if (a.status === 'running' && b.status !== 'running') return -1;
+      if (a.status !== 'running' && b.status === 'running') return 1;
+      return Date.parse(b.updatedAt || b.startedAt || 0) - Date.parse(a.updatedAt || a.startedAt || 0);
+    });
+
+    return {
+      meta: {
+        activeConversationId: conversationId || null,
+        hasCurrentConvJobs,
+        requestedScope: scope,
+        effectiveScope,
+        conversationsCount: convIds.length,
+        codexDataDir: paths.codexDataDir,
+        cachedQuota: quotaCache.getCached(),
+        settings,
+        translation: (() => {
+          const ts = translator.getStats();
+          return {
+            ...ts,
+            actualCostUsd: Number(((ts.costUsd || 0) * multiplier).toFixed(6)),
+          };
+        })(),
+        updatedAt: new Date().toISOString(),
+      },
+      summary: {
+        totalJobs: visibleJobs.length,
+        totalThreads: threads.length,
+        runningJobs,
+        completedJobs,
+        failedJobs,
+        successRate:
+          completedJobs + failedJobs > 0
+            ? Number(((completedJobs / (completedJobs + failedJobs)) * 100).toFixed(1))
+            : 0,
+        totalDurationMs,
+        avgDurationMs: durationCount > 0 ? Math.round(totalDurationMs / durationCount) : 0,
+        totalUncachedInput,
+        totalCachedInput,
+        totalOutput,
+        totalReasoningOutput,
+        netTokens: totalUncachedInput + totalOutput,
+        cacheHitRatio,
+        multiplier,
+        officialCostUsd,
+        actualCostUsd,
+        uncachedCostUsd,
+        cachedCostUsd,
+        outputCostUsd,
+        cacheSavedUsd,
+        activeSessionsCount: sessions.length,
+        uncleanedWorktrees,
+      },
+      modelStats: Array.from(modelMap.values())
+        .map((m) => ({
+          ...m,
+          avgDurationMs: m.durationCount > 0 ? Math.round(m.durationSum / m.durationCount) : 0,
+        }))
+        .sort((a, b) => b.count - a.count),
+      traceStats,
+      threads,
+      jobs: visibleJobs,
+      sessions,
+    };
+  }
+
+  async function translateJob({ flowId, jobId, conversationId = '', scope = 'all' } = {}) {
+    if (!flowId && !jobId) throw new Error('flowId or jobId is required');
+    const overview = collect({ conversationId, scope });
+    const targetFlow =
+      (flowId && overview.threads.find((t) => t.id === flowId)) ||
+      (jobId && overview.threads.find((t) => t.jobIds.includes(jobId))) ||
+      null;
+    if (!targetFlow) throw new Error('Job or thread not found');
+
+    const texts = [];
+    if (targetFlow.prompt && !targetFlow.promptZh) texts.push(targetFlow.prompt);
+    for (const item of targetFlow.interactions || []) {
+      if (
+        item.action === 'wait' ||
+        item.action === 'worktree' ||
+        item.action === 'cancel' ||
+        isParentFollowup(item) ||
+        !item.text ||
+        item.textZh
+      ) {
+        continue;
+      }
+      texts.push(item.text);
+    }
+    const stepTexts = new Set();
+    for (const step of targetFlow.processSteps) {
+      if (stepTexts.size >= 24) break;
+      if (isTranslatableProcessStep(step) && !step.textZh && translator.needsTranslation(step.text)) {
+        stepTexts.add(step.text);
+      }
+    }
+    texts.push(...stepTexts);
+
+    const allowCloudFallback = !Boolean(targetFlow.hasLocal || targetFlow.route === 'local');
+    const res = await translator.translateTexts(texts, { allowCloudFallback });
+    return { ok: true, flowId: targetFlow.id, jobId: targetFlow.jobId, localOnlyBoundary: !allowCloudFallback, ...res };
+  }
+
+  async function translateSnippets({ conversationId = '', scope = 'all', limit = 20 } = {}) {
+    const overview = collect({ conversationId, scope });
+    const cloudTexts = [];
+    const localTexts = [];
+    for (const thread of overview.threads.slice(0, limit)) {
+      if (!thread.prompt || thread.promptZh || thread.snippetZh) continue;
+      const snippet = thread.prompt.replace(/\s+/g, ' ').slice(0, 120);
+      if (thread.hasLocal || thread.route === 'local') {
+        localTexts.push(snippet);
+      } else {
+        cloudTexts.push(snippet);
+      }
+    }
+
+    const mergedResults = {};
+    let translatedCount = 0;
+    let cachedCount = 0;
+    let skippedLocalOnlyCount = 0;
+
+    if (cloudTexts.length > 0) {
+      const cloudRes = await translator.translateTexts(cloudTexts, { allowCloudFallback: true });
+      Object.assign(mergedResults, cloudRes.results || {});
+      translatedCount += cloudRes.translatedCount || 0;
+      cachedCount += cloudRes.cachedCount || 0;
+    }
+
+    if (localTexts.length > 0) {
+      try {
+        const localRes = await translator.translateTexts(localTexts, { allowCloudFallback: false });
+        Object.assign(mergedResults, localRes.results || {});
+        translatedCount += localRes.translatedCount || 0;
+        cachedCount += localRes.cachedCount || 0;
+      } catch (err) {
+        if (err?.code === 'LOCAL_ONLY_BOUNDARY') {
+          skippedLocalOnlyCount = localTexts.length;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    return {
+      ok: true,
+      mode: 'snippets',
+      results: mergedResults,
+      translatedCount,
+      cachedCount,
+      skippedLocalOnlyCount,
+      stats: translator.getStats(),
+    };
+  }
+
+  function enrichStrataWithRuntime(localStrata) {
+    const rt = stateStore.getStrataRuntime();
+    if (!rt) return localStrata;
+    const idleStopMs = Number(rt.idleStopMs || strataConfig.idleStopMs || 0);
+    const lastActiveAt = Number(rt.lastActiveAt || rt.startedAt || 0);
+    const idleRemainingMs =
+      rt.managed && idleStopMs > 0 && lastActiveAt > 0
+        ? Math.max(0, idleStopMs - Math.max(0, Date.now() - lastActiveAt))
+        : null;
+    return {
+      ...localStrata,
+      lifecycle: {
+        managed: Boolean(rt.managed),
+        managedPid: rt.managedPid ?? null,
+        startedAt: rt.startedAt ? new Date(rt.startedAt).toISOString() : null,
+        idleStopMs,
+        idleRemainingMs,
+      },
+    };
+  }
+
+  async function getHealth() {
+    const [doctor, localStrata] = await Promise.all([
+      runDoctor({
+        dataDir: paths.codexDataDir,
+        pluginRoot: PLUGIN_ROOT,
+        serverVersion: '3.1.0',
+        requestTimeoutMs: 12_000,
+      }),
+      probeStrataHealth({ baseUrl: strataConfig.baseUrl, timeoutMs: 800 }),
+    ]);
+    return { ...doctor, localStrata: enrichStrataWithRuntime(localStrata) };
+  }
+
+  async function getQuota({ force = false } = {}) {
+    const [quota, localStrata] = await Promise.all([
+      quotaCache.get({ force: Boolean(force) }),
+      probeStrataHealth({ baseUrl: strataConfig.baseUrl, timeoutMs: 800 }),
+    ]);
+    return { ...quota, localStrata: enrichStrataWithRuntime(localStrata) };
+  }
+
+  async function waitForControlAck(reqId, reqPath, timeoutMs = 4000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const ack = stateStore.readControlAck(reqId);
+      if (ack) return { ack, withdrawn: false };
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    // Atomically withdraw unclaimed request file. If unlink throws ENOENT, an MCP server already claimed it (.claim),
+    // so keep polling for its ack rather than running a duplicate concurrent fallback!
+    try {
+      fs.unlinkSync(reqPath);
+      const lateAck = stateStore.readControlAck(reqId);
+      if (lateAck) return { ack: lateAck, withdrawn: false };
+      return { ack: null, withdrawn: true };
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        const extraDeadline = Date.now() + 8000;
+        while (Date.now() < extraDeadline) {
+          const ack = stateStore.readControlAck(reqId);
+          if (ack) return { ack, withdrawn: false };
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        return { ack: null, withdrawn: false };
+      }
+      return { ack: null, withdrawn: false };
+    }
+  }
+
+  async function dispatchControl({ action, jobId, sessionKey, threadId, cwd, mode, cleanupAfter = false, force = false } = {}) {
+    if (!['cancel_job', 'cleanup_worktree', 'integrate_worktree', 'close_session', 'start_strata', 'stop_strata'].includes(action)) {
+      throw new Error(`Unsupported control action: ${String(action)}`);
+    }
+
+    if (action === 'start_strata' || action === 'stop_strata') {
+      const { reqId, reqPath } = stateStore.enqueueControlRequest({
+        action,
+        payload: { force: true },
+      });
+      const ackTimeoutMs = action === 'start_strata' ? 25000 : 8000;
+      const { ack, withdrawn } = await waitForControlAck(reqId, reqPath, ackTimeoutMs);
+      if (ack) return ack;
+      if (!withdrawn) {
+        return { ok: false, error: 'MCP 服务正在后台处理本地 Qwen4 启停请求，请稍后刷新查看状态' };
+      }
+      const cfg = resolveStrataConfig(env);
+      if (action === 'start_strata') {
+        const already = await probeStrataHealth({ baseUrl: cfg.baseUrl, timeoutMs: 800 });
+        if (already.available) {
+          return { ok: true, action, started: false, alreadyRunning: true, model: already.model || cfg.model };
+        }
+        const res = await startStrataServer({
+          baseUrl: cfg.baseUrl,
+          startScript: cfg.startScript,
+          startTimeoutMs: cfg.startTimeoutMs,
+        });
+        if (res.started) {
+          stateStore.setStrataRuntime({
+            managed: true,
+            managedPid: res.pid ?? null,
+            startedAt: Date.now(),
+            lastActiveAt: Date.now(),
+            idleStopMs: cfg.idleStopMs,
+          });
+        }
+        return { ok: Boolean(res.available), action, started: Boolean(res.started), bootMs: res.bootMs ?? null, model: res.model };
+      }
+      const res = await stopStrataServer({ baseUrl: cfg.baseUrl, startScript: cfg.startScript, force: true });
+      if (res.stopped) {
+        stateStore.setStrataRuntime({
+          managed: false,
+          managedPid: null,
+          startedAt: null,
+          lastActiveAt: null,
+        });
+      }
+      return { ...res, action };
+    }
+
+    const persistedJobs = stateStore.loadJobs();
+    const targetJob = jobId ? persistedJobs.find((j) => j.jobId === jobId) : null;
+
+    if (action === 'cancel_job') {
+      if (!jobId) throw new Error('jobId is required');
+      if (targetJob && targetJob.status === 'running' && targetJob.ownerPid && !isOwnerAlive(targetJob.ownerPid, targetJob.ownerInstanceId)) {
+        stateStore.recoverOrphanedJobs();
+        return { ok: true, status: 'interrupted', jobId, recovered: true, message: '原 MCP 进程已退出，已回收为中断状态' };
+      }
+      const { reqId, reqPath } = stateStore.enqueueControlRequest({
+        action,
+        payload: { jobId },
+        targetPid: targetJob?.ownerPid ?? null,
+        targetInstanceId: targetJob?.ownerInstanceId ?? null,
+      });
+      const { ack } = await waitForControlAck(reqId, reqPath, 4500);
+      if (ack) return ack;
+      return { ok: false, error: '未收到运行中 MCP 进程的响应（任务可能已结束或所属进程已关闭）' };
+    }
+
+    if (action === 'integrate_worktree') {
+      const targetMode = ['check', 'apply', 'cherry-pick'].includes(mode) ? mode : 'check';
+      const { reqId, reqPath } = stateStore.enqueueControlRequest({
+        action,
+        payload: { jobId, sessionKey, mode: targetMode, cleanupAfter: Boolean(cleanupAfter) },
+      });
+      const { ack, withdrawn } = await waitForControlAck(reqId, reqPath, 3500);
+      if (ack) return ack;
+      if (!withdrawn) {
+        return { ok: false, error: 'MCP 服务正在后台执行该 Worktree 合入检测，请稍后刷新查看结果' };
+      }
+
+      // Direct fallback when no live MCP server claimed the request
+      const freshJobs = stateStore.loadJobs();
+      const freshTarget = jobId ? freshJobs.find((j) => j.jobId === jobId) : null;
+      const sessions = stateStore.loadSessions();
+      const matchedSess = sessionKey ? sessions.find((s) => s.sessionKey === sessionKey) : null;
+      const wtPath = freshTarget?.worktreePath || matchedSess?.worktreePath || null;
+      const originRoot = freshTarget?.originRepoRoot || matchedSess?.originRepoRoot || null;
+      const wtBase = freshTarget?.worktreeBase || matchedSess?.worktreeBase || null;
+      if (!wtPath || !originRoot) {
+        return { ok: false, error: '未找到关联的托管 Worktree 记录' };
+      }
+      const targetKey = normalizeCwdKey(wtPath);
+      const wtLease = stateStore.tryAcquireRepoWriteLock(`worktree:${targetKey}`, {
+        jobId: `viz-wt-integrate:${jobId || sessionKey || 'manual'}`,
+        cwd: wtPath,
+      });
+      if (!wtLease.acquired) {
+        return { ok: false, error: '该 Worktree 正被另一个操作占用，请稍后重试' };
+      }
+      let originRepoLock = null;
+      try {
+        const stillLive = stateStore.loadJobs().some(
+          (j) =>
+            j.status === 'running' &&
+            j.worktreePath &&
+            normalizeCwdKey(j.worktreePath) === targetKey &&
+            isOwnerAlive(j.ownerPid, j.ownerInstanceId)
+        );
+        if (stillLive) {
+          return { ok: false, error: 'Worktree 正被运行中的任务占用，请先等待完成' };
+        }
+        if (targetMode !== 'check') {
+          originRepoLock = stateStore.tryAcquireRepoWriteLock(normalizeCwdKey(originRoot), {
+            jobId: `viz-integrate:${jobId || sessionKey || 'manual'}`,
+            cwd: originRoot,
+          });
+          if (!originRepoLock.acquired) {
+            return { ok: false, error: '主仓当前正被另一个写任务占用，请稍后重试合入' };
+          }
+        }
+        const res = await integrateDetachedWorktree({
+          worktreePath: wtPath,
+          originRepoRoot: originRoot,
+          worktreeBase: wtBase,
+          dataDir: paths.codexDataDir,
+          mode: targetMode,
+        });
+        if (res.ok && (targetMode === 'apply' || targetMode === 'cherry-pick')) {
+          stateStore.recordWorktreeIntegration({
+            worktreeKey: targetKey,
+            worktreePath: wtPath,
+            jobId: jobId || null,
+            sessionKey: sessionKey || null,
+            targetRepoRoot: originRoot,
+            mode: targetMode,
+            headCommit: res.headCommit,
+          });
+        }
+        return res;
+      } finally {
+        originRepoLock?.release();
+        wtLease.release();
+      }
+    }
+
+    if (action === 'cleanup_worktree') {
+      if (force !== undefined && typeof force !== 'boolean') {
+        throw new Error('force must be a boolean');
+      }
+      const strictForce = force === true;
+      const { reqId, reqPath } = stateStore.enqueueControlRequest({
+        action,
+        payload: { jobId, sessionKey, force: strictForce },
+      });
+      const { ack, withdrawn } = await waitForControlAck(reqId, reqPath, 2000);
+      if (ack) return ack;
+      if (!withdrawn) {
+        return { ok: false, error: 'MCP 服务正在后台清理该 Worktree，请稍后刷新查看结果' };
+      }
+
+      // Fallback when no live MCP server claimed the request: re-read fresh jobs/sessions under worktree lock
+      const freshJobs = stateStore.loadJobs();
+      const freshTarget = jobId ? freshJobs.find((j) => j.jobId === jobId) : null;
+      const sessions = stateStore.loadSessions();
+      const matchedSess = sessionKey ? sessions.find((s) => s.sessionKey === sessionKey) : null;
+      const wtPath = freshTarget?.worktreePath || matchedSess?.worktreePath || null;
+      const originRoot = freshTarget?.originRepoRoot || matchedSess?.originRepoRoot || null;
+      const wtBase = freshTarget?.worktreeBase || matchedSess?.worktreeBase || null;
+      if (!wtPath || !originRoot) {
+        return { ok: false, error: '未找到关联的托管 Worktree 记录' };
+      }
+      const targetKey = normalizeCwdKey(wtPath);
+      const wtLease = stateStore.tryAcquireRepoWriteLock(`worktree:${targetKey}`, {
+        jobId: `viz-wt-cleanup:${jobId || sessionKey || 'manual'}`,
+        cwd: wtPath,
+      });
+      if (!wtLease.acquired) {
+        return { ok: false, error: '该 Worktree 正被另一个操作占用，请稍后重试' };
+      }
+      try {
+        const stillLive = stateStore.loadJobs().some(
+          (j) =>
+            j.status === 'running' &&
+            j.worktreePath &&
+            normalizeCwdKey(j.worktreePath) === targetKey &&
+            isOwnerAlive(j.ownerPid, j.ownerInstanceId)
+        );
+        if (stillLive) {
+          return { ok: false, error: 'Worktree 正被运行中的任务占用，请先中断任务' };
+        }
+        if (!strictForce && fs.existsSync(wtPath)) {
+          const inspection = await inspectWorktreeChanges({ worktreePath: wtPath, worktreeBase: wtBase });
+          if (inspection.inspectionFailed) {
+            return {
+              ok: false,
+              error: `无法安全检查 Worktree 状态（${inspection.inspectionError || 'git error'}），如需强制删除请再次点击确认强删`,
+            };
+          }
+          if (inspection.hasUnmergedCommits) {
+            const receipt = stateStore.getWorktreeIntegration(targetKey);
+            if (!receipt || (inspection.headCommit && receipt.headCommit !== inspection.headCommit)) {
+              return {
+                ok: false,
+                error: `Worktree 内含有 ${inspection.unmergedCommitCount} 个未合入提交，请先点击“合入主仓”或确认强删`,
+              };
+            }
+          }
+        }
+        const res = await removeDetachedWorktree({
+          originRepoRoot: originRoot,
+          worktreePath: wtPath,
+          dataDir: paths.codexDataDir,
+          force: strictForce,
+        });
+        const nowIso = new Date().toISOString();
+        stateStore.mutateSessions((cur) =>
+          cur.map((s) =>
+            s.worktreePath && normalizeCwdKey(s.worktreePath) === targetKey
+              ? { ...s, worktreePath: null, worktreeCleaned: true }
+              : s
+          )
+        );
+        stateStore.patchJobsByPredicate(
+          (item) => item.worktreePath && normalizeCwdKey(item.worktreePath) === targetKey,
+          (item) => {
+            item.worktreePath = null;
+            item.trace.push({ ts: nowIso, type: 'worktree', text: `removed detached worktree ${wtPath} (via subagent_viz)` });
+            if (item.trace.length > MAX_TRACE_EVENTS) item.trace.shift();
+          }
+        );
+        return { ok: true, removed: res.removed, worktreePath: res.worktreePath };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      } finally {
+        wtLease.release();
+      }
+    }
+
+    // close_session
+    const { reqId, reqPath } = stateStore.enqueueControlRequest({
+      action,
+      payload: { sessionKey, threadId, cwd },
+    });
+    const { ack } = await waitForControlAck(reqId, reqPath, 4500);
+    if (ack) return ack;
+    return { ok: false, error: '暂无在线 MCP 进程响应归档请求，请待 MCP 服务活跃后重试' };
+  }
+
+  return {
+    collect,
+    loadSettings,
+    saveSettings,
+    translateJob,
+    translateSnippets,
+    getHealth,
+    getQuota,
+    dispatchControl,
+    paths,
+  };
+}

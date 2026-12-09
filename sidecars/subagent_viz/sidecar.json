@@ -1,0 +1,20 @@
+{
+  "command": "node",
+  "args": [
+    "server.mjs"
+  ],
+  "description": "Subagent Hub 三角色交互拓扑（Gemini ⇄ Qwen4 本地 / GPT 云端）、并发瀑布图与 Token/Trace 统计面板",
+  "display_name": "子代理调度台",
+  "has_web_ui": true,
+  "restart_policy": "always",
+  "ui_config": {
+    "display_name": "子代理调度台",
+    "views": [
+      {
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/",
+        "title": "子代理调度台"
+      }
+    ]
+  }
+}

@@ -1,0 +1,3204 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createCodexVizCollector, extractParentFollowups } from "../sidecars/subagent_viz/data-collector.mjs";
+import { buildTranslationBatches, createTranslator, hashText } from "../sidecars/subagent_viz/translator.mjs";
+import {
+  buildMergedTelemetry,
+  createSessionRegistry,
+  createWarmPool,
+  validateSessionKey,
+} from "./codex-app-client.mjs";
+import {
+  ALLOWED_REASONING_EFFORTS,
+  normalizeModel,
+  normalizeReasoningEffort,
+} from "./codex-runner.mjs";
+import {
+  captureGitSnapshot,
+  collectFrozenGitDiff,
+  createDetachedWorktree,
+  removeDetachedWorktree,
+  revertScopedViolations,
+  sanitizedGitEnv,
+} from "./git-worktree.mjs";
+import {
+  assertUsableCwd,
+  validateLocalContractFiles,
+  validateLocalImages,
+  validateOutputSchema,
+} from "./local-path-guard.mjs";
+import { createQuotaCache } from "./quota-cache.mjs";
+import {
+  ASTRA_RELAY_MODEL,
+  DEFAULT_RELAY_MODEL,
+  DEFAULT_SUBSCRIPTION_MODEL,
+  decideTaskRoute,
+  enforceAstraRelayOnly,
+  estimateTaskQuotaCost,
+  isAstraModel,
+  resolveRoutingConfig,
+} from "./routing-policy.mjs";
+import { createStateStore } from "./state-store.mjs";
+import {
+  cleanDiagnosticText,
+  createStderrTailBuffer,
+  spawnSubprocess,
+} from "./subprocess-utils.mjs";
+import {
+  analyzeTraceVerification,
+  buildScopePolicy,
+  classifyTestCommand,
+  composeGuardedPrompt,
+  createVerificationTracker,
+  estimateMagpieCostUsd,
+  evaluatePathScope,
+  formatEstimatedCost,
+  isOutsideRelativePath,
+  loadContractFiles,
+  matchGlobPattern,
+  normalizePreset,
+  toRelativeScopePath,
+  validatePathPatterns,
+} from "./workflow-guards.mjs";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SERVER_PATH = path.join(__dirname, "subagent-mcp-server.mjs");
+const WAIT_SCRIPT_PATH = path.join(__dirname, "wait-job.mjs");
+
+// ============================================================================
+// Mock app-server mode (invoked by MCP integration tests via CODEX_APP_SERVER_ARGV_JSON)
+// ============================================================================
+if (process.argv.includes("--mock-app-server")) {
+  let buf = "";
+  let turnSeq = 0;
+  let threadCounter = 0;
+  const threads = new Map(); // threadId -> { model, sandbox, approvalPolicy, cwd, history, cumIn, cumCached, cumOut }
+  const activeTimers = new Map(); // turnId -> { finish, steeredText, timer }
+
+  const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+
+  const handleMsg = (msg) => {
+    const { id, method, params } = msg;
+    if (method === "initialize") {
+      send({ jsonrpc: "2.0", id, result: { userAgent: "mock-codex/0.171.0", codexHome: os.tmpdir() } });
+      return;
+    }
+    if (method === "initialized") return;
+
+    if (method === "account/read") {
+      const accountType = process.env.MOCK_ACCOUNT_TYPE || "chatgpt";
+      const planType = process.env.MOCK_PLAN_TYPE === "null" ? null : (process.env.MOCK_PLAN_TYPE || "plus");
+      send({ jsonrpc: "2.0", id, result: { account: { type: accountType, planType } } });
+      return;
+    }
+
+    if (method === "model/list") {
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          data: [
+            {
+              id: "my-codex/gpt-6.2-sol",
+              displayName: "GPT-6.2 Sol",
+              description: "Mock primary default",
+              defaultReasoningEffort: "high",
+              supportedReasoningEfforts: [{ effort: "medium" }, { effort: "high" }, { effort: "xhigh" }],
+              isDefault: true,
+            },
+            {
+              id: "my-codex/gpt-6.2-astra",
+              displayName: "GPT-6.2 Astra",
+              description: "Mock escalation fallback",
+              defaultReasoningEffort: "xhigh",
+              supportedReasoningEfforts: [{ effort: "high" }, { effort: "xhigh" }, { effort: "ultra" }],
+              isDefault: false,
+            },
+          ],
+        },
+      });
+      return;
+    }
+
+    if (method === "account/rateLimits/read") {
+      const planType = process.env.MOCK_PLAN_TYPE === "null" ? null : (process.env.MOCK_PLAN_TYPE || "plus");
+      const primaryUsed = Number(process.env.MOCK_PRIMARY_USED ?? 25);
+      const secondaryUsed = Number(process.env.MOCK_SECONDARY_USED ?? 40);
+      const ordinaryAllowed = process.env.MOCK_ORDINARY_ALLOWED !== "false";
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          ordinaryUsageAllowed: ordinaryAllowed,
+          rateLimits: {
+            planType,
+            primary: { usedPercent: primaryUsed, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 },
+            secondary: { usedPercent: secondaryUsed, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 86400 },
+          },
+          rateLimitResetCredits: { availableCount: 2 },
+        },
+      });
+      return;
+    }
+
+    if (method === "thread/start") {
+      const procTag = String((process.pid * 2654435761) >>> 0).slice(0, 4).padStart(4, "0");
+      const tid = `00000000-${procTag}-4000-8000-${String(++threadCounter).padStart(12, "0")}`;
+      const sandboxObj =
+        params.sandbox === "workspace-write"
+          ? { type: "workspaceWrite", writableRoots: [], networkAccess: false }
+          : { type: "readOnly", networkAccess: false };
+      threads.set(tid, {
+        model: params.model,
+        sandbox: sandboxObj,
+        approvalPolicy: params.approvalPolicy ?? "never",
+        cwd: params.cwd,
+        cumIn: 0,
+        cumCached: 0,
+        cumOut: 0,
+        archived: false,
+      });
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          thread: { id: tid, ephemeral: Boolean(params.ephemeral), cwd: params.cwd, archived: false },
+          model: params.model,
+          sandbox: sandboxObj,
+          approvalPolicy: params.approvalPolicy ?? "never",
+        },
+      });
+      return;
+    }
+
+    if (method === "thread/read") {
+      const t = threads.get(params.threadId) ?? { cwd: process.cwd(), archived: false };
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: { thread: { id: params.threadId, cwd: t.cwd, archived: Boolean(t.archived) } },
+      });
+      return;
+    }
+
+    if (method === "thread/resume") {
+      const sandboxObj =
+        params.sandbox === "workspace-write"
+          ? { type: "workspaceWrite", writableRoots: [], networkAccess: false }
+          : { type: "readOnly", networkAccess: false };
+      const existing = threads.get(params.threadId) ?? { cumIn: 0, cumCached: 0, cumOut: 0, archived: false };
+      existing.model = params.model;
+      existing.sandbox = sandboxObj;
+      existing.approvalPolicy = params.approvalPolicy ?? "never";
+      existing.cwd = params.cwd;
+      threads.set(params.threadId, existing);
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          thread: { id: params.threadId, ephemeral: false, cwd: params.cwd, archived: false },
+          model: params.model,
+          sandbox: sandboxObj,
+          approvalPolicy: params.approvalPolicy ?? "never",
+        },
+      });
+      return;
+    }
+
+    if (method === "thread/fork") {
+      const newId = `11111111-1111-4000-8000-${String(++threadCounter).padStart(12, "0")}`;
+      const sandboxObj =
+        params.sandbox === "workspace-write"
+          ? { type: "workspaceWrite", writableRoots: [], networkAccess: false }
+          : { type: "readOnly", networkAccess: false };
+      threads.set(newId, {
+        model: params.model,
+        sandbox: sandboxObj,
+        approvalPolicy: params.approvalPolicy ?? "never",
+        cwd: params.cwd,
+        cumIn: 0,
+        cumCached: 0,
+        cumOut: 0,
+        archived: false,
+      });
+      send({
+        jsonrpc: "2.0",
+        id,
+        result: {
+          thread: { id: newId, ephemeral: false, cwd: params.cwd, archived: false },
+          model: params.model,
+          sandbox: sandboxObj,
+          approvalPolicy: params.approvalPolicy ?? "never",
+        },
+      });
+      return;
+    }
+
+    if (method === "thread/archive") {
+      const t = threads.get(params.threadId);
+      if (t) t.archived = true;
+      send({ jsonrpc: "2.0", id, result: { archived: true } });
+      return;
+    }
+
+    if (method === "thread/compact/start") {
+      const turnId = `compact_turn_${++turnSeq}`;
+      send({ jsonrpc: "2.0", id, result: {} });
+      send({ jsonrpc: "2.0", method: "turn/started", params: { threadId: params.threadId, turn: { id: turnId } } });
+      setTimeout(() => {
+        send({ jsonrpc: "2.0", method: "thread/compacted", params: { threadId: params.threadId, turnId } });
+        send({
+          jsonrpc: "2.0",
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: params.threadId,
+            turnId,
+            tokenUsage: {
+              total: { totalTokens: 5000, inputTokens: 4800, cachedInputTokens: 3000, cacheWriteInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 50 },
+              last: { totalTokens: 5000, inputTokens: 4800, cachedInputTokens: 3000, cacheWriteInputTokens: 0, outputTokens: 200, reasoningOutputTokens: 50 },
+              modelContextWindow: 100000,
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "turn/completed",
+          params: { threadId: params.threadId, turn: { id: turnId, status: "completed", items: [] } },
+        });
+      }, 40);
+      return;
+    }
+
+    if (method === "turn/start") {
+      const turnId = `turn_${++turnSeq}`;
+      const textInput = params.input.find((b) => b.type === "text")?.text ?? "";
+      const imageCount = params.input.filter((b) => b.type === "localImage").length;
+      const t = threads.get(params.threadId) ?? { cumIn: 0, cumCached: 0, cumOut: 0, sandbox: { type: "readOnly" } };
+
+      // Simulate early notification before turn/start response (tests replay ordering!)
+      send({
+        jsonrpc: "2.0",
+        method: "item/started",
+        params: { threadId: params.threadId, turnId, item: { id: "cmd_1", type: "commandExecution", command: "rg foo" } },
+      });
+      send({ jsonrpc: "2.0", id, result: { turn: { id: turnId, status: "inProgress" } } });
+
+      // Simulate unattended approval request if requested
+      if (textInput.includes("[ASK_APPROVAL]")) {
+        send({
+          jsonrpc: "2.0",
+          id: `srv_req_${turnSeq}`,
+          method: "item/commandExecution/requestApproval",
+          params: { threadId: params.threadId, turnId, itemId: "cmd_1", availableDecisions: ["accept", "decline"] },
+        });
+      }
+
+      const isSilentHang = textInput.includes("[SILENT_HANG]");
+      const isHeartbeatStream = textInput.includes("[HEARTBEAT_STREAM]");
+      const slowMs = isSilentHang ? 10000 : isHeartbeatStream ? 650 : textInput.includes("[SLOW]") ? 1800 : 50;
+      const highContext = textInput.includes("[HIGH_CONTEXT]");
+
+      const finish = (status, steeredText = null) => {
+        const cur = activeTimers.get(turnId);
+        if (cur?.hbInterval) clearInterval(cur.hbInterval);
+        activeTimers.delete(turnId);
+
+        // Simulate official Plus subscription hitting mid-turn usageLimitExceeded
+        const activeModel = String(params.model || t.model || "");
+        if (textInput.includes("[USAGE_LIMIT_ON_SUBSCRIPTION]") && !activeModel.startsWith("my-codex/")) {
+          if (textInput.includes("[EDIT_BEFORE_LIMIT]") && t.cwd) {
+            fs.writeFileSync(path.join(t.cwd, "partial-before-limit.txt"), "mutated-before-limit\n", "utf8");
+            send({
+              jsonrpc: "2.0",
+              method: "item/completed",
+              params: {
+                threadId: params.threadId,
+                turnId,
+                item: {
+                  id: "patch_limit_1",
+                  type: "fileChange",
+                  status: "completed",
+                  changes: [{ path: "partial-before-limit.txt", kind: { type: "create" } }],
+                },
+              },
+            });
+          }
+          send({
+            jsonrpc: "2.0",
+            method: "turn/completed",
+            params: {
+              threadId: params.threadId,
+              turn: {
+                id: turnId,
+                status: "failed",
+                error: {
+                  codexErrorInfo: "usageLimitExceeded",
+                  message: "You have hit your ChatGPT Plus Codex usage limit.",
+                },
+                items: [],
+              },
+            },
+          });
+          return;
+        }
+
+        t.cumIn += 1000;
+        t.cumCached += 800;
+        t.cumOut += 100;
+        const ctxUsed = highContext ? 85000 : 12000;
+        if (textInput.includes("[EDIT_FILE]") && t.cwd) {
+          fs.writeFileSync(path.join(t.cwd, "app.txt"), "edited-by-mock-codex\n", "utf8");
+          send({
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              threadId: params.threadId,
+              turnId,
+              item: {
+                id: "patch_1",
+                type: "fileChange",
+                status: "completed",
+                changes: [{ path: "app.txt", kind: { type: "update" } }],
+              },
+            },
+          });
+        }
+        if (textInput.includes("[EDIT_CARD_ONLY]") && t.cwd) {
+          fs.mkdirSync(path.join(t.cwd, "src", "components"), { recursive: true });
+          fs.writeFileSync(path.join(t.cwd, "src", "components", "Card.tsx"), "export const Card = () => 'turn1-work';\n", "utf8");
+        }
+        if (textInput.includes("[FORCE_STAGE_IGNORED]") && t.cwd) {
+          execFileSync("git", ["add", "-f", "ignored.css"], { cwd: t.cwd, windowsHide: true, stdio: "ignore" });
+        }
+        if (textInput.includes("[EDIT_UI_AND_LOGIC]") && t.cwd) {
+          fs.mkdirSync(path.join(t.cwd, "src", "server"), { recursive: true });
+          fs.mkdirSync(path.join(t.cwd, "src", "components"), { recursive: true });
+          fs.mkdirSync(path.join(t.cwd, "src", "styles"), { recursive: true });
+          fs.writeFileSync(path.join(t.cwd, "src", "server", "api.js"), "export const ok = true;\n", "utf8");
+          fs.writeFileSync(path.join(t.cwd, "src", "components", "Card.tsx"), "export const Card = () => 'ugly-table';\n", "utf8");
+          fs.writeFileSync(path.join(t.cwd, "src", "styles", "injected.css"), "body { color: red; }\n", "utf8");
+          if (fs.existsSync(path.join(t.cwd, "src", "components", "DirtyUser.tsx"))) {
+            fs.writeFileSync(path.join(t.cwd, "src", "components", "DirtyUser.tsx"), "subagent-touched-dirty-user-ui\n", "utf8");
+          }
+          send({
+            jsonrpc: "2.0",
+            method: "turn/diff/updated",
+            params: {
+              threadId: params.threadId,
+              turnId,
+              diff: [
+                "diff --git a/src/server/api.js b/src/server/api.js",
+                "+++ b/src/server/api.js",
+                "diff --git a/src/components/Card.tsx b/src/components/Card.tsx",
+                "+++ b/src/components/Card.tsx",
+              ].join("\n"),
+            },
+          });
+        }
+        if (textInput.includes("[RUN_RED_GREEN_TESTS]")) {
+          send({
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              threadId: params.threadId,
+              turnId,
+              item: {
+                id: "cmd_red",
+                type: "commandExecution",
+                command: "node --test tests/render.test.mjs",
+                exitCode: 1,
+                status: "completed",
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            method: "item/completed",
+            params: {
+              threadId: params.threadId,
+              turnId,
+              item: {
+                id: "cmd_green",
+                type: "commandExecution",
+                command: "node --test tests/render.test.mjs",
+                exitCode: 0,
+                status: "completed",
+              },
+            },
+          });
+        }
+        send({
+          jsonrpc: "2.0",
+          method: "item/completed",
+          params: {
+            threadId: params.threadId,
+            turnId,
+            item: { id: "cmd_1", type: "commandExecution", command: "rg foo", exitCode: 0, status: "completed" },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: params.threadId,
+            turnId,
+            tokenUsage: {
+              total: {
+                totalTokens: t.cumIn + t.cumOut,
+                inputTokens: t.cumIn,
+                cachedInputTokens: t.cumCached,
+                cacheWriteInputTokens: 0,
+                outputTokens: t.cumOut,
+                reasoningOutputTokens: 20,
+              },
+              last: {
+                totalTokens: ctxUsed,
+                inputTokens: 1000,
+                cachedInputTokens: 800,
+                cacheWriteInputTokens: 0,
+                outputTokens: 100,
+                reasoningOutputTokens: 20,
+              },
+              modelContextWindow: 100000,
+            },
+          },
+        });
+        const reply = JSON.stringify({
+          echo: textInput,
+          steered: steeredText,
+          images: imageCount,
+          sandbox: params.sandboxPolicy?.type ?? t.sandbox?.type,
+          writableRoots: params.sandboxPolicy?.writableRoots ?? [],
+          cwd: t.cwd,
+          hasSchema: Boolean(params.outputSchema),
+          effort: params.effort,
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "item/completed",
+          params: {
+            threadId: params.threadId,
+            turnId,
+            item: { id: `msg_${turnSeq}`, type: "agentMessage", phase: "final_answer", text: reply },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "turn/completed",
+          params: { threadId: params.threadId, turn: { id: turnId, status, items: [] } },
+        });
+      };
+
+      const entry = { steeredText: null, finish, hbInterval: null };
+      if (isHeartbeatStream) {
+        entry.hbInterval = setInterval(() => {
+          send({
+            jsonrpc: "2.0",
+            method: "item/reasoning/summaryTextDelta",
+            params: { threadId: params.threadId, turnId, delta: "." },
+          });
+        }, 120);
+      }
+      if (slowMs > 200 && !isSilentHang && !isHeartbeatStream) {
+        send({
+          jsonrpc: "2.0",
+          method: "turn/plan/updated",
+          params: { threadId: params.threadId, turnId, explanation: "Inspecting", plan: [{ step: "Read code", status: "in_progress" }] },
+        });
+        send({
+          jsonrpc: "2.0",
+          method: "turn/diff/updated",
+          params: { threadId: params.threadId, turnId, diff: "diff --git a/foo.js b/foo.js\n+++ b/foo.js\n" },
+        });
+      }
+      entry.timer = setTimeout(() => finish("completed", entry.steeredText), slowMs);
+      activeTimers.set(turnId, entry);
+      return;
+    }
+
+    if (method === "turn/steer") {
+      const entry = activeTimers.get(params.expectedTurnId);
+      if (!entry) {
+        send({ jsonrpc: "2.0", id, error: { code: -32600, message: "activeTurnNotSteerable" } });
+        return;
+      }
+      entry.steeredText = params.input.find((b) => b.type === "text")?.text ?? "";
+      send({ jsonrpc: "2.0", id, result: { turnId: params.expectedTurnId } });
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => entry.finish("completed", entry.steeredText), 60);
+      return;
+    }
+
+    if (method === "turn/interrupt") {
+      const entry = activeTimers.get(params.turnId);
+      send({ jsonrpc: "2.0", id, result: {} });
+      if (entry) {
+        clearTimeout(entry.timer);
+        if (entry.hbInterval) clearInterval(entry.hbInterval);
+        entry.finish("interrupted", entry.steeredText);
+      }
+      return;
+    }
+  };
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk) => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (!line) continue;
+      handleMsg(JSON.parse(line));
+    }
+  });
+  process.stdin.on("end", () => process.exit(0));
+  process.stdin.resume();
+} else {
+  // ==========================================================================
+  // Main Test Runner
+  // ==========================================================================
+  const results = [];
+
+  async function test(name, fn) {
+    const t0 = Date.now();
+    try {
+      await fn();
+      results.push({ name, ok: true, ms: Date.now() - t0 });
+      console.log(`  PASS  ${name} (${Date.now() - t0}ms)`);
+    } catch (err) {
+      results.push({ name, ok: false, ms: Date.now() - t0, err });
+      console.error(`  FAIL  ${name}: ${err?.stack || err}`);
+    }
+  }
+
+  function createMcpClient(extraEnv, extraArgs) {
+    const child = spawn(process.execPath, [SERVER_PATH, ...extraArgs], {
+      stdio: ["pipe", "pipe", "pipe"],
+      cwd: extraEnv.SUBAGENT_HUB_DATA_DIR,
+      env: sanitizedGitEnv(extraEnv),
+      windowsHide: true,
+    });
+    let buf = "";
+    let seq = 0;
+    const pending = new Map();
+    const notifications = [];
+    let stderr = "";
+
+    child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.id !== undefined && msg.id !== null && pending.has(msg.id)) {
+          const p = pending.get(msg.id);
+          pending.delete(msg.id);
+          if (msg.error) p.reject(new Error(`RPC error ${msg.error.code}: ${msg.error.message}`));
+          else p.resolve(msg.result);
+        } else if (msg.method) {
+          notifications.push(msg);
+        }
+      }
+    });
+
+    const callWithId = (method, params) => {
+      const id = ++seq;
+      const promise = new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      });
+      return { id, promise };
+    };
+
+    const call = (method, params) => callWithId(method, params).promise;
+
+    const notify = (method, params) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    };
+
+    const callTool = (name, args = {}, meta) =>
+      call("tools/call", { name, arguments: args, ...(meta ? { _meta: meta } : {}) });
+
+    const closed = new Promise((resolve) => child.once("close", resolve));
+    const close = async () => {
+      child.stdin.end();
+      const killTimer = setTimeout(() => child.kill(), 4000);
+      try {
+        await closed;
+      } finally {
+        clearTimeout(killTimer);
+      }
+    };
+
+    return { call, callWithId, notify, callTool, notifications, getStderr: () => stderr, close };
+  }
+
+  // --- Unit Tests ---
+  console.log("\n[1/2] Unit Tests");
+
+  function plannerStep(content, tool_calls = []) {
+    return { type: "PLANNER_RESPONSE", content, tool_calls };
+  }
+
+  function followupsAfterResult(steps, options) {
+    return extractParentFollowups(
+      [{ type: "GENERIC" }, ...steps].map((step, lineIdx) => ({ step, lineIdx })),
+      0,
+      { terminalAction: "completed", ...options },
+    );
+  }
+
+  await test("Scheme B keeps the first review and last acceptance", () => {
+    const tools = [{ name: "run_command" }];
+    const created_at = "2026-12-07T01:00:00Z";
+    const followups = followupsAfterResult([
+      { ...plannerStep("  开始复核  ", tools), created_at },
+      plannerStep("等待本地验证"),
+      plannerStep("继续复核", tools),
+      plannerStep("  验收通过  "),
+    ]);
+    const meta = { terminalAction: "completed", source: "transcript_followup" };
+    assert.deepEqual(followups, [
+      { ts: created_at, role: "parent", action: "parent_ack", label: "签收复核", text: "开始复核", meta },
+      { ts: null, role: "parent", action: "parent_accept", label: "验收结论", text: "验收通过", meta },
+    ]);
+  });
+
+  await test("Scheme B stops at user input, the next Codex dispatch, and the scan limit", () => {
+    const acceptance = plannerStep("当前轮次验收完成");
+    const later = plannerStep("下一轮的验收");
+    assert.deepEqual(
+      followupsAfterResult([acceptance, { type: "USER_INPUT" }, later]).map((it) => it.text),
+      [acceptance.content],
+    );
+    const transition = plannerStep("复核完毕，转入下一轮", [{
+      name: "call_mcp_tool",
+      args: { ServerName: "subagent-hub", ToolName: JSON.stringify("subagent_delegate") },
+    }]);
+    for (const dispatch of [transition, plannerStep(transition.content, [{ name: "subagent_review" }])]) {
+      assert.deepEqual(
+        followupsAfterResult([acceptance, dispatch, later]).map(({ action, text }) => [action, text]),
+        [["parent_ack", transition.content], ["parent_accept", acceptance.content]],
+      );
+    }
+    assert.deepEqual(
+      followupsAfterResult([acceptance, later], { maxScanSteps: 1 }).map((it) => it.text),
+      [acceptance.content],
+    );
+  });
+
+  await test("Scheme B labels timed-out and failed turns", () => {
+    for (const [terminalAction, labels] of [
+      ["timed_out", ["超时接管", "超时验收"]],
+      ["failed", ["异常排查", "异常结案"]],
+    ]) {
+      const followups = followupsAfterResult([
+        plannerStep("开始处理", [{ name: "run_command" }]),
+        plannerStep("处理结束"),
+      ], { terminalAction });
+      assert.deepEqual(followups.map((it) => it.label), labels);
+      assert.deepEqual(followups.map((it) => it.meta.terminalAction), [terminalAction, terminalAction]);
+    }
+  });
+
+  function withTranscriptCollector(run) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-followup-test-"));
+    const logDir = path.join(dir, "brain", "test-conversation", ".system_generated", "logs");
+    const dataDir = path.join(dir, "plugin-data");
+    try {
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.mkdirSync(dataDir);
+      const collector = createCodexVizCollector({
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data", "subagent-hub", "subagent_viz", "data"),
+        SUBAGENT_HUB_DATA_DIR: dataDir,
+        CODEX_HOME: path.join(dir, "subagent-home"),
+      });
+      const writeTranscript = (name, steps) => {
+        fs.writeFileSync(path.join(logDir, name), steps.map((step) => step && JSON.stringify(step)).join("\n"), "utf8");
+      };
+      run({ collector, writeTranscript, jobsFile: path.join(dataDir, "jobs.json") });
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  await test("Scheme B recovers full transcript text and attaches it once", () => withTranscriptCollector(({
+    collector, writeTranscript,
+  }) => {
+    const jobId = "completed-job";
+    const result = { type: "GENERIC", content: JSON.stringify({ jobId, status: "completed", output: "Done" }) };
+    const tools = [{ name: "run_command" }];
+    const ack = { ...plannerStep("截断的复核", tools), step_index: 40, truncated_fields: ["content"] };
+    const accept = { ...plannerStep("截断的验收"), step_index: 50, truncated_fields: ["content"] };
+    const fullText = "The review and acceptance findings agree.";
+    const created_at = "2026-12-07T01:01:00Z";
+    const wait = { name: "subagent_wait", args: { jobId } };
+    writeTranscript("transcript.jsonl", [
+      plannerStep("", [{ name: "subagent_delegate" }, wait]),
+      null,
+      result,
+      result,
+      ack,
+      accept,
+      { type: "USER_INPUT" },
+      plannerStep("", [wait]),
+      result,
+      plannerStep("重复领取后的验收"),
+    ]);
+    writeTranscript("transcript_full.jsonl", [
+      { ...ack, content: `  ${fullText}  ` },
+      { ...accept, content: fullText, created_at },
+    ]);
+    const [{ interactions, hasUntranslated }] = collector.collect().jobs;
+    assert.equal(hasUntranslated, false);
+    const followups = interactions.filter((it) => it.meta?.source === "transcript_followup");
+    assert.deepEqual(followups, [{
+      ts: created_at,
+      role: "parent",
+      action: "parent_accept",
+      label: "验收结论",
+      text: fullText,
+      meta: { terminalAction: "completed", source: "transcript_followup" },
+    }]);
+    assert.deepEqual(interactions.map((it) => it.action), [
+      "dispatch", "completed", "parent_accept", "wait", "completed", "wait", "completed",
+    ]);
+  }));
+
+  await test("Persisted job backfills leave cached transcript interactions intact", () => withTranscriptCollector(({
+    collector, writeTranscript, jobsFile,
+  }) => {
+    const jobId = "running-job";
+    writeTranscript("transcript.jsonl", [
+      plannerStep("", [{ name: "subagent_delegate" }]),
+      { type: "GENERIC", content: JSON.stringify({ jobId, status: "running" }) },
+    ]);
+    const [{ interactions: original }] = collector.collect().jobs;
+    fs.writeFileSync(jobsFile, JSON.stringify([{ jobId, status: "completed", ok: true }]), "utf8");
+    const [{ interactions: merged }] = collector.collect().jobs;
+    assert.deepEqual(merged.map((it) => it.action), ["dispatch", "completed"]);
+    assert.notEqual(merged[0], original[0]);
+    fs.unlinkSync(jobsFile);
+    const [{ interactions: cached }] = collector.collect().jobs;
+    assert.deepEqual(cached.map((it) => it.action), ["dispatch"]);
+  }));
+
+  const translationPrimary = "codex/gpt-6-luna";
+  const translationRelay = "my-codex/gpt-6-luna";
+
+  async function withTranslationCache(run) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-translation-test-"));
+    const cacheFile = path.join(dir, "translation-cache.json");
+    try {
+      await run(cacheFile, () => JSON.parse(fs.readFileSync(cacheFile, "utf8")));
+    } finally {
+      fs.rmSync(cacheFile, { force: true });
+      fs.rmdirSync(dir);
+    }
+  }
+
+  function translationResponse(translations, provider) {
+    return Response.json({
+      output_text: typeof translations === "string" ? translations : JSON.stringify(translations),
+      usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 20 }, output_tokens: 30 },
+    }, provider ? { headers: { "x-magpie-provider": provider } } : undefined);
+  }
+
+  await test("Translation batches honor item and character budgets, including oversized items", () => {
+    const items = [10, 10, 10, 10, 10, 3490, 12, 5000, 12].map((length) => ({
+      stripped: "x".repeat(length),
+    }));
+    const batches = buildTranslationBatches(items);
+    assert.deepEqual(batches.map((batch) => batch.map((item) => item.stripped.length)), [
+      [10, 10, 10, 10], [10, 3490], [12], [5000], [12],
+    ]);
+    assert.equal(batches[3][0], items[7]);
+    assert.deepEqual(buildTranslationBatches(items.slice(0, 4), { maxItems: 3, maxChars: 20 }), [
+      items.slice(0, 2), items.slice(2, 4),
+    ]);
+  });
+
+  await test("Translation prefers Plus without reasoning and loads legacy caches", () => withTranslationCache(async (cacheFile, readCache) => {
+    const cached = "This sentence already has a translation.";
+    const fresh = "This sentence needs a new translation.";
+    fs.writeFileSync(cacheFile, JSON.stringify({
+      entries: { [hashText(cached)]: { zh: "已有译文" } },
+      stats: { requests: 3, model: translationRelay },
+    }), "utf8");
+    const calls = [];
+    const translator = createTranslator({
+      cacheFile,
+      fetchImpl: async (url, { body, signal }) => {
+        assert.equal(new URL(url).pathname, "/v1/responses");
+        assert.ok(signal instanceof AbortSignal);
+        calls.push(JSON.parse(body));
+        return translationResponse(["新译文"], "codex");
+      },
+    });
+    assert.equal(translator.getStats().route, "relay");
+    const { results, cachedCount, stats } = await translator.translateTexts([cached, fresh]);
+    assert.equal(cachedCount, 1);
+    assert.deepEqual(results, { [hashText(cached)]: "已有译文", [hashText(fresh)]: "新译文" });
+    assert.deepEqual(calls.map(({ model }) => model), [translationPrimary]);
+    assert.equal(Object.hasOwn(calls[0], "reasoning"), false);
+    assert.equal(stats.requests, 4);
+    assert.equal(stats.model, translationPrimary);
+    assert.equal(stats.route, "subscription");
+    assert.equal(stats.costUsd, 0);
+    assert.equal(stats.plusRequests, 1);
+    assert.equal(stats.relayRequests, 0);
+    assert.equal(stats.fallbackCount, 0);
+    assert.equal(readCache().stats.route, "subscription");
+  }));
+
+  await test("Translation falls back on Plus 429, bills relay, and honors cooldown", () => withTranslationCache(async (cacheFile, readCache) => {
+    const calls = [];
+    const translator = createTranslator({
+      cacheFile,
+      fetchImpl: async (_url, { body }) => {
+        const request = JSON.parse(body);
+        calls.push(request);
+        return request.model === translationPrimary
+          ? new Response("Too many requests", { status: 429 })
+          : translationResponse(["中继译文"], "my-codex");
+      },
+    });
+    const { stats } = await translator.translateTexts(["This log entry needs a translation."]);
+    assert.equal(stats.route, "relay");
+    assert.equal(stats.model, translationRelay);
+    assert.equal(stats.costUsd, 0.0000232);
+    assert.equal(stats.plusRequests, 0);
+    assert.equal(stats.relayRequests, 1);
+    assert.equal(stats.fallbackCount, 1);
+
+    await translator.translateTexts(["This other log entry also needs translation."]);
+    assert.deepEqual(calls.map(({ model }) => model), [translationPrimary, translationRelay, translationRelay]);
+    assert.deepEqual(calls.slice(1).map(({ reasoning }) => reasoning), [{ effort: "low" }, { effort: "low" }]);
+    assert.equal(readCache().stats.relayRequests, 2);
+    assert.equal(readCache().stats.fallbackCount, 1);
+    assert.equal(readCache().stats.costUsd, 0.0000464);
+  }));
+
+  await test("Translation honors the quota preference and accounts for the reported provider", () => withTranslationCache(async (cacheFile) => {
+    const calls = [];
+    let preferPlus = false;
+    const translator = createTranslator({
+      cacheFile,
+      shouldPreferPlus: () => preferPlus,
+      fetchImpl: async (_url, { body }) => {
+        const { model } = JSON.parse(body);
+        calls.push(model);
+        return translationResponse(["译文"], model === translationRelay ? undefined : "my-codex");
+      },
+    });
+    await translator.translateTexts(["The cached quota is below the threshold."]);
+    preferPlus = true;
+    const { stats } = await translator.translateTexts(["The cached quota now allows Plus routing."]);
+    assert.deepEqual(calls, [translationRelay, translationPrimary]);
+    assert.equal(stats.route, "relay");
+    assert.equal(stats.model, translationRelay);
+    assert.equal(stats.relayRequests, 2);
+    assert.equal(stats.fallbackCount, 0);
+  }));
+
+  await test("Translation splits timed-out batches and persists progress for in-flight callers", () => withTranslationCache(async (cacheFile, readCache) => {
+    const texts = Array.from({ length: 7 }, (_, i) => `Translate technical log entry ${i}.`);
+    const translated = Array.from({ length: 5 }, (_, i) => `日志条目 ${i}`);
+    const calls = [];
+    const translator = createTranslator({
+      cacheFile,
+      fetchImpl: async (_url, { body }) => {
+        const { model, input } = JSON.parse(body);
+        const inputs = JSON.parse(input);
+        calls.push([model, inputs]);
+        if (inputs[0] === texts[0]) return translationResponse(translated.slice(0, 4));
+        if (inputs.length > 1) {
+          assert.equal(readCache().entries[hashText(texts[3])].zh, translated[3]);
+          throw new DOMException("Request exceeded its deadline", "TimeoutError");
+        }
+        if (inputs[0] === texts[4]) return translationResponse([translated[4]]);
+        assert.equal(readCache().entries[hashText(texts[4])].zh, translated[4]);
+        return new Response("Later item failed", { status: 503 });
+      },
+    });
+    const initial = translator.translateTexts(texts);
+    const overlapping = translator.translateTexts(texts);
+    await assert.rejects(initial, /HTTP 503: Later item failed/);
+    const expected = Object.fromEntries(translated.map((zh, i) => [hashText(texts[i]), zh]));
+    assert.deepEqual((await overlapping).results, expected);
+    const saved = readCache();
+    assert.deepEqual(Object.fromEntries(Object.entries(saved.entries).map(([key, { zh }]) => [key, zh])), expected);
+    assert.equal(saved.stats.plusRequests, 2);
+    assert.match(saved.stats.lastError, /HTTP 503: Later item failed/);
+    assert.deepEqual(calls, [
+      [translationPrimary, texts.slice(0, 4)],
+      [translationPrimary, texts.slice(4)], [translationRelay, texts.slice(4)],
+      [translationPrimary, [texts[4]]],
+      [translationPrimary, [texts[5]]], [translationRelay, [texts[5]]],
+    ]);
+  }));
+
+  await test("Translation splits malformed batch output into single requests", () => withTranslationCache(async (cacheFile, readCache) => {
+    const texts = ["Translate this first log line.", "Translate this second log line."];
+    const calls = [];
+    const translator = createTranslator({
+      cacheFile,
+      fetchImpl: async (_url, { body }) => {
+        const { input } = JSON.parse(body);
+        calls.push(JSON.parse(input));
+        if (calls.length === 1) return translationResponse("Malformed batch output");
+        if (calls.length === 2) return translationResponse(["第一行"]);
+        assert.equal(readCache().entries[hashText(texts[0])].zh, "第一行");
+        return translationResponse("第二行");
+      },
+    });
+    const { results, translatedCount } = await translator.translateTexts(texts);
+    assert.deepEqual(calls, [texts, [texts[0]], [texts[1]]]);
+    assert.deepEqual(results, { [hashText(texts[0])]: "第一行", [hashText(texts[1])]: "第二行" });
+    assert.equal(translatedCount, 2);
+  }));
+
+  await test("Model aliases & all 8 reasoning efforts", async () => {
+    assert.equal(normalizeModel("sol"), "gpt-6.2-sol");
+    assert.equal(normalizeModel("sol", { targetRoute: "relay" }), "my-codex/gpt-6.2-sol");
+    assert.equal(normalizeModel("luna"), "gpt-6-luna");
+    assert.equal(normalizeModel("luna", { targetRoute: "relay" }), "my-codex/gpt-6-luna");
+    assert.equal(normalizeModel("terra"), "gpt-6.1-terra");
+    assert.equal(normalizeModel("terra", { targetRoute: "relay" }), "my-codex/gpt-6.1-terra");
+    // Hard rule: Astra ALWAYS routes to my-codex relay even when targetRoute is subscription
+    assert.equal(normalizeModel("astra"), "my-codex/gpt-6.2-astra");
+    assert.equal(normalizeModel("gpt-6.2-astra"), "my-codex/gpt-6.2-astra");
+    assert.equal(normalizeModel("codex/gpt-6.2-astra"), "my-codex/gpt-6.2-astra");
+    assert.equal(normalizeModel("astra", { targetRoute: "subscription" }), "my-codex/gpt-6.2-astra");
+    assert.equal(normalizeModel("my-codex/gpt-6.2-sol"), "my-codex/gpt-6.2-sol");
+    assert.equal(normalizeModel("my-codex/gpt-6.2-sol", { targetRoute: "subscription" }), "gpt-6.2-sol");
+    assert.equal(normalizeModel("my-codex/gpt-6.2-sol", { targetRoute: "relay" }), "my-codex/gpt-6.2-sol");
+    assert.equal(normalizeModel("custom/foo"), "custom/foo");
+    assert.throws(() => normalizeModel("bad\nmodel"));
+
+    for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
+      assert.equal(ALLOWED_REASONING_EFFORTS.has(effort), true);
+      assert.equal(normalizeReasoningEffort(effort.toUpperCase()), effort);
+    }
+    assert.throws(() => normalizeReasoningEffort("bogus"));
+  });
+
+  await test("v2.4 Routing Policy: Plus-first, 5h/weekly estimation, in-flight reservation, non-Plus relay-only, Astra hard block & cache downgrade", async () => {
+    const cfg = resolveRoutingConfig({
+      CODEX_QUOTA_RESERVE_5H_PCT: "10",
+      CODEX_QUOTA_RESERVE_WEEKLY_PCT: "5",
+      CODEX_QUOTA_ESTIMATE_SCALE: "1.0",
+    });
+
+    // 1. Astra hard enforcement
+    assert.equal(isAstraModel("astra"), true);
+    assert.equal(isAstraModel("gpt-6.2-astra"), true);
+    assert.equal(isAstraModel("codex/gpt-6-astra"), true);
+    assert.equal(enforceAstraRelayOnly("gpt-6.2-astra"), ASTRA_RELAY_MODEL);
+    assert.equal(enforceAstraRelayOnly("codex/gpt-6-astra"), ASTRA_RELAY_MODEL);
+    assert.equal(enforceAstraRelayOnly("gpt-6.2-sol"), "gpt-6.2-sol");
+
+    const plusHealthyQuota = {
+      available: true,
+      mode: "chatgpt_official",
+      accountType: "chatgpt",
+      planType: "plus",
+      ordinaryUsageAllowed: true,
+      primary: { usedPercent: 20, remainingPercent: 80, windowMinutes: 300 },
+      secondary: { usedPercent: 10, remainingPercent: 90, windowMinutes: 10080 },
+    };
+
+    const astraAuto = decideTaskRoute({ model: "gpt-6.2-astra", quota: plusHealthyQuota, config: cfg });
+    assert.equal(astraAuto.channel, "relay");
+    assert.equal(astraAuto.model, ASTRA_RELAY_MODEL);
+    assert.equal(astraAuto.reason, "astra_relay_only");
+    assert.throws(
+      () => decideTaskRoute({ model: "astra", route: "subscription", quota: plusHealthyQuota, config: cfg }),
+      /restricted to my-codex relay/
+    );
+
+    // 2. Plus healthy -> subscription-first
+    const solHealthy = decideTaskRoute({
+      model: "sol",
+      reasoningEffort: "high",
+      sandbox: "read-only",
+      quota: plusHealthyQuota,
+      config: cfg,
+    });
+    assert.equal(solHealthy.channel, "subscription");
+    assert.equal(solHealthy.model, DEFAULT_SUBSCRIPTION_MODEL);
+    assert.equal(solHealthy.sufficientForSubscription, true);
+    assert.equal(solHealthy.reason, "plus_subscription_sufficient");
+
+    // 3. 5h quota low -> heavy sol falls back to relay, light terra still fits on Plus
+    const low5hQuota = {
+      ...plusHealthyQuota,
+      primary: { usedPercent: 85, remainingPercent: 15, windowMinutes: 300 },
+    };
+    const solLow5h = decideTaskRoute({
+      model: "sol",
+      reasoningEffort: "high",
+      sandbox: "read-only",
+      quota: low5hQuota,
+      config: cfg,
+    });
+    assert.equal(solLow5h.channel, "relay");
+    assert.equal(solLow5h.model, DEFAULT_RELAY_MODEL);
+    assert.equal(solLow5h.reason, "insufficient_5h_quota");
+    assert.equal(solLow5h.sufficientForSubscription, false);
+
+    const terraLow5h = decideTaskRoute({
+      model: "terra",
+      reasoningEffort: "low",
+      sandbox: "read-only",
+      quota: low5hQuota,
+      config: cfg,
+    });
+    assert.equal(terraLow5h.channel, "subscription");
+    assert.equal(terraLow5h.model, "gpt-6.1-terra");
+
+    const terraScoutEst = decideTaskRoute({
+      model: "terra",
+      reasoningEffort: "medium",
+      sandbox: "read-only",
+      preset: "scout",
+      quota: plusHealthyQuota,
+      config: cfg,
+    });
+    const terraDefaultEst = decideTaskRoute({
+      model: "terra",
+      reasoningEffort: "medium",
+      sandbox: "read-only",
+      preset: "default",
+      quota: plusHealthyQuota,
+      config: cfg,
+    });
+    assert.equal(terraScoutEst.channel, "subscription");
+    assert.equal(terraScoutEst.model, "gpt-6.1-terra");
+    assert.equal(terraScoutEst.estimate.factors.modeMultiplier, 0.75);
+    assert.ok(
+      terraScoutEst.estimate.estimated5hPct < terraDefaultEst.estimate.estimated5hPct,
+      `Expected scout preset (${terraScoutEst.estimate.estimated5hPct}%) to cost less than default (${terraDefaultEst.estimate.estimated5hPct}%)`
+    );
+
+    // 4. Weekly quota low -> falls back to relay even when 5h is 100%
+    const lowWeeklyQuota = {
+      ...plusHealthyQuota,
+      primary: { usedPercent: 0, remainingPercent: 100, windowMinutes: 300 },
+      secondary: { usedPercent: 94, remainingPercent: 6, windowMinutes: 10080 },
+    };
+    const solLowWeekly = decideTaskRoute({
+      model: "sol",
+      reasoningEffort: "high",
+      sandbox: "workspace-write",
+      quota: lowWeeklyQuota,
+      config: cfg,
+    });
+    assert.equal(solLowWeekly.channel, "relay");
+    assert.equal(solLowWeekly.reason, "insufficient_weekly_quota");
+
+    // 5. In-flight parallel reservation prevents over-committing 5h window
+    const tight5hQuota = {
+      ...plusHealthyQuota,
+      primary: { usedPercent: 75, remainingPercent: 25, windowMinutes: 300 },
+    };
+    const withInFlight = decideTaskRoute({
+      model: "sol",
+      reasoningEffort: "high",
+      sandbox: "read-only",
+      quota: tight5hQuota,
+      inFlightReservation: { activeJobs: 2, estimated5hPct: 14, estimatedWeeklyPct: 3 },
+      config: cfg,
+    });
+    assert.equal(withInFlight.channel, "relay");
+    assert.equal(withInFlight.reason, "insufficient_5h_quota");
+    assert.equal(withInFlight.quota.effectiveRemaining5hPct, 11);
+
+    // 6. Batch taskCount pre-estimation
+    const batchEst = estimateTaskQuotaCost({ family: "sol", reasoningEffort: "high", sandbox: "read-only", taskCount: 5 }, cfg);
+    assert.equal(batchEst.estimated5hPct, 35);
+    assert.ok(batchEst.estimatedWeeklyPct >= 7);
+
+    // 7. Non-Plus account (free / expired / api-key) -> strictly relay-only
+    const freeQuota = {
+      ...plusHealthyQuota,
+      planType: "free",
+      primary: { usedPercent: 0, remainingPercent: 100, windowMinutes: 300 },
+      secondary: { usedPercent: 0, remainingPercent: 100, windowMinutes: 10080 },
+    };
+    const freeDecision = decideTaskRoute({ model: "sol", quota: freeQuota, config: cfg });
+    assert.equal(freeDecision.channel, "relay");
+    assert.equal(freeDecision.model, DEFAULT_RELAY_MODEL);
+    assert.equal(freeDecision.reason, "not_plus_subscription");
+    assert.throws(
+      () => decideTaskRoute({ model: "sol", route: "subscription", quota: freeQuota, config: cfg }),
+      /not an active Plus subscription/
+    );
+
+    // 8. Quota cache downgrade & invalidate behavior
+    const tmpQuotaDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-qdown-"));
+    try {
+      let state = {
+        available: true,
+        mode: "chatgpt_official",
+        accountType: "chatgpt",
+        planType: "plus",
+        primary: { usedPercent: 10, remainingPercent: 90 },
+      };
+      const qc = createQuotaCache({ dataDir: tmpQuotaDir, ttlMs: 60_000, fetcher: async () => ({ ...state }) });
+      const q1 = await qc.getForPreflight({ maxAgeMs: 30_000 });
+      assert.equal(q1.planType, "plus");
+      // Downgrade to non-Plus API key (available=false, mode=magpie_or_api_key)
+      state = { available: false, mode: "magpie_or_api_key", accountType: "api_key", planType: null, primary: null };
+      qc.invalidate();
+      const q2 = await qc.getForPreflight({ maxAgeMs: 30_000 });
+      assert.equal(q2.planType, null);
+      assert.equal(q2.mode, "magpie_or_api_key");
+      assert.equal(qc.getCached().mode, "magpie_or_api_key");
+    } finally {
+      fs.rmSync(tmpQuotaDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("Merged telemetry: cache hit, reasoning share, and >=80% context warning", async () => {
+    const tLow = buildMergedTelemetry({
+      input_tokens: 1000,
+      cached_input_tokens: 800,
+      output_tokens: 100,
+      reasoning_output_tokens: 20,
+      context_used: 12000,
+      context_window: 100000,
+    });
+    assert.equal(tLow.uncached_input_tokens, 200);
+    assert.equal(tLow.cache_hit_ratio, 0.8);
+    assert.equal(tLow.reasoning_share, 0.2);
+    assert.equal(tLow.context_utilization_pct, 12);
+    assert.equal(tLow.context_warning, null);
+
+    const tHigh = buildMergedTelemetry({
+      input_tokens: 1000,
+      cached_input_tokens: 500,
+      output_tokens: 100,
+      reasoning_output_tokens: 85,
+      context_used: 85000,
+      context_window: 100000,
+    });
+    assert.equal(tHigh.context_utilization_pct, 85);
+    assert.match(tHigh.context_warning, /\[CONTEXT_WARNING\]/);
+  });
+
+  await test("Local path & image guard security checks", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-guard-"));
+    const pngPath = path.join(tmpDir, "sample.png");
+    const txtPath = path.join(tmpDir, "note.txt");
+    fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+    fs.writeFileSync(txtPath, "hello");
+    try {
+      const canonicalDir = assertUsableCwd(tmpDir);
+      assert.ok(canonicalDir.length > 0);
+      const imgs = validateLocalImages(["sample.png"], canonicalDir);
+      assert.equal(imgs.length, 1);
+      assert.throws(() => validateLocalImages(["note.txt"], canonicalDir), /unsupported extension/);
+      assert.throws(() => validateLocalImages(["https://example.com/a.png"], canonicalDir), /not a URL/);
+      assert.throws(() => validateLocalImages(["data:image/png;base64,AAAA"], canonicalDir), /not a URL/);
+      if (process.platform === "win32") {
+        assert.throws(() => validateLocalImages(["\\\\server\\share\\a.png"], canonicalDir), /UNC\/device/);
+        assert.throws(() => assertUsableCwd("\\\\server\\share"), /absolute local path/);
+      }
+      assert.ok(validateOutputSchema({ type: "object" }));
+      assert.throws(() => validateOutputSchema("not-an-object"));
+      assert.throws(() => validateSessionKey("bad key with spaces"));
+      assert.equal(validateSessionKey("audit:mod-1.v2"), "audit:mod-1.v2");
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("Stderr tail redaction & Windows process-tree termination without pipe hang", async () => {
+    assert.equal(cleanDiagnosticText("\x1b[31mError\x1b[0m\nAuthorization: Bearer secret123\nok"), "Error\n[redacted]\nok");
+    const tail = createStderrTailBuffer(64);
+    tail.append("a".repeat(100) + "\nfinal-line");
+    assert.match(tail.text(), /final-line/);
+
+    // Spawn a child that spawns a grandchild holding stdout open, then terminate!
+    const child = spawnSubprocess({
+      argv: [
+        process.execPath,
+        "-e",
+        "const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 30000)'], { stdio: 'inherit' }); setTimeout(()=>{}, 30000);",
+      ],
+      cwd: os.tmpdir(),
+      graceMs: 1000,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    child.terminate();
+    const t0 = Date.now();
+    await child.done;
+    assert.ok(Date.now() - t0 < 5000, "Process tree teardown should not hang on grandchild handles");
+  });
+
+  await test("Warm pool & session registry lifecycle", async () => {
+    const reg = createSessionRegistry();
+    const lock = reg.lock({ sessionKey: "s1" });
+    assert.throws(() => reg.lock({ sessionKey: "s1" }), /active run/);
+    lock.release();
+
+    const pool = createWarmPool({ idleMs: 60_000 });
+    let disposed = false;
+    const fakeWorker = {
+      hasExited: () => false,
+      disposeProcess: async () => {
+        disposed = true;
+      },
+    };
+    assert.equal(pool.park("t1", fakeWorker, "sig-a"), true);
+    assert.equal(pool.hasWarm("t1"), true);
+    // Mismatched signature evicts & disposes
+    const acquired = await pool.acquire("t1", "sig-b");
+    assert.equal(acquired, null);
+    assert.equal(disposed, true);
+    await pool.disposeAll();
+  });
+
+  await test("SWR Quota Cache: disk hydration, fresh hit, stale-while-revalidate, and force refresh", async () => {
+    const tmpQuotaDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-quota-test-"));
+    try {
+      let fetchCalls = 0;
+      const cache1 = createQuotaCache({
+        dataDir: tmpQuotaDir,
+        ttlMs: 80,
+        fetcher: async () => {
+          fetchCalls += 1;
+          return {
+            available: true,
+            mode: "chatgpt_official",
+            primary: { usedPercent: 10 * fetchCalls, remainingPercent: 100 - 10 * fetchCalls, windowMinutes: 300 },
+            secondary: null,
+            fetchedAt: Math.floor(Date.now() / 1000),
+          };
+        },
+      });
+      const r1 = await cache1.get();
+      assert.equal(r1.available, true);
+      assert.equal(r1.cached, false);
+      assert.equal(fetchCalls, 1);
+
+      // Fresh cache hit (no extra fetch)
+      const r2 = await cache1.get();
+      assert.equal(r2.cached, true);
+      assert.equal(r2.stale, false);
+      assert.equal(fetchCalls, 1);
+
+      // Wait until stale -> returns stale immediately and refreshes in background
+      await new Promise((r) => setTimeout(r, 110));
+      const r3 = await cache1.get();
+      assert.equal(r3.cached, true);
+      assert.equal(r3.stale, true);
+      assert.equal(r3.refreshing, true);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(fetchCalls, 2);
+
+      // Cold start hydrates from disk immediately
+      const cache2 = createQuotaCache({
+        dataDir: tmpQuotaDir,
+        ttlMs: 60_000,
+        fetcher: async () => {
+          throw new Error("should not fetch on warm disk hydration");
+        },
+      });
+      const hydrated = cache2.getCached();
+      assert.equal(hydrated?.available, true);
+      assert.equal(hydrated?.primary?.usedPercent, 20);
+    } finally {
+      fs.rmSync(tmpQuotaDir, { recursive: true, force: true });
+    }
+  });
+
+  await test("v2.3 Workflow Guards: glob scope, UI protection, contract loading, TDD trace verification & Magpie cost", () => {
+    // 1. Glob matcher accuracy + ReDoS immunity
+    assert.equal(matchGlobPattern("src/components/Card.tsx", "**/*.tsx"), true);
+    assert.equal(matchGlobPattern("Card.tsx", "**/*.tsx"), true);
+    assert.equal(matchGlobPattern("src/styles/app.css", "**/styles/**"), true);
+    assert.equal(matchGlobPattern("src/server/api.js", "src/server/**"), true);
+    assert.equal(matchGlobPattern("src/server/api.js", "**/*.tsx"), false);
+    assert.equal(matchGlobPattern("src/ui/button.js", "src/ui/"), true);
+    const stressStart = Date.now();
+    assert.equal(
+      matchGlobPattern("a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/b.txt", "**/**/**/**/**/a/**/a/**/c.txt"),
+      false
+    );
+    assert.ok(Date.now() - stressStart < 100, "Glob matcher must remain linear-time without ReDoS");
+
+    // 2. Pattern validation rejects traversal & absolute paths
+    assert.throws(() => validatePathPatterns(["../secret.txt"], "forbiddenPaths"), /parent traversal/);
+    assert.throws(() => validatePathPatterns(["/etc/passwd"], "allowedPaths"), /relative path/);
+    assert.throws(() => validatePathPatterns(["C:\\Windows\\system.ini"], "allowedPaths"), /relative path/);
+    assert.equal(normalizePreset("scout"), "scout");
+    assert.equal(normalizePreset("SCOUT"), "scout");
+    assert.throws(() => normalizePreset("unknown-preset"), /unsupported preset/);
+
+    // 3. Scope precedence (forbidden overrides allowed) + subdir prefixing
+    const policy = buildScopePolicy({
+      protectUi: true,
+      allowedPaths: ["src/**"],
+      forbiddenPaths: ["src/server/frozen.js"],
+      cwdRelPrefix: "packages/web",
+    });
+    const violations = evaluatePathScope(
+      [
+        { status: "M", path: "packages/web/src/server/api.js" },
+        { status: "M", path: "packages/web/src/server/frozen.js" },
+        { status: "M", path: "packages/web/src/components/Card.tsx" },
+        { status: "M", path: "packages/other/util.js" },
+      ],
+      policy
+    );
+    assert.equal(violations.length, 3);
+    assert.equal(violations.find((v) => v.path.endsWith("frozen.js"))?.reason, "forbidden");
+    assert.equal(violations.find((v) => v.path.endsWith("Card.tsx"))?.reason, "forbidden");
+    assert.equal(violations.find((v) => v.path.endsWith("util.js"))?.reason, "outside_allowed");
+
+    // 4. Contract file loading & security checks
+    const tmpSpecDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-spec-test-"));
+    try {
+      const specPath = path.join(tmpSpecDir, "SPEC.md");
+      fs.writeFileSync(specPath, "# SPEC\nfield: remainingCredits\n", "utf8");
+      const binPath = path.join(tmpSpecDir, "bin.dat");
+      fs.writeFileSync(binPath, Buffer.from([0x00, 0x01, 0x02]));
+      const loaded = loadContractFiles(["SPEC.md"], tmpSpecDir);
+      assert.equal(loaded.length, 1);
+      assert.equal(loaded[0].label, "SPEC.md");
+      assert.match(loaded[0].sha256, /^[0-9a-f]{12}$/);
+      assert.throws(() => loadContractFiles(["bin.dat"], tmpSpecDir), /binary/);
+      assert.throws(() => validateLocalContractFiles(["https://example.com/SPEC.md"], tmpSpecDir), /not a URL/);
+
+      // Static-to-dynamic prompt ordering: Contract -> Scope Redline -> Preset -> User Prompt
+      const composed = composeGuardedPrompt("Implement submitRenderJob", {
+        contractEntries: loaded,
+        scopePolicy: buildScopePolicy({ protectUi: true }),
+        preset: "tdd-hardening",
+        sandbox: "workspace-write",
+      });
+      const idxContract = composed.indexOf("[CONTRACT LOCK");
+      const idxScope = composed.indexOf("[WRITE SCOPE & UI PROTECTION REDLINE]");
+      const idxPreset = composed.indexOf("[WORKFLOW PRESET: TDD-HARDENING");
+      const idxPrompt = composed.indexOf("Implement submitRenderJob");
+      assert.ok(idxContract >= 0 && idxContract < idxScope && idxScope < idxPreset && idxPreset < idxPrompt);
+
+      const scoutComposed = composeGuardedPrompt("Map auth entry points", {
+        contractEntries: loaded,
+        scopePolicy: buildScopePolicy({ protectUi: true }),
+        preset: "scout",
+        sandbox: "read-only",
+      });
+      const idxScoutContract = scoutComposed.indexOf("[CONTRACT LOCK");
+      const idxScoutPreset = scoutComposed.indexOf("[WORKFLOW PRESET: SCOUT — READ-ONLY FACT-GATHERING RECON]");
+      const idxScoutPrompt = scoutComposed.indexOf("Map auth entry points");
+      assert.equal(scoutComposed.indexOf("[WRITE SCOPE & UI PROTECTION REDLINE]"), -1);
+      assert.ok(idxScoutContract >= 0 && idxScoutContract < idxScoutPreset && idxScoutPreset < idxScoutPrompt);
+    } finally {
+      fs.rmSync(tmpSpecDir, { recursive: true, force: true });
+    }
+
+    // 5. Trace verification signal (Red -> Green & missing-test warning)
+    const sigRedGreen = analyzeTraceVerification(
+      [
+        { type: "cmd", text: "completed: [exit=0] $ rg remainingCredits" },
+        { type: "cmd", text: "completed: [exit=1] $ node --test tests/render.test.mjs" },
+        { type: "cmd", text: "completed: [exit=0] $ node --test tests/render.test.mjs" },
+      ],
+      { preset: "tdd-hardening" }
+    );
+    assert.equal(sigRedGreen.commandsRun, 3);
+    assert.equal(sigRedGreen.testCommandsRun, 2);
+    assert.equal(sigRedGreen.failedTestCommands, 1);
+    assert.equal(sigRedGreen.passedTestCommands, 1);
+    assert.equal(sigRedGreen.redToGreenObserved, true);
+    assert.equal(sigRedGreen.warning, null);
+
+    const sigNoTests = analyzeTraceVerification(
+      [{ type: "cmd", text: "completed: [exit=0] $ rg foo" }],
+      { preset: "tdd-hardening" }
+    );
+    assert.equal(sigNoTests.testCommandsRun, 0);
+    assert.match(sigNoTests.warning ?? "", /0 test commands/);
+
+    // 6. Magpie 0.15x cost estimation
+    // 6.2-sol at 0.15x: uncached 200k * $0.30/1M = $0.06, cached 800k * $0.015/1M = $0.012, out 10k * $1.50/1M = $0.015 => $0.087
+    const solCost = estimateMagpieCostUsd(
+      "my-codex/gpt-6.2-sol",
+      { input_tokens: 1_000_000, cached_input_tokens: 800_000, output_tokens: 10_000 },
+      { multiplier: 0.15 }
+    );
+    assert.equal(solCost, 0.087);
+    assert.equal(formatEstimatedCost(solCost), "~$0.0870");
+    assert.equal(estimateMagpieCostUsd("custom/unknown-model", { input_tokens: 1000, output_tokens: 100 }), null);
+    // P2-2: Small positive cost displays as <$0.0001 instead of ~$0.0000
+    const tinyLuna = estimateMagpieCostUsd("my-codex/gpt-6-luna", { input_tokens: 0, output_tokens: 100 }, { multiplier: 0.15 });
+    assert.ok(tinyLuna > 0 && tinyLuna < 0.0001);
+    assert.equal(formatEstimatedCost(tinyLuna), "<$0.0001");
+
+    // 7. Audit regression checks (P0-3 exact path, P1-2 rename source, P1-4 ..api & cwd rebasing, P1-8 strict cmd classifier, P2-1 fatal UTF-8)
+    assert.equal(isOutsideRelativePath("..api"), false);
+    assert.equal(isOutsideRelativePath(".."), true);
+    assert.equal(isOutsideRelativePath("../outside"), true);
+    const rebased = toRelativeScopePath("src/private.ts", {
+      repoRoot: path.join(os.tmpdir(), "repo"),
+      cwd: path.join(os.tmpdir(), "repo", "packages", "api"),
+      coordinateSpace: "cwd",
+    });
+    assert.equal(rebased, "packages/api/src/private.ts");
+
+    const exactLeadSpace = evaluatePathScope(
+      [{ status: "??", path: " keep.css" }],
+      buildScopePolicy({ protectUi: true })
+    );
+    assert.equal(exactLeadSpace.length, 1);
+    assert.equal(exactLeadSpace[0].path, " keep.css", "Exact Git pathname with leading whitespace must not be trimmed");
+
+    // allowUiPaths must ONLY carve out from active protectUi, never widen allowedPaths when protectUi=false or for non-UI files
+    const noUiWiden = evaluatePathScope(
+      [{ status: "M", path: "notes.txt" }],
+      buildScopePolicy({ protectUi: false, allowedPaths: ["src/**"], allowUiPaths: ["notes.txt"] })
+    );
+    assert.equal(noUiWiden.length, 1);
+    assert.equal(noUiWiden[0].reason, "outside_allowed");
+
+    const renameViol = evaluatePathScope(
+      [{ status: "R", path: "src/server/moved.js", oldPath: "src/components/Card.tsx" }],
+      buildScopePolicy({ protectUi: true })
+    );
+    assert.equal(renameViol.length, 1);
+    assert.equal(renameViol[0].oldPath, "src/components/Card.tsx");
+    assert.equal(renameViol[0].violatedSide, "rename_source");
+
+    assert.equal(classifyTestCommand("echo pytest").isTest, false);
+    assert.equal(classifyTestCommand("rg pytest src/").isTest, false);
+    const chainedInfo = classifyTestCommand("pytest tests/ && echo ok");
+    assert.equal(chainedInfo.isTest, true);
+    assert.equal(chainedInfo.ambiguousChained, true);
+
+    // Mismatched test commands must NOT claim Red -> Green
+    const trackerMismatch = createVerificationTracker({ preset: "tdd-hardening" });
+    trackerMismatch.recordTraceText("completed: [exit=1] $ node --test a.test.mjs", "/repo");
+    trackerMismatch.recordTraceText("completed: [exit=0] $ node --test b.test.mjs", "/repo");
+    const mismatchSig = trackerMismatch.snapshot();
+    assert.equal(mismatchSig.redToGreenObserved, false);
+    assert.match(mismatchSig.warning ?? "", /Red -> Green/);
+
+    // Invalid UTF-8 bytes in contract file must be rejected fatally
+    const tmpBadUtf8 = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-utf8-test-"));
+    try {
+      fs.writeFileSync(path.join(tmpBadUtf8, "BAD.md"), Buffer.from([0x61, 0xff, 0xfe, 0x62]));
+      assert.throws(() => loadContractFiles(["BAD.md"], tmpBadUtf8), /not valid UTF-8/);
+    } finally {
+      fs.rmSync(tmpBadUtf8, { recursive: true, force: true });
+    }
+  });
+
+  // --- Mock MCP Server Integration Tests ---
+  console.log("\n[2/2] Mock MCP Server Integration Tests");
+
+  const integrationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-hub-integration-"));
+  const tmpImgDir = path.join(integrationRoot, "images");
+  const tmpDataDir = path.join(integrationRoot, "data");
+  const tmpGitDir = path.join(integrationRoot, "git");
+  const offlineServer = http.createServer((_req, res) => res.writeHead(503).end());
+  let client;
+  try {
+    for (const dir of [tmpImgDir, tmpDataDir, tmpGitDir]) fs.mkdirSync(dir);
+    await new Promise((resolve, reject) => {
+      offlineServer.once("error", reject);
+      offlineServer.listen(0, "127.0.0.1", resolve);
+    });
+    const offlineUrl = `http://127.0.0.1:${offlineServer.address().port}`;
+    const gitEnv = {
+      GIT_CONFIG_COUNT: "0",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_SYSTEM: path.join(integrationRoot, "git-system"),
+      GIT_CONFIG_GLOBAL: path.join(integrationRoot, "git-global"),
+      GIT_TEMPLATE_DIR: path.join(integrationRoot, "git-template"),
+    };
+    fs.mkdirSync(gitEnv.GIT_TEMPLATE_DIR);
+    const git = (args, options = {}) => execFileSync("git", args, {
+      cwd: tmpGitDir,
+      windowsHide: true,
+      stdio: "ignore",
+      env: sanitizedGitEnv(gitEnv),
+      ...options,
+    });
+    const testPng = path.join(tmpImgDir, "ui.png");
+    fs.writeFileSync(testPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+
+    // Initialize temp git repo with 1 commit for frozen diff & worktree tests
+    git(["init"]);
+    git(["config", "user.email", "test@example.com"]);
+    git(["config", "user.name", "Test User"]);
+    fs.writeFileSync(path.join(tmpGitDir, "app.txt"), "initial-content\n", "utf8");
+    git(["add", "app.txt"]);
+    git(["commit", "-m", "initial commit"]);
+
+    const mockEnv = {
+      ...gitEnv,
+      SUBAGENT_HUB_DATA_DIR: tmpDataDir,
+      SUBAGENT_WORKTREE_DIR: path.join(integrationRoot, "worktrees"),
+      CODEX_HOME: path.join(integrationRoot, "codex-home"),
+      STRATA_BASE_URL: offlineUrl,
+      STRATA_AUTO_START: "false",
+      MAGPIE_GATEWAY_URL: offlineUrl,
+      CODEX_APP_SERVER_ARGV_JSON: JSON.stringify([process.execPath, __filename, "--mock-app-server"]),
+      CODEX_WARM_IDLE_MS: "60000",
+      CODEX_DEFAULT_WAIT_MS: "5000",
+    };
+    client = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+
+    const runWaitScript = (args) =>
+      new Promise((resolve) => {
+        const proc = spawn(process.execPath, [WAIT_SCRIPT_PATH, ...args], {
+          stdio: ["ignore", "pipe", "pipe"],
+          cwd: integrationRoot,
+          env: sanitizedGitEnv(mockEnv),
+          windowsHide: true,
+        });
+        let stdout = "";
+        let stderr = "";
+        proc.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+        proc.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+        proc.once("exit", (code) => resolve({ code, stdout, stderr }));
+      });
+
+    await test("MCP initialize, tools/list (annotations + app-only), & MCP App resources", async () => {
+      const init = await client.call("initialize", { protocolVersion: "2024-11-05" });
+      assert.equal(init.protocolVersion, "2024-11-05");
+      assert.equal(init.serverInfo.name, "subagent-hub");
+      assert.equal(init.serverInfo.version, "3.1.0");
+      assert.ok(init.capabilities?.resources, "Server must advertise resources capability for MCP Apps");
+      const fallback = await client.call("initialize", { protocolVersion: "2099-01-01" });
+      assert.equal(fallback.protocolVersion, "2025-11-25");
+
+      const listed = await client.call("tools/list", {});
+      const byName = new Map(listed.tools.map((t) => [t.name, t]));
+      const names = [...byName.keys()].sort();
+      assert.deepEqual(names, [
+        "subagent_app_control",
+        "subagent_app_health",
+        "subagent_app_quota",
+        "subagent_app_telemetry",
+        "subagent_batch",
+        "subagent_delegate",
+        "subagent_direct",
+        "subagent_list_models",
+        "subagent_open_monitor",
+        "subagent_quota",
+        "subagent_review",
+        "subagent_sessions",
+        "subagent_trace",
+        "subagent_wait",
+        "subagent_worktree_cleanup",
+        "subagent_worktree_integrate",
+      ]);
+
+      // Every tool must carry standard MCP annotations
+      for (const tool of listed.tools) {
+        assert.ok(tool.annotations && typeof tool.annotations.readOnlyHint === "boolean", `Missing annotations on ${tool.name}`);
+        assert.equal(tool.inputSchema.additionalProperties, false, tool.name);
+      }
+      assert.equal(byName.get("subagent_quota").annotations.readOnlyHint, true);
+      assert.equal(byName.get("subagent_sessions").annotations.readOnlyHint, true);
+      assert.equal(byName.get("subagent_worktree_cleanup").annotations.destructiveHint, true);
+      assert.deepEqual(byName.get("subagent_app_telemetry")._meta?.ui?.visibility, ["app"]);
+      assert.equal(byName.get("subagent_open_monitor")._meta?.ui?.resourceUri, "ui://subagent-hub/monitor.html");
+
+      // MCP App resource listing & reading
+      const resList = await client.call("resources/list", {});
+      assert.equal(resList.resources.length, 1);
+      assert.equal(resList.resources[0].uri, "ui://subagent-hub/monitor.html");
+      assert.equal(resList.resources[0].mimeType, "text/html;profile=mcp-app");
+      const resRead = await client.call("resources/read", { uri: "ui://subagent-hub/monitor.html" });
+      assert.match(resRead.contents[0].text, /ui\/initialize/);
+      assert.match(resRead.contents[0].text, /com\.google\.antigravity\/toggle-aux-pane/);
+
+      const badArgs = await client.callTool("subagent_list_models", { unsupported: true });
+      assert.equal(badArgs.isError, true);
+      assert.match(badArgs.content[0].text, /unsupported field "unsupported"/);
+    });
+
+    await test("Ephemeral delegate with images, outputSchema, approval decline & context warning", async () => {
+      const res = await client.callTool("subagent_delegate", {
+        prompt: "[ASK_APPROVAL] [HIGH_CONTEXT] Check screenshot",
+        cwd: tmpImgDir,
+        model: "luna",
+        reasoningEffort: "ultra",
+        images: ["ui.png"],
+        outputSchema: { type: "object", properties: { ok: { type: "boolean" } } },
+      });
+      assert.equal(res.isError, false);
+      const text = res.content[0].text;
+      assert.match(text, /Model: gpt-6-luna/);
+      assert.match(text, /\[Route: subscription \(plus\)/);
+      assert.match(text, /Billing: Plus \(\$0\)/);
+      assert.match(text, /Reasoning: ultra/);
+      assert.match(text, /80\.0% hit/);
+      assert.match(text, /Context: 85000\/100000 \(85%\)/);
+      assert.match(text, /\[CONTEXT_WARNING\]/);
+      assert.doesNotMatch(text, /Thread:/); // ephemeral should not expose Thread
+      const jsonLine = text.split("\n").at(-1);
+      const payload = JSON.parse(jsonLine);
+      assert.equal(payload.images, 1);
+      assert.equal(payload.hasSchema, true);
+      assert.equal(payload.sandbox, "readOnly");
+    });
+
+    await test("Persistent sessionKey: warm worker reuse + sandbox switch read-only -> workspace-write", async () => {
+      const r1 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 1 read-only",
+        cwd: tmpImgDir,
+        sessionKey: "work-1",
+        sandbox: "read-only",
+        model: "sol",
+        reasoningEffort: "high",
+      });
+      assert.equal(r1.isError, false);
+      assert.match(r1.content[0].text, /Session: work-1/);
+      assert.match(r1.content[0].text, /Thread: 00000000-/);
+      assert.doesNotMatch(r1.content[0].text, /\| Warm\]/);
+
+      // Check subagent_sessions reports warm worker
+      const sessRes = await client.callTool("subagent_sessions", {});
+      const sessJson = JSON.parse(sessRes.content[0].text);
+      assert.equal(sessJson.warmWorkers, 1);
+      assert.equal(sessJson.sessions[0].warm, true);
+
+      // Turn 2 same config -> MUST reuse warm worker!
+      const r2 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 2 warm",
+        cwd: tmpImgDir,
+        sessionKey: "work-1",
+        sandbox: "read-only",
+        reasoningEffort: "high",
+      });
+      assert.equal(r2.isError, false);
+      assert.match(r2.content[0].text, /\| Warm\]/);
+
+      // Turn 3 switch sandbox -> evicts warm worker, resumes in workspace-write!
+      const r3 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 3 edit",
+        cwd: tmpImgDir,
+        sessionKey: "work-1",
+        sandbox: "workspace-write",
+        reasoningEffort: "high",
+      });
+      assert.equal(r3.isError, false);
+      assert.match(r3.content[0].text, /Sandbox: workspace-write/);
+      assert.doesNotMatch(r3.content[0].text, /\| Warm\]/);
+      const payload = JSON.parse(r3.content[0].text.split("\n").at(-1));
+      assert.equal(payload.sandbox, "workspaceWrite");
+    });
+
+    await test("waitMs background job + live telemetry + mid-turn steer + notifications/progress", async () => {
+      const rRunning = await client.callTool(
+        "subagent_delegate",
+        {
+          prompt: "[SLOW] Long exploration",
+          cwd: tmpImgDir,
+          model: "luna",
+          reasoningEffort: "medium",
+          waitMs: 1000,
+        },
+        { progressToken: "pt-1" }
+      );
+      assert.equal(rRunning.isError ?? false, false);
+      const running = JSON.parse(rRunning.content[0].text);
+      assert.equal(running.status, "running");
+      assert.ok(running.jobId);
+      assert.equal(running.telemetry.plan.steps[0].step, "Read code");
+      assert.deepEqual(running.telemetry.diffSummary.files, ["foo.js"]);
+
+      // Steer mid-turn!
+      const rFinal = await client.callTool("subagent_wait", {
+        jobId: running.jobId,
+        steer: "Focus on bar.js instead",
+        waitMs: 5000,
+      });
+      assert.equal(rFinal.isError, false);
+      const payload = JSON.parse(rFinal.content[0].text.split("\n").at(-1));
+      assert.equal(payload.steered, "Focus on bar.js instead");
+      assert.ok(client.notifications.some((n) => n.method === "notifications/progress" && n.params.progressToken === "pt-1"));
+    });
+
+    await test("waitMs background job + cancel: true", async () => {
+      const rRunning = await client.callTool("subagent_delegate", {
+        prompt: "[SLOW] To be cancelled",
+        cwd: tmpImgDir,
+        model: "luna",
+        reasoningEffort: "low",
+        waitMs: 1000,
+      });
+      const running = JSON.parse(rRunning.content[0].text);
+      assert.equal(running.status, "running");
+
+      const rCancel = await client.callTool("subagent_wait", {
+        jobId: running.jobId,
+        cancel: true,
+      });
+      assert.equal(JSON.parse(rCancel.content[0].text).status, "cancelled");
+    });
+
+    await test("Session compact, fork, and close", async () => {
+      const rCompact = await client.callTool("subagent_delegate", {
+        action: "compact",
+        cwd: tmpImgDir,
+        sessionKey: "work-1",
+      });
+      assert.equal(rCompact.isError, false);
+      const compactJson = JSON.parse(rCompact.content[0].text);
+      assert.equal(compactJson.compacted, true);
+
+      const rFork = await client.callTool("subagent_delegate", {
+        action: "fork",
+        cwd: tmpImgDir,
+        sessionKey: "work-1",
+        targetSessionKey: "work-1-branch",
+        sandbox: "read-only",
+      });
+      assert.equal(rFork.isError ?? false, false);
+      const forkJson = JSON.parse(rFork.content[0].text);
+      assert.equal(forkJson.targetSessionKey, "work-1-branch");
+      assert.ok(forkJson.threadId);
+
+      const rClose1 = await client.callTool("subagent_delegate", {
+        action: "close",
+        cwd: tmpImgDir,
+        sessionKey: "work-1",
+      });
+      assert.equal(JSON.parse(rClose1.content[0].text).archived, true);
+
+      const rClose2 = await client.callTool("subagent_delegate", {
+        action: "close",
+        cwd: tmpImgDir,
+        sessionKey: "work-1-branch",
+      });
+      assert.equal(JSON.parse(rClose2.content[0].text).archived, true);
+    });
+
+    await test("Event-driven wait-job.mjs: waitMs=0 parallel dispatch + --jobs --mode all + timeout exit 2", async () => {
+      const j1Res = await client.callTool("subagent_delegate", {
+        prompt: "Fast parallel job 1",
+        cwd: tmpImgDir,
+        model: "luna",
+        reasoningEffort: "low",
+        waitMs: 0,
+      });
+      const j2Res = await client.callTool("subagent_delegate", {
+        prompt: "Fast parallel job 2",
+        cwd: tmpImgDir,
+        model: "luna",
+        reasoningEffort: "low",
+        waitMs: 0,
+      });
+      const j1 = JSON.parse(j1Res.content[0].text);
+      const j2 = JSON.parse(j2Res.content[0].text);
+      assert.equal(j1.status, "running");
+      assert.equal(j2.status, "running");
+      assert.match(j1.waitCommand, /wait-job\.mjs/);
+
+      const waitedAll = await runWaitScript([
+        "--data-dir",
+        tmpDataDir,
+        "--jobs",
+        `${j1.jobId},${j2.jobId}`,
+        "--mode",
+        "all",
+        "--timeout",
+        "10",
+      ]);
+      assert.equal(waitedAll.code, 0, waitedAll.stderr);
+      const parsedAll = JSON.parse(waitedAll.stdout);
+      assert.equal(parsedAll.mode, "all");
+      assert.equal(parsedAll.completed.length, 2);
+      assert.equal(parsedAll.pending.length, 0);
+
+      // Claim finished outputs immediately with waitMs: 0
+      const c1 = await client.callTool("subagent_wait", { jobId: j1.jobId, waitMs: 0 });
+      const c2 = await client.callTool("subagent_wait", { jobId: j2.jobId, waitMs: 0 });
+      assert.equal(c1.isError, false);
+      assert.equal(c2.isError, false);
+      assert.match(c1.content[0].text, /Fast parallel job 1/);
+      assert.match(c2.content[0].text, /Fast parallel job 2/);
+
+      // Timeout returns exit code 2 for non-existent signal
+      const timed = await runWaitScript([
+        "--data-dir",
+        tmpDataDir,
+        "--job",
+        "nonexistent-job-timeout",
+        "--timeout",
+        "0.2",
+      ]);
+      assert.equal(timed.code, 2);
+    });
+
+    await test("Detached Git worktree isolation, frozen git diff --stat, subagent_trace pagination, and safe cleanup", async () => {
+      // 1. Read-only skips worktree creation cleanly
+      const roRes = await client.callTool("subagent_delegate", {
+        prompt: "Read only audit",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        worktree: true,
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(roRes.isError, false);
+      assert.match(roRes.content[0].text, /\[Worktree\] Skipped detached worktree \(read-only sandbox\)/);
+
+      // 2. workspace-write + worktree=true edits inside detached worktree without touching main repo!
+      const wtRes = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_FILE] Update app.txt in isolated worktree",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        worktree: true,
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(wtRes.isError, false, wtRes.content[0].text);
+      const wtText = wtRes.content[0].text;
+      assert.match(wtText, /\[GitDiffStat\]/);
+      assert.match(wtText, /app\.txt/);
+      const jobMatch = /Job: ([0-9a-f-]+)/.exec(wtText);
+      const wtMatch = /Worktree: ([^|\]]+)/.exec(wtText);
+      assert.ok(jobMatch, `Expected Job header in:\n${wtText}`);
+      assert.ok(wtMatch, `Expected Worktree header in:\n${wtText}`);
+      const wtJobId = jobMatch[1];
+      const wtPath = wtMatch[1].trim();
+
+      // Main repo MUST remain untouched!
+      assert.equal(fs.readFileSync(path.join(tmpGitDir, "app.txt"), "utf8"), "initial-content\n");
+      // Detached worktree MUST contain the edit & writableRoots must include worktree path!
+      assert.equal(fs.readFileSync(path.join(wtPath, "app.txt"), "utf8"), "edited-by-mock-codex\n");
+      const payload = JSON.parse(wtText.split("\n").at(-1));
+      assert.ok(payload.writableRoots.length === 1);
+
+      // 3. subagent_trace works AFTER job completion/claim with type filter & pagination!
+      const tracePage1 = await client.callTool("subagent_trace", {
+        jobId: wtJobId,
+        types: ["cmd", "patch", "worktree"],
+        offset: 0,
+        limit: 2,
+      });
+      assert.equal(tracePage1.isError ?? false, false);
+      assert.match(tracePage1.content[0].text, /nextOffset: 2/);
+      const traceAll = await client.callTool("subagent_trace", {
+        jobId: wtJobId,
+        types: ["cmd", "patch", "worktree"],
+        offset: 0,
+        limit: 20,
+      });
+      assert.match(traceAll.content[0].text, /\[worktree\] created detached worktree/);
+      assert.match(traceAll.content[0].text, /\[patch\] completed: completed: update app\.txt/);
+      assert.match(traceAll.content[0].text, /\[cmd\] completed: \[exit=0\] \$ rg foo/);
+
+      // 4. subagent_worktree_cleanup refuses dirty worktree without force=true
+      const dirtyCleanup = await client.callTool("subagent_worktree_cleanup", { jobId: wtJobId });
+      assert.equal(dirtyCleanup.isError, true);
+      assert.equal(fs.existsSync(wtPath), true);
+
+      // 5. subagent_worktree_cleanup with force=true removes dirty worktree cleanly
+      const forcedCleanup = await client.callTool("subagent_worktree_cleanup", { jobId: wtJobId, force: true });
+      assert.equal(forcedCleanup.isError ?? false, false, forcedCleanup.content[0].text);
+      assert.equal(JSON.parse(forcedCleanup.content[0].text).removed, true);
+      assert.equal(fs.existsSync(wtPath), false);
+
+      // 6. Persistent sessionKey + worktree=true: Turn 2 resumes in same worktree when caller passes original repo cwd,
+      //    and subagent_worktree_cleanup(sessionKey) evicts warm worker before removing worktree!
+      const sWt1 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 1 in session worktree",
+        cwd: tmpGitDir,
+        sessionKey: "wt-sess-1",
+        sandbox: "workspace-write",
+        worktree: true,
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(sWt1.isError, false, sWt1.content[0].text);
+      const sWt1Match = /Worktree: ([^|\]]+)/.exec(sWt1.content[0].text);
+      assert.ok(sWt1Match);
+      const sWtPath = sWt1Match[1].trim();
+
+      const sWt2 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 2 warm resume in same worktree",
+        cwd: tmpGitDir,
+        sessionKey: "wt-sess-1",
+        sandbox: "workspace-write",
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(sWt2.isError, false, sWt2.content[0].text);
+      assert.match(sWt2.content[0].text, /\| Warm\]/);
+      const sWt2Payload = JSON.parse(sWt2.content[0].text.split("\n").at(-1));
+      assert.equal(sWt2Payload.cwd.toLowerCase(), sWtPath.toLowerCase());
+
+      // Cleanup by sessionKey (clean worktree -> no force needed, must evict warm worker first!)
+      const sWtCleanup = await client.callTool("subagent_worktree_cleanup", { sessionKey: "wt-sess-1" });
+      assert.equal(sWtCleanup.isError ?? false, false, sWtCleanup.content[0].text);
+      assert.equal(JSON.parse(sWtCleanup.content[0].text).removed, true);
+      assert.equal(fs.existsSync(sWtPath), false);
+
+      // Close session cleanly
+      const sWtClose = await client.callTool("subagent_delegate", {
+        action: "close",
+        cwd: tmpGitDir,
+        sessionKey: "wt-sess-1",
+      });
+      assert.equal(JSON.parse(sWtClose.content[0].text).archived, true);
+
+      // 7. Subdirectory cwd mapping, disabled post-checkout hook, cleaned-session write guard, & mismatched cleanup check
+      const subDir = path.join(tmpGitDir, "sub");
+      const hooksDir = path.join(tmpGitDir, ".test-hooks");
+      const hookMarker = path.join(tmpGitDir, "hook-ran.marker");
+      fs.mkdirSync(subDir, { recursive: true });
+      fs.mkdirSync(hooksDir, { recursive: true });
+      fs.writeFileSync(path.join(subDir, "keep.txt"), "sub\n", "utf8");
+      fs.writeFileSync(
+        path.join(hooksDir, "post-checkout"),
+        `#!/bin/sh\necho ran > "${hookMarker.replace(/\\/g, "/")}"\n`,
+        { encoding: "utf8", mode: 0o755 }
+      );
+      git(["add", "sub/keep.txt"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["commit", "-m", "add sub"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["config", "core.hooksPath", hooksDir], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+
+      const subWt1 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 1 in repo subdir",
+        cwd: subDir,
+        sessionKey: "wt-sub-1",
+        sandbox: "workspace-write",
+        worktree: true,
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(subWt1.isError, false, subWt1.content[0].text);
+      // post-checkout hook MUST NOT have executed!
+      assert.equal(fs.existsSync(hookMarker), false, "post-checkout hook must be disabled during worktree creation");
+      const subPayload1 = JSON.parse(subWt1.content[0].text.split("\n").at(-1));
+      assert.equal(path.basename(subPayload1.cwd), "sub");
+
+      // Resume passing original <repo>/sub must succeed and stay in <worktree>/sub
+      const subWt2 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 2 in repo subdir",
+        cwd: subDir,
+        sessionKey: "wt-sub-1",
+        sandbox: "workspace-write",
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(subWt2.isError, false, subWt2.content[0].text);
+      assert.match(subWt2.content[0].text, /\| Warm\]/);
+
+      // Cleanup wt-sub-1, then verify writing again without worktree: true is rejected (no silent fallback to main repo!)
+      const subClean = await client.callTool("subagent_worktree_cleanup", { sessionKey: "wt-sub-1" });
+      assert.equal(JSON.parse(subClean.content[0].text).removed, true);
+      const blockedFallback = await client.callTool("subagent_delegate", {
+        prompt: "Should not silently write to main repo",
+        cwd: subDir,
+        sessionKey: "wt-sub-1",
+        sandbox: "workspace-write",
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(blockedFallback.isError, true);
+      assert.match(blockedFallback.content[0].text, /already cleaned up/);
+      await client.callTool("subagent_delegate", { action: "close", cwd: subDir, sessionKey: "wt-sub-1" });
+    });
+
+    await test("Security & race hardening: cross-server isolation, atomic sessions, cancel already-settled, signal validation", async () => {
+      // Create persistent session in conv-A on server 1
+      const rA = await client.callTool(
+        "subagent_delegate",
+        {
+          prompt: "Persist me in conv-A",
+          cwd: tmpImgDir,
+          sessionKey: "persisted-conv-a",
+          sandbox: "read-only",
+          model: "luna",
+          reasoningEffort: "low",
+        },
+        { "com.google.antigravity/conversationId": "conv-A" }
+      );
+      assert.equal(rA.isError, false);
+      const jobMatch = /Job: ([0-9a-f-]+)/.exec(rA.content[0].text);
+      const threadMatch = /Thread: ([0-9a-f-]+)/.exec(rA.content[0].text);
+      assert.ok(jobMatch && threadMatch);
+      const convAJobId = jobMatch[1];
+      const convAThreadId = threadMatch[1];
+
+      // Start concurrent server 2 against same dataDir BEFORE server 1 creates another session
+      const client2 = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+      try {
+        await client2.call("initialize", { protocolVersion: "2024-11-05" });
+
+        // Server 2 scoped as conv-B MUST NOT resume conv-A's threadId OR an unknown threadId!
+        const hijackRes = await client2.callTool(
+          "subagent_delegate",
+          {
+            prompt: "Hijack attempt",
+            cwd: tmpImgDir,
+            resumeThreadId: convAThreadId,
+            sandbox: "read-only",
+            model: "luna",
+            reasoningEffort: "low",
+          },
+          { "com.google.antigravity/conversationId": "conv-B" }
+        );
+        assert.equal(hijackRes.isError, true);
+        assert.match(hijackRes.content[0].text, /different conversation/);
+
+        const unknownRes = await client2.callTool(
+          "subagent_delegate",
+          {
+            prompt: "Unknown thread resume attempt",
+            cwd: tmpImgDir,
+            resumeThreadId: "99999999-9999-4999-8999-999999999999",
+            sandbox: "read-only",
+            model: "luna",
+            reasoningEffort: "low",
+          },
+          { "com.google.antigravity/conversationId": "conv-B" }
+        );
+        assert.equal(unknownRes.isError, true);
+        assert.match(unknownRes.content[0].text, /no ownership record/);
+
+        // Concurrent servers creating distinct sessions must preserve BOTH on disk!
+        const rS1 = await client.callTool("subagent_delegate", {
+          prompt: "From server 1",
+          cwd: tmpImgDir,
+          sessionKey: "concurrent-s1",
+          sandbox: "read-only",
+          model: "luna",
+          reasoningEffort: "low",
+        });
+        assert.equal(rS1.isError, false);
+        const rS2 = await client2.callTool("subagent_delegate", {
+          prompt: "From server 2",
+          cwd: tmpImgDir,
+          sessionKey: "concurrent-s2",
+          sandbox: "read-only",
+          model: "luna",
+          reasoningEffort: "low",
+        });
+        assert.equal(rS2.isError, false);
+
+        const sessBoth = JSON.parse((await client2.callTool("subagent_sessions", { allConversations: true })).content[0].text);
+        const keys = new Set(sessBoth.sessions.map((s) => s.sessionKey));
+        assert.equal(keys.has("concurrent-s1"), true, "server 1 session must not be clobbered by server 2");
+        assert.equal(keys.has("concurrent-s2"), true, "server 2 session must be saved");
+
+        // Cancel on already-settled job must NOT misreport as cancelled or drop its output
+        const quickAsync = await client2.callTool("subagent_delegate", {
+          prompt: "Quick job to finish before cancel",
+          cwd: tmpImgDir,
+          model: "luna",
+          reasoningEffort: "low",
+          waitMs: 0,
+        });
+        const quickJobId = JSON.parse(quickAsync.content[0].text).jobId;
+        const waitedQuick = await runWaitScript(["--data-dir", tmpDataDir, "--job", quickJobId, "--timeout", "10"]);
+        assert.equal(waitedQuick.code, 0);
+        const cancelLate = await client2.callTool("subagent_wait", { jobId: quickJobId, cancel: true });
+        assert.equal(JSON.parse(cancelLate.content[0].text).status, "already_settled");
+        const claimAfterLateCancel = await client2.callTool("subagent_wait", { jobId: quickJobId, waitMs: 0 });
+        assert.equal(claimAfterLateCancel.isError, false);
+        assert.match(claimAfterLateCancel.content[0].text, /Quick job to finish before cancel/);
+
+        // wait-job.mjs rejects inconsistent signal payload (status=completed with ok=false)
+        fs.writeFileSync(
+          path.join(tmpDataDir, "signals", "bad-sig-1.json"),
+          JSON.stringify({ jobId: "bad-sig-1", status: "completed", ok: false, finishedAt: new Date().toISOString() }),
+          "utf8"
+        );
+        const badSigWait = await runWaitScript(["--data-dir", tmpDataDir, "--job", "bad-sig-1", "--timeout", "0.2"]);
+        assert.equal(badSigWait.code, 2);
+
+        // Persisted trace survived & conv-B still blocked
+        const traceBlocked = await client2.callTool(
+          "subagent_trace",
+          { jobId: convAJobId },
+          { "com.google.antigravity/conversationId": "conv-B" }
+        );
+        assert.equal(traceBlocked.isError, true);
+        assert.match(traceBlocked.content[0].text, /different conversation/);
+      } finally {
+        await client2.close();
+      }
+
+      // Orphan recovery + missing terminal signal reconciliation on startup
+      const store = createStateStore({ dataDir: tmpDataDir });
+      store.upsertJob({
+        jobId: "orphan-dead-pid-job",
+        kind: "delegate",
+        status: "running",
+        ok: false,
+        ownerPid: 99999999,
+        cwd: tmpImgDir,
+        model: "my-codex/gpt-6-luna",
+        sandbox: "read-only",
+        trace: [],
+      });
+      store.upsertJob({
+        jobId: "missing-signal-terminal-job",
+        kind: "delegate",
+        status: "completed",
+        ok: true,
+        finishedAt: new Date().toISOString(),
+        cwd: tmpImgDir,
+        model: "my-codex/gpt-6-luna",
+        sandbox: "read-only",
+        trace: [],
+      });
+      // Ensure signal file is missing before server 3 boots
+      fs.rmSync(path.join(tmpDataDir, "signals", "missing-signal-terminal-job.json"), { force: true });
+
+      const client3 = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+      try {
+        await client3.call("initialize", { protocolVersion: "2024-11-05" });
+        const orphanWait = await runWaitScript(["--data-dir", tmpDataDir, "--job", "orphan-dead-pid-job", "--timeout", "2"]);
+        assert.equal(orphanWait.code, 0);
+        assert.equal(JSON.parse(orphanWait.stdout).status, "interrupted");
+
+        const reconciledWait = await runWaitScript([
+          "--data-dir",
+          tmpDataDir,
+          "--job",
+          "missing-signal-terminal-job",
+          "--timeout",
+          "2",
+        ]);
+        assert.equal(reconciledWait.code, 0);
+        assert.equal(JSON.parse(reconciledWait.stdout).status, "completed");
+      } finally {
+        await client3.close();
+      }
+    });
+
+    await test("v2.2 Upgrades: idle timeout auto-extension vs silence timeout, dirty-workspace fingerprint Git delta, repo write mutex, --doctor, model/list, quota & control channel", async () => {
+      // 1. Idle silence timeout kills stuck turn quickly even with large hard cap
+      const silentRes = await client.callTool("subagent_delegate", {
+        prompt: "[SILENT_HANG] Simulate wedged backend",
+        cwd: tmpImgDir,
+        model: "luna",
+        reasoningEffort: "low",
+        idleTimeoutSec: 0.25,
+        timeoutSec: 8,
+        waitMs: 5000,
+      });
+      assert.equal(silentRes.isError, true);
+      assert.match(silentRes.content[0].text, /TIMED OUT/);
+      assert.match(silentRes.content[0].text, /without progress/);
+
+      // 2. Heartbeat streaming auto-extends idle timeout past 0.3s and completes cleanly!
+      const streamRes = await client.callTool("subagent_delegate", {
+        prompt: "[HEARTBEAT_STREAM] Active streaming past idle window",
+        cwd: tmpImgDir,
+        model: "luna",
+        reasoningEffort: "low",
+        idleTimeoutSec: 0.3,
+        timeoutSec: 5,
+        waitMs: 5000,
+      });
+      assert.equal(streamRes.isError, false, streamRes.content[0].text);
+
+      // 3. Pre/post Git fingerprint snapshot excludes pre-existing dirty tracked & untracked files
+      const preTracked = path.join(tmpGitDir, "preexisting.txt");
+      const preUntracked = path.join(tmpGitDir, "dirty-old.tmp");
+      fs.writeFileSync(preTracked, "v1\n", "utf8");
+      git(["add", "preexisting.txt"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["commit", "-m", "add preexisting"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      fs.writeFileSync(preTracked, "user-local-uncommitted-edit\n", "utf8");
+      fs.writeFileSync(preUntracked, "old-untracked\n", "utf8");
+
+      const deltaRes = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_FILE] Modify only app.txt on dirty workspace",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(deltaRes.isError, false, deltaRes.content[0].text);
+      const deltaText = deltaRes.content[0].text;
+      assert.match(deltaText, /\[GitDiffStat\]/);
+      assert.match(deltaText, /app\.txt/);
+      assert.doesNotMatch(deltaText, /preexisting\.txt/, "Pre-existing dirty tracked file must be excluded from turn delta");
+      assert.doesNotMatch(deltaText, /dirty-old\.tmp/, "Pre-existing untracked file must be excluded from turn delta");
+      // Reset app.txt cleanly
+      git(["checkout", "--", "app.txt"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+
+      // 4. Non-worktree repo write mutex blocks concurrent direct writer on same repo (including subdir), while worktree=true succeeds!
+      const slowWrite = await client.callTool("subagent_delegate", {
+        prompt: "[SLOW] Hold direct repo write lock",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        model: "luna",
+        reasoningEffort: "low",
+        waitMs: 0,
+      });
+      const slowWriteJson = JSON.parse(slowWrite.content[0].text);
+      assert.equal(slowWriteJson.status, "running");
+
+      const collidingWrite = await client.callTool("subagent_delegate", {
+        prompt: "Should be rejected by repo write mutex",
+        cwd: path.join(tmpGitDir, "sub"),
+        sandbox: "workspace-write",
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(collidingWrite.isError, true);
+      assert.match(collidingWrite.content[0].text, /already has an active non-worktree workspace-write job/);
+      assert.match(collidingWrite.content[0].text, /worktree: true/);
+
+      // Cross-process repo write mutex: a second MCP server instance against same dataDir must ALSO be blocked!
+      const peerClient = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+      try {
+        await peerClient.call("initialize", { protocolVersion: "2024-11-05" });
+        const crossColliding = await peerClient.callTool("subagent_delegate", {
+          prompt: "Cross-process direct write should be rejected",
+          cwd: tmpGitDir,
+          sandbox: "workspace-write",
+          model: "luna",
+          reasoningEffort: "low",
+        });
+        assert.equal(crossColliding.isError, true);
+        assert.match(crossColliding.content[0].text, /already has an active non-worktree workspace-write job/);
+      } finally {
+        await peerClient.close();
+      }
+
+      // Cancel the slow writer via the Sidecar file-based control channel!
+      const ctlStore = createStateStore({ dataDir: tmpDataDir });
+      const { reqId } = ctlStore.enqueueControlRequest({
+        action: "cancel_job",
+        payload: { jobId: slowWriteJson.jobId },
+      });
+      let ack = null;
+      const ackDeadline = Date.now() + 4000;
+      while (Date.now() < ackDeadline) {
+        ack = ctlStore.readControlAck(reqId);
+        if (ack) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(ack && ack.ok, `Expected cancel_job control ack, got ${JSON.stringify(ack)}`);
+
+      // 5. subagent_list_models, subagent_app_health, subagent_app_quota, and CLI --doctor
+      const modelsRes = await client.callTool("subagent_list_models", {});
+      assert.equal(modelsRes.isError ?? false, false);
+      assert.equal(modelsRes.structuredContent.models.length, 2);
+      assert.equal(modelsRes.structuredContent.shorthands.length, 4);
+
+      const quotaRes = await client.callTool("subagent_app_quota", { force: true });
+      assert.equal(quotaRes.isError ?? false, false);
+      assert.equal(quotaRes.structuredContent.primary.remainingPercent, 75);
+      assert.equal(quotaRes.structuredContent.secondary.remainingPercent, 60);
+
+      const healthRes = await client.callTool("subagent_app_health", {});
+      assert.equal(healthRes.isError ?? false, false);
+      assert.equal(healthRes.structuredContent.ok, true);
+      assert.equal(healthRes.structuredContent.modelCount, 2);
+
+      const doctorOut = execFileSync(process.execPath, [SERVER_PATH, "--doctor", "--data-dir", tmpDataDir], {
+        env: sanitizedGitEnv(mockEnv),
+        cwd: integrationRoot,
+        encoding: "utf8",
+        windowsHide: true,
+      });
+      const doctorJson = JSON.parse(doctorOut);
+      assert.equal(doctorJson.ok, true);
+      assert.equal(doctorJson.modelCount, 2);
+    });
+
+    await test("Workflow guards: shared-workspace reporting, detached rollback, contract files, and TDD evidence", async () => {
+      // Seed tracked UI & dirty UI files in tmpGitDir
+      fs.mkdirSync(path.join(tmpGitDir, "src", "components"), { recursive: true });
+      const cardPath = path.join(tmpGitDir, "src", "components", "Card.tsx");
+      const dirtyUiPath = path.join(tmpGitDir, "src", "components", "DirtyUser.tsx");
+      fs.writeFileSync(cardPath, "export const Card = () => 'clean-gemini-ui';\n", "utf8");
+      fs.writeFileSync(dirtyUiPath, "export const DirtyUser = () => 'v1';\n", "utf8");
+      git(["add", "src/components/Card.tsx", "src/components/DirtyUser.tsx"], {
+        cwd: tmpGitDir,
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      git(["commit", "-m", "add ui components"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      // User has uncommitted local edits on DirtyUser.tsx before Codex runs
+      fs.writeFileSync(dirtyUiPath, "export const DirtyUser = () => 'user-wip-edit';\n", "utf8");
+
+      // Uncommitted SPEC.md in main workspace (must still be injected even with worktree: true!)
+      fs.writeFileSync(path.join(tmpGitDir, "SPEC.md"), "# SPEC\nremainingCredits: number\n", "utf8");
+
+      // 1. tdd-hardening rejects read-only sandbox fail-closed; scout rejects workspace-write fail-closed
+      const badPreset = await client.callTool("subagent_delegate", {
+        prompt: "Audit only",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        preset: "tdd-hardening",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(badPreset.isError, true);
+      assert.match(badPreset.content[0].text, /requires sandbox: 'workspace-write'/);
+
+      const badScoutPreset = await client.callTool("subagent_delegate", {
+        prompt: "Try writing as scout",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        preset: "scout",
+        model: "terra",
+        reasoningEffort: "low",
+      });
+      assert.equal(badScoutPreset.isError, true);
+      assert.match(badScoutPreset.content[0].text, /requires sandbox: 'read-only'/);
+
+      const terraScoutRes = await client.callTool("subagent_delegate", {
+        prompt: "Map auth module entry points",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        preset: "scout",
+        model: "terra",
+        route: "relay",
+        reasoningEffort: "low",
+      });
+      assert.equal(terraScoutRes.isError ?? false, false, terraScoutRes.content[0].text);
+      const terraScoutText = terraScoutRes.content[0].text;
+      assert.match(terraScoutText, /Model: my-codex\/gpt-6\.1-terra/);
+      assert.match(terraScoutText, /Preset: scout/);
+      const terraScoutPayload = JSON.parse(terraScoutText.split("\n").at(-1));
+      assert.match(terraScoutPayload.echo, /\[WORKFLOW PRESET: SCOUT — READ-ONLY FACT-GATHERING RECON\]/);
+
+      // 2. contractFiles + worktree: true + tdd-hardening Red->Green + Magpie cost estimate (explicit relay route)
+      const wtSpecRes = await client.callTool("subagent_delegate", {
+        prompt: "[RUN_RED_GREEN_TESTS] Implement backend per SPEC",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        worktree: true,
+        contractFiles: ["SPEC.md"],
+        preset: "tdd-hardening",
+        protectUi: true,
+        model: "sol",
+        route: "relay",
+        reasoningEffort: "low",
+      });
+      assert.equal(wtSpecRes.isError, false, wtSpecRes.content[0].text);
+      const wtText = wtSpecRes.content[0].text;
+      assert.match(wtText, /Model: my-codex\/gpt-6\.2-sol/);
+      assert.match(wtText, /\[Route: relay \(my-codex\)/);
+      assert.match(wtText, /Preset: tdd-hardening/);
+      assert.match(wtText, /\[ContractLock\] SPEC\.md@[0-9a-f]{12}/);
+      assert.match(wtText, /Est: ~\$0\.0002/);
+      assert.match(wtText, /\[VerificationSignal: commands=3, testCmds=2, passed=1, failed=1, redToGreen=yes\]/);
+      assert.doesNotMatch(wtText, /\[VerificationWarning\]/);
+      const wtPayload = JSON.parse(wtText.split("\n").at(-1));
+      assert.match(wtPayload.echo, /remainingCredits: number/);
+      assert.match(wtPayload.echo, /UI PROTECTION ACTIVE/);
+      assert.match(wtPayload.echo, /TDD-HARDENING/);
+      const wtJobId = /Job: ([0-9a-f-]+)/.exec(wtText)?.[1];
+      assert.ok(wtJobId);
+      const wtClean = await client.callTool("subagent_worktree_cleanup", { jobId: wtJobId, force: true });
+      assert.equal(wtClean.isError ?? false, false);
+
+      // 3. tdd-hardening without test commands emits VerificationWarning
+      const noTestRes = await client.callTool("subagent_delegate", {
+        prompt: "Skip running tests",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        preset: "tdd-hardening",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(noTestRes.isError, false);
+      assert.match(noTestRes.content[0].text, /\[VerificationWarning\] tdd-hardening completed with 0 test commands/);
+
+      // 4. protectUi + onViolation: "warn" flags mid-turn & post-turn violations
+      const warnRes = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_UI_AND_LOGIC] Touch UI and backend",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        protectUi: true,
+        onViolation: "warn",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(warnRes.isError, false, warnRes.content[0].text);
+      const warnText = warnRes.content[0].text;
+      assert.match(warnText, /\[ScopeViolation\]/);
+      assert.match(warnText, /src\/components\/Card\.tsx/);
+      assert.match(warnText, /src\/styles\/injected\.css/);
+      const warnJobId = /Job: ([0-9a-f-]+)/.exec(warnText)?.[1];
+      const warnTrace = await client.callTool("subagent_trace", { jobId: warnJobId, types: ["scope_violation"] });
+      assert.match(warnTrace.content[0].text, /mid-turn out-of-scope edit detected/);
+      assert.match(warnTrace.content[0].text, /post-turn scope violation/);
+
+      // Reset files before testing onViolation: "revert"
+      git(["checkout", "--", "src/components/Card.tsx"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      fs.writeFileSync(dirtyUiPath, "export const DirtyUser = () => 'user-wip-edit';\n", "utf8");
+      fs.rmSync(path.join(tmpGitDir, "src", "styles", "injected.css"), { force: true });
+      fs.rmSync(path.join(tmpGitDir, "src", "server", "api.js"), { force: true });
+
+      // Shared workspaces report every violation without rolling back any file.
+      const revertRes = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_UI_AND_LOGIC] Touch UI and backend with auto-revert",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        protectUi: true,
+        onViolation: "revert",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(revertRes.isError, false, revertRes.content[0].text);
+      const revertText = revertRes.content[0].text;
+      assert.match(revertText, /\[ScopeViolation\]/);
+      assert.doesNotMatch(revertText, /^Reverted /m);
+      assert.match(revertText, /^Unreverted \(3\):/m);
+      for (const name of ["Card.tsx", "DirtyUser.tsx", "injected.css"]) {
+        assert.ok(revertText.includes(`${name} (skippedSharedWorkspace)`));
+      }
+      assert.equal(
+        fs.readFileSync(cardPath, "utf8").replace(/\r\n/g, "\n"),
+        "export const Card = () => 'ugly-table';\n"
+      );
+      assert.equal(fs.readFileSync(dirtyUiPath, "utf8"), "subagent-touched-dirty-user-ui\n");
+      assert.equal(fs.readFileSync(path.join(tmpGitDir, "src", "styles", "injected.css"), "utf8"), "body { color: red; }\n");
+      assert.equal(fs.existsSync(path.join(tmpGitDir, "src", "server", "api.js")), true);
+
+      const detached = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_UI_AND_LOGIC] Test scoped rollback in isolation",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        worktree: true,
+        protectUi: true,
+        onViolation: "revert",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      const detachedText = detached.content[0].text;
+      assert.equal(detached.isError, false, detachedText);
+      assert.match(detachedText, /^Reverted \(3\):/m);
+      const detachedCwd = JSON.parse(detachedText.split("\n").at(-1)).cwd;
+      assert.equal(
+        fs.readFileSync(path.join(detachedCwd, "src", "components", "Card.tsx"), "utf8").replace(/\r\n/g, "\n"),
+        "export const Card = () => 'clean-gemini-ui';\n"
+      );
+      assert.equal(fs.existsSync(path.join(detachedCwd, "src", "styles", "injected.css")), false);
+      assert.equal(fs.existsSync(path.join(detachedCwd, "src", "server", "api.js")), true);
+      const detachedJobId = /Job: ([0-9a-f-]+)/.exec(detachedText)?.[1];
+      assert.ok(detachedJobId);
+      const detachedCleanup = await client.callTool("subagent_worktree_cleanup", { jobId: detachedJobId, force: true });
+      assert.equal(detachedCleanup.isError ?? false, false, detachedCleanup.content[0].text);
+
+      // 6. subagent_sessions exposes preset, estimatedCostUsd, and scopeViolationsCount in recentJobs
+      const sessPayload = JSON.parse((await client.callTool("subagent_sessions", { allConversations: true })).content[0].text);
+      const revJobRec = sessPayload.recentJobs.find((j) => j.scopeViolationsCount >= 3);
+      assert.ok(revJobRec, "Expected recent job record with scopeViolationsCount");
+      assert.equal(typeof revJobRec.estimatedCostUsd, "number");
+
+      // 7. P0-1 regression: Turn 2 in reused detached worktree with protectUi+revert must NOT erase Turn 1 edits
+      const wtT1 = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_CARD_ONLY] Turn 1 edits Card.tsx intentionally",
+        cwd: tmpGitDir,
+        sessionKey: "wt-reuse-guard",
+        sandbox: "workspace-write",
+        worktree: true,
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(wtT1.isError, false, wtT1.content[0].text);
+      const wtDirMatch = /Worktree: ([^|\]]+)/.exec(wtT1.content[0].text);
+      assert.ok(wtDirMatch);
+      const reusedWtDir = wtDirMatch[1].trim();
+      const wtCardPath = path.join(reusedWtDir, "src", "components", "Card.tsx");
+      assert.equal(fs.readFileSync(wtCardPath, "utf8").replace(/\r\n/g, "\n"), "export const Card = () => 'turn1-work';\n");
+
+      const wtT2 = await client.callTool("subagent_delegate", {
+        prompt: "Turn 2 read-and-no-ui-edit with protectUi+revert enabled",
+        cwd: tmpGitDir,
+        sessionKey: "wt-reuse-guard",
+        sandbox: "workspace-write",
+        protectUi: true,
+        onViolation: "revert",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(wtT2.isError, false, wtT2.content[0].text);
+      assert.doesNotMatch(wtT2.content[0].text, /\[ScopeViolation\]/);
+      assert.equal(
+        fs.readFileSync(wtCardPath, "utf8").replace(/\r\n/g, "\n"),
+        "export const Card = () => 'turn1-work';\n",
+        "Turn 2 must preserve Turn 1 work in reused detached worktree"
+      );
+      await client.callTool("subagent_delegate", { action: "close", cwd: tmpGitDir, sessionKey: "wt-reuse-guard" });
+      await client.callTool("subagent_worktree_cleanup", { sessionKey: "wt-reuse-guard", force: true });
+
+      // 8. P0-2 regression: force-staging a pre-existing ignored file must NOT delete user file on revert
+      fs.writeFileSync(path.join(tmpGitDir, ".gitignore"), "ignored.css\n", "utf8");
+      git(["add", ".gitignore"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["commit", "-m", "add gitignore"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      const ignoredCssPath = path.join(tmpGitDir, "ignored.css");
+      fs.writeFileSync(ignoredCssPath, "/* user secret local css */\n", "utf8");
+
+      const ignoredRes = await client.callTool("subagent_delegate", {
+        prompt: "[FORCE_STAGE_IGNORED] Force stage ignored.css",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        protectUi: true,
+        onViolation: "revert",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(ignoredRes.isError, false, ignoredRes.content[0].text);
+      assert.match(ignoredRes.content[0].text, /ignored\.css \(skippedSharedWorkspace\)/);
+      assert.equal(git(["diff", "--cached", "--name-only", "--", "ignored.css"], { encoding: "utf8", stdio: "pipe" }).trim(), "ignored.css");
+      assert.equal(
+        fs.readFileSync(ignoredCssPath, "utf8"),
+        "/* user secret local css */\n",
+        "Pre-existing ignored file must remain intact on disk"
+      );
+    });
+
+    await test("v2.4 Upgrades: Plus-first routing, subagent_quota preflight & in-flight reservation, 5h/weekly fallback, non-Plus relay-only, Astra hard block & smart failover", async () => {
+      // 1. Default sol uses Plus subscription (gpt-6.2-sol) when Plus has 75% 5h / 60% weekly
+      const subRes = await client.callTool("subagent_delegate", {
+        prompt: "Audit module on Plus subscription",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        model: "sol",
+        reasoningEffort: "high",
+      });
+      assert.equal(subRes.isError, false, subRes.content[0].text);
+      assert.match(subRes.content[0].text, /Model: gpt-6\.2-sol/);
+      assert.match(subRes.content[0].text, /\[Route: subscription \(plus\)/);
+      assert.match(subRes.content[0].text, /Billing: Plus \(\$0\)/);
+
+      // 2. Astra is STRICTLY my-codex relay-only even when Plus is healthy
+      const astraRes = await client.callTool("subagent_delegate", {
+        prompt: "Deep escalation on Astra",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        model: "gpt-6.2-astra",
+        reasoningEffort: "high",
+      });
+      assert.equal(astraRes.isError, false, astraRes.content[0].text);
+      assert.match(astraRes.content[0].text, /Model: my-codex\/gpt-6\.2-astra/);
+      assert.match(astraRes.content[0].text, /\[Route: relay \(my-codex\) \| Reason: astra_relay_only/);
+      assert.match(astraRes.content[0].text, /Est: ~\$/);
+
+      const astraForcedSub = await client.callTool("subagent_delegate", {
+        prompt: "Should be blocked",
+        cwd: tmpGitDir,
+        model: "astra",
+        route: "subscription",
+      });
+      assert.equal(astraForcedSub.isError, true);
+      assert.match(astraForcedSub.content[0].text, /restricted to my-codex relay/);
+
+      // 3. subagent_quota preflight check (single task vs large batch + live in-flight reservation)
+      const qSingle = await client.callTool("subagent_quota", {
+        model: "sol",
+        reasoningEffort: "high",
+        sandbox: "read-only",
+      });
+      assert.equal(qSingle.isError ?? false, false);
+      assert.equal(qSingle.structuredContent.channel, "subscription");
+      assert.equal(qSingle.structuredContent.model, "gpt-6.2-sol");
+      assert.equal(qSingle.structuredContent.sufficientForSubscription, true);
+
+      const qBatch = await client.callTool("subagent_quota", {
+        model: "sol",
+        reasoningEffort: "xhigh",
+        sandbox: "workspace-write",
+        taskCount: 6,
+      });
+      assert.equal(qBatch.isError ?? false, false);
+      assert.equal(qBatch.structuredContent.channel, "relay");
+      assert.equal(qBatch.structuredContent.sufficientForSubscription, false);
+      assert.match(qBatch.structuredContent.reason, /insufficient_/);
+
+      // Start a slow Plus job in background and verify subagent_quota sees in-flight reservation
+      const slowPlus = await client.callTool("subagent_delegate", {
+        prompt: "[SLOW] Hold Plus reservation",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        model: "sol",
+        reasoningEffort: "xhigh",
+        waitMs: 100,
+      });
+      const slowPlusJson = JSON.parse(slowPlus.content[0].text);
+      assert.equal(slowPlusJson.status, "running");
+      assert.equal(slowPlusJson.route, "subscription");
+
+      const qDuringSlow = await client.callTool("subagent_quota", {
+        model: "sol",
+        reasoningEffort: "high",
+      });
+      assert.ok(qDuringSlow.structuredContent.quota.inFlightJobs >= 1);
+      assert.ok(qDuringSlow.structuredContent.quota.inFlight5hPct >= 10);
+      assert.ok(
+        qDuringSlow.structuredContent.quota.effectiveRemaining5hPct <
+          qDuringSlow.structuredContent.quota.primaryRemainingPct
+      );
+      await client.callTool("subagent_wait", { jobId: slowPlusJson.jobId, cancel: true });
+
+      // 4. Smart runtime failover: read-only usageLimitExceeded auto-retries on my-codex/gpt-6.2-sol
+      const failoverRo = await client.callTool("subagent_delegate", {
+        prompt: "[USAGE_LIMIT_ON_SUBSCRIPTION] Read-only failover test",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(failoverRo.isError, false, failoverRo.content[0].text);
+      assert.match(failoverRo.content[0].text, /Model: my-codex\/gpt-6\.2-sol/);
+      assert.match(failoverRo.content[0].text, /Failover from subscription \(gpt-6\.2-sol\): runtime_usage_limit_failover/);
+      const roJobId = /Job: ([0-9a-f-]+)/.exec(failoverRo.content[0].text)?.[1];
+      const roTrace = await client.callTool("subagent_trace", { jobId: roJobId, types: ["routing"] });
+      assert.match(roTrace.content[0].text, /auto-retrying on relay my-codex\/gpt-6\.2-sol/);
+
+      // 5. Smart runtime failover: workspace-write with file edits before limit does NOT blindly retry
+      const failoverDirty = await client.callTool("subagent_delegate", {
+        prompt: "[USAGE_LIMIT_ON_SUBSCRIPTION][EDIT_BEFORE_LIMIT] Mutate then hit limit",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      assert.equal(failoverDirty.isError, true);
+      assert.match(failoverDirty.content[0].text, /Relay retry requires a verified unchanged workspace/);
+      fs.rmSync(path.join(tmpGitDir, "partial-before-limit.txt"), { force: true });
+
+      // 6. Low 5h quota peer server: sol high falls back to my-codex, terra low still fits on Plus
+      const lowQuotaDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-lowq-"));
+      const lowClient = createMcpClient(
+        { ...mockEnv, MOCK_PRIMARY_USED: "86", MOCK_SECONDARY_USED: "20" },
+        ["--data-dir", lowQuotaDir]
+      );
+      try {
+        await lowClient.call("initialize", { protocolVersion: "2024-11-05" });
+        const fallbackSol = await lowClient.callTool("subagent_delegate", {
+          prompt: "Too heavy for 14% 5h remaining",
+          cwd: tmpGitDir,
+          sandbox: "read-only",
+          model: "sol",
+          reasoningEffort: "high",
+        });
+        assert.equal(fallbackSol.isError, false, fallbackSol.content[0].text);
+        assert.match(fallbackSol.content[0].text, /Model: my-codex\/gpt-6\.2-sol/);
+        assert.match(fallbackSol.content[0].text, /Reason: insufficient_5h_quota/);
+
+        const fitsTerra = await lowClient.callTool("subagent_delegate", {
+          prompt: "Light terra fits in 14% 5h remaining",
+          cwd: tmpGitDir,
+          sandbox: "read-only",
+          model: "terra",
+          reasoningEffort: "low",
+        });
+        assert.equal(fitsTerra.isError, false, fitsTerra.content[0].text);
+        assert.match(fitsTerra.content[0].text, /Model: gpt-6\.1-terra/);
+        assert.match(fitsTerra.content[0].text, /\[Route: subscription \(plus\)/);
+      } finally {
+        await lowClient.close();
+        fs.rmSync(lowQuotaDir, { recursive: true, force: true });
+      }
+
+      // 7. Non-Plus account peer server: strictly relay-only even with 100% quota
+      const freeDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-free-"));
+      const freeClient = createMcpClient(
+        { ...mockEnv, MOCK_PLAN_TYPE: "free", MOCK_PRIMARY_USED: "0", MOCK_SECONDARY_USED: "0" },
+        ["--data-dir", freeDir]
+      );
+      try {
+        await freeClient.call("initialize", { protocolVersion: "2024-11-05" });
+        const freeSol = await freeClient.callTool("subagent_delegate", {
+          prompt: "Free plan must use relay only",
+          cwd: tmpGitDir,
+          sandbox: "read-only",
+          model: "sol",
+          reasoningEffort: "low",
+        });
+        assert.equal(freeSol.isError, false, freeSol.content[0].text);
+        assert.match(freeSol.content[0].text, /Model: my-codex\/gpt-6\.2-sol/);
+        assert.match(freeSol.content[0].text, /Reason: not_plus_subscription/);
+
+        const freeForceSub = await freeClient.callTool("subagent_delegate", {
+          prompt: "Should reject subscription force on free plan",
+          cwd: tmpGitDir,
+          model: "sol",
+          route: "subscription",
+        });
+        assert.equal(freeForceSub.isError, true);
+        assert.match(freeForceSub.content[0].text, /not an active Plus subscription/);
+      } finally {
+        await freeClient.close();
+        fs.rmSync(freeDir, { recursive: true, force: true });
+      }
+    });
+
+    await test("v3.1 Multi-Agent Primitives: upstreamJobIds handoff, onViolation='fail' + allowUiPaths, multi-job subagent_wait, subagent_batch DAG, and subagent_worktree_integrate + unmerged-commit guard", async () => {
+      // Reset tmpGitDir working tree cleanly before multi-agent integration tests
+      git(["reset", "--hard", "HEAD"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["clean", "-fd"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+
+      // 1. upstreamJobIds zero-copy artifact handoff + cross-conversation isolation
+      const up1 = await client.callTool(
+        "subagent_delegate",
+        {
+          prompt: "Upstream audit finding ALPHA-777",
+          cwd: tmpGitDir,
+          sandbox: "read-only",
+          model: "luna",
+          reasoningEffort: "low",
+        },
+        { "com.google.antigravity/conversationId": "conv-MA-1" }
+      );
+      assert.equal(up1.isError, false, up1.content[0].text);
+      const up1JobId = /Job: ([0-9a-f-]+)/.exec(up1.content[0].text)?.[1];
+      assert.ok(up1JobId);
+
+      // Foreign conversation cannot read conv-MA-1's upstreamJobId
+      const blockedDownstream = await client.callTool(
+        "subagent_delegate",
+        {
+          prompt: "Try stealing upstream artifact",
+          cwd: tmpGitDir,
+          upstreamJobIds: [up1JobId],
+          model: "luna",
+          reasoningEffort: "low",
+        },
+        { "com.google.antigravity/conversationId": "conv-MA-2" }
+      );
+      assert.equal(blockedDownstream.isError, true);
+      assert.match(blockedDownstream.content[0].text, /different conversation/);
+
+      // Same conversation receives [UpstreamHandoff] and full upstream output inside prompt
+      const down1 = await client.callTool(
+        "subagent_delegate",
+        {
+          prompt: "Implement fix using upstream finding",
+          cwd: tmpGitDir,
+          upstreamJobIds: [up1JobId],
+          model: "luna",
+          reasoningEffort: "low",
+        },
+        { "com.google.antigravity/conversationId": "conv-MA-1" }
+      );
+      assert.equal(down1.isError, false, down1.content[0].text);
+      assert.match(down1.content[0].text, new RegExp(`\\[UpstreamHandoff\\] ${up1JobId}@`));
+      const down1Payload = JSON.parse(down1.content[0].text.split("\n").at(-1));
+      assert.match(down1Payload.echo, /BEGIN UPSTREAM ARTIFACT/);
+      assert.match(down1Payload.echo, /ALPHA-777/);
+
+      // 2. onViolation: 'fail' + allowUiPaths carve-out in detached worktree
+      const failGateRes = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_UI_AND_LOGIC] Test strict fail gate with allowUiPaths carve-out",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        worktree: true,
+        protectUi: true,
+        allowUiPaths: ["src/styles/injected.css"],
+        onViolation: "fail",
+        model: "sol",
+        reasoningEffort: "low",
+      });
+      // Must fail closed (isError: true) because Card.tsx & DirtyUser.tsx still violated protectUi!
+      assert.equal(failGateRes.isError, true, "onViolation='fail' must mark turn isError=true on scope violations");
+      const failGateText = failGateRes.content[0].text;
+      assert.match(failGateText, /Scope violation gate \(onViolation="fail"\)/);
+      assert.match(failGateText, /Reverted \(2\):/); // Card.tsx & DirtyUser.tsx reverted, while carved-out injected.css was allowed!
+      const failWtMatch = /Worktree: ([^|\]]+)/.exec(failGateText);
+      assert.ok(failWtMatch);
+      const failWtPath = failWtMatch[1].trim();
+      assert.equal(fs.existsSync(path.join(failWtPath, "src", "styles", "injected.css")), true, "allowUiPaths carve-out must be preserved");
+      const failGateJobId = /Job: ([0-9a-f-]+)/.exec(failGateText)?.[1];
+      await client.callTool("subagent_worktree_cleanup", { jobId: failGateJobId, force: true });
+
+      // 3. Multi-job subagent_wait (mode='all' + batch cancel)
+      const mj1 = JSON.parse(
+        (await client.callTool("subagent_delegate", { prompt: "MultiWait-A", cwd: tmpGitDir, model: "luna", reasoningEffort: "low", waitMs: 0 })).content[0].text
+      );
+      const mj2 = JSON.parse(
+        (await client.callTool("subagent_delegate", { prompt: "MultiWait-B", cwd: tmpGitDir, model: "luna", reasoningEffort: "low", waitMs: 0 })).content[0].text
+      );
+      const multiClaim = await client.callTool("subagent_wait", {
+        jobIds: [mj1.jobId, mj2.jobId],
+        mode: "all",
+        waitMs: 8000,
+      });
+      assert.equal(multiClaim.isError, false, multiClaim.content[0].text);
+      const multiParsed = JSON.parse(multiClaim.content[0].text);
+      assert.equal(multiParsed.status, "completed");
+      assert.equal(multiParsed.completedCount, 2);
+      assert.equal(multiParsed.runningCount, 0);
+      assert.match(multiParsed.results[0].output, /MultiWait-A/);
+      assert.match(multiParsed.results[1].output, /MultiWait-B/);
+
+      const slowBatch1 = JSON.parse(
+        (await client.callTool("subagent_delegate", { prompt: "[SLOW] BatchCancel-1", cwd: tmpGitDir, model: "luna", waitMs: 0 })).content[0].text
+      );
+      const slowBatch2 = JSON.parse(
+        (await client.callTool("subagent_delegate", { prompt: "[SLOW] BatchCancel-2", cwd: tmpGitDir, model: "luna", waitMs: 0 })).content[0].text
+      );
+      const multiCancel = JSON.parse(
+        (await client.callTool("subagent_wait", { jobIds: [slowBatch1.jobId, slowBatch2.jobId], cancel: true })).content[0].text
+      );
+      assert.equal(multiCancel.status, "cancelled_batch");
+      assert.equal(multiCancel.count, 2);
+
+      // 4. subagent_batch: rejects dependency cycles & executes parallel -> dependsOn DAG with auto artifact handoff!
+      const cycleRes = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        tasks: [
+          { id: "a", prompt: "Step A", dependsOn: ["b"] },
+          { id: "b", prompt: "Step B", dependsOn: ["a"] },
+        ],
+      });
+      assert.equal(cycleRes.isError, true);
+      assert.match(cycleRes.content[0].text, /dependency cycle detected/);
+
+      const badBatchScout = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        tasks: [
+          { id: "bad_scout", prompt: "Should fail", model: "terra", sandbox: "workspace-write", preset: "scout" },
+        ],
+      });
+      assert.equal(badBatchScout.isError, true);
+      assert.match(badBatchScout.content[0].text, /preset 'scout' requires sandbox: 'read-only'/);
+
+      const badBatchNonDelegatePreset = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        tasks: [
+          { id: "bad_review_scout", kind: "review", prompt: "Should fail", model: "terra", preset: "scout" },
+        ],
+      });
+      assert.equal(badBatchNonDelegatePreset.isError, true);
+      assert.match(badBatchNonDelegatePreset.content[0].text, /does not support preset 'scout'/);
+
+      const badQuotaScout = await client.callTool("subagent_quota", {
+        model: "terra",
+        sandbox: "workspace-write",
+        preset: "scout",
+      });
+      assert.equal(badQuotaScout.isError, true);
+      assert.match(badQuotaScout.content[0].text, /preset 'scout' requires sandbox: 'read-only'/);
+
+      const badBatchPreset = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        tasks: [
+          { id: "bad_preset", prompt: "Should fail", model: "terra", preset: "unknown-preset" },
+        ],
+      });
+      assert.equal(badBatchPreset.isError, true);
+      assert.match(badBatchPreset.content[0].text, /must be one of: default, tdd-hardening, audit-strict, scout/);
+
+      const dagAsync = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        maxConcurrency: 2,
+        waitMs: 0,
+        tasks: [
+          { id: "scan_a", prompt: "Finding SCAN-A-101", model: "terra", preset: "scout", reasoningEffort: "low" },
+          { id: "scan_b", prompt: "Finding SCAN-B-202", model: "terra", preset: "scout", reasoningEffort: "low" },
+          {
+            id: "synth",
+            prompt: "Synthesize both upstream findings",
+            model: "sol",
+            reasoningEffort: "low",
+            dependsOn: ["scan_a", "scan_b"],
+          },
+        ],
+      });
+      assert.equal(dagAsync.isError ?? false, false, dagAsync.content[0].text);
+      const dagRunning = JSON.parse(dagAsync.content[0].text);
+      assert.equal(dagRunning.status, "running");
+      assert.equal(dagRunning.jobIds.length, 3);
+      assert.match(dagRunning.waitCommand, /--jobs/);
+
+      const dagWaitScript = await runWaitScript([
+        "--data-dir",
+        tmpDataDir,
+        "--jobs",
+        dagRunning.jobIds.join(","),
+        "--mode",
+        "all",
+        "--timeout",
+        "15",
+      ]);
+      assert.equal(dagWaitScript.code, 0, dagWaitScript.stderr);
+
+      const dagClaimed = JSON.parse(
+        (await client.callTool("subagent_wait", { jobIds: dagRunning.jobIds, mode: "all", waitMs: 0 })).content[0].text
+      );
+      assert.equal(dagClaimed.status, "completed");
+      assert.equal(dagClaimed.completedCount, 3);
+      const synthOut = dagClaimed.results[2].output;
+      assert.match(synthOut, /\[UpstreamHandoff\]/);
+      const synthPayload = JSON.parse(synthOut.split("\n").at(-1));
+      assert.match(synthPayload.echo, /SCAN-A-101/);
+      assert.match(synthPayload.echo, /SCAN-B-202/);
+
+      // 5. subagent_worktree_integrate (check -> apply + cleanupAfter) AND unmerged-commit guard in cleanup!
+      const intJobRes = await client.callTool("subagent_delegate", {
+        prompt: "[EDIT_FILE] Edit app.txt inside detached worktree for integration",
+        cwd: tmpGitDir,
+        sandbox: "workspace-write",
+        worktree: true,
+        model: "luna",
+        reasoningEffort: "low",
+      });
+      assert.equal(intJobRes.isError, false, intJobRes.content[0].text);
+      const intJobId = /Job: ([0-9a-f-]+)/.exec(intJobRes.content[0].text)?.[1];
+      const intWtPath = /Worktree: ([^|\]]+)/.exec(intJobRes.content[0].text)?.[1]?.trim();
+      assert.ok(intJobId && intWtPath);
+      // Also add a brand-new untracked file and commit inside the worktree to test unmerged-commit guard!
+      fs.writeFileSync(path.join(intWtPath, "new-feature.js"), "export const ok = 42;\n", "utf8");
+      git(["add", "app.txt", "new-feature.js"], { cwd: intWtPath, windowsHide: true, stdio: "ignore" });
+      git(["commit", "-m", "worktree committed feature"], { cwd: intWtPath, windowsHide: true, stdio: "ignore" });
+
+      // Worktree working tree is now CLEAN, but it has 1 unintegrated commit! Cleanup without force MUST refuse!
+      const prematureCleanup = await client.callTool("subagent_worktree_cleanup", { jobId: intJobId });
+      assert.equal(prematureCleanup.isError, true, "cleanup must block unintegrated commits even when working tree is clean");
+      assert.match(prematureCleanup.content[0].text, /unintegrated commit/);
+      assert.equal(fs.existsSync(intWtPath), true);
+
+      // Dry-run conflict check (`mode: "check"`) succeeds without touching tmpGitDir
+      const checkInt = await client.callTool("subagent_worktree_integrate", { jobId: intJobId, mode: "check" });
+      assert.equal(checkInt.isError, false, checkInt.content[0].text);
+      assert.equal(JSON.parse(checkInt.content[0].text).clean, true);
+      assert.equal(fs.existsSync(path.join(tmpGitDir, "new-feature.js")), false, "check mode must not modify originRepoRoot");
+
+      // Apply + cleanupAfter integrates both modified app.txt and new-feature.js into tmpGitDir and removes worktree!
+      const applyInt = await client.callTool("subagent_worktree_integrate", {
+        jobId: intJobId,
+        mode: "apply",
+        cleanupAfter: true,
+      });
+      assert.equal(applyInt.isError, false, applyInt.content[0].text);
+      const applyJson = JSON.parse(applyInt.content[0].text);
+      assert.equal(applyJson.ok, true);
+      assert.equal(applyJson.cleanedUp, true);
+      assert.equal(fs.readFileSync(path.join(tmpGitDir, "app.txt"), "utf8"), "edited-by-mock-codex\n");
+      assert.equal(fs.readFileSync(path.join(tmpGitDir, "new-feature.js"), "utf8"), "export const ok = 42;\n");
+      assert.equal(fs.existsSync(intWtPath), false);
+    });
+
+    await test("v3.1 SQLite Coordinator & Git Edge Regressions: cross-restart subagent_wait recovery, notifications/cancelled decoupling, and staged-delete + untracked same-path revert safety", async () => {
+      // 1. notifications/cancelled detaches the RPC wait WITHOUT killing the already-started background job
+      const { id: slowReqId, promise: slowRpcPromise } = client.callWithId("tools/call", {
+        name: "subagent_delegate",
+        arguments: {
+          prompt: "[SLOW] Survive RPC notifications/cancelled",
+          cwd: tmpGitDir,
+          sandbox: "read-only",
+          model: "luna",
+          reasoningEffort: "low",
+          waitMs: 5000,
+        },
+      });
+      const sharedStore = createStateStore({ dataDir: tmpDataDir });
+      let detachedJobId = null;
+      const pollDeadline = Date.now() + 2500;
+      while (Date.now() < pollDeadline) {
+        const runningRec = sharedStore.loadJobs().find(
+          (j) => j.status === "running" && j.model?.includes("gpt-6-luna") && !j.sessionKey
+        );
+        if (runningRec) {
+          detachedJobId = runningRec.jobId;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(detachedJobId, "expected slow job to register in SQLite while RPC wait is in flight");
+
+      // Cancel the MCP tool-call RPC mid-wait
+      client.notify("notifications/cancelled", { requestId: slowReqId });
+      const cancelledRpc = await slowRpcPromise;
+      assert.equal(cancelledRpc.isError, true);
+      assert.match(cancelledRpc.content[0].text, /cancelled by MCP client/i);
+
+      // Background job MUST remain alive and claimable via subagent_wait!
+      const survivedRes = await client.callTool("subagent_wait", { jobId: detachedJobId, waitMs: 5000 });
+      assert.equal(survivedRes.isError, false, survivedRes.content[0].text);
+      assert.match(survivedRes.content[0].text, /Survive RPC notifications\/cancelled/);
+
+      // 2. Cross-restart subagent_wait result recovery from SQLite (`hub-state.sqlite` result_json)
+      const restartDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-restart-sqlite-"));
+      const restartEnv = { ...mockEnv, SUBAGENT_HUB_DATA_DIR: restartDataDir };
+      let clientA = createMcpClient(restartEnv, ["--data-dir", restartDataDir]);
+      let clientB = null;
+      try {
+        await clientA.call("initialize", { protocolVersion: "2025-11-25" });
+        const dispatched = JSON.parse(
+          (
+            await clientA.callTool("subagent_delegate", {
+              prompt: "Persist result across MCP server restart PERSIST-909",
+              cwd: tmpGitDir,
+              sandbox: "read-only",
+              model: "luna",
+              reasoningEffort: "low",
+              waitMs: 0,
+            })
+          ).content[0].text
+        );
+        assert.equal(dispatched.status, "running");
+        const waitExit = await runWaitScript(["--data-dir", restartDataDir, "--job", dispatched.jobId, "--timeout", "10"]);
+        assert.equal(waitExit.code, 0, waitExit.stderr);
+
+        // Shut down clientA BEFORE claiming the completed job
+        await clientA.close();
+        clientA = null;
+
+        // Boot fresh clientB on the same SQLite dataDir and claim the persisted result!
+        clientB = createMcpClient(restartEnv, ["--data-dir", restartDataDir]);
+        await clientB.call("initialize", { protocolVersion: "2025-11-25" });
+        const recovered = await clientB.callTool("subagent_wait", { jobId: dispatched.jobId, waitMs: 0 });
+        assert.equal(recovered.isError, false, recovered.content[0].text);
+        assert.match(recovered.content[0].text, /PERSIST-909/);
+
+        // Second claim on clientB must be rejected as already claimed
+        const doubleClaim = await clientB.callTool("subagent_wait", { jobId: dispatched.jobId, waitMs: 0 });
+        assert.equal(doubleClaim.isError, true);
+        assert.match(doubleClaim.content[0].text, /already claimed/i);
+      } finally {
+        await clientA?.close();
+        await clientB?.close();
+        fs.rmSync(restartDataDir, { recursive: true, force: true });
+      }
+
+      // 3. Git staged-delete (`D `) + untracked (`??`) same-path hazard: revert MUST restore from HEAD instead of unlinking!
+      const trackedUiPath = path.join(tmpGitDir, "src", "styles", "tracked-theme.css");
+      fs.mkdirSync(path.dirname(trackedUiPath), { recursive: true });
+      fs.writeFileSync(trackedUiPath, "/* canonical HEAD theme */\n", "utf8");
+      git(["add", "src/styles/tracked-theme.css"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["commit", "-m", "commit tracked-theme.css"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+
+      const wtCreated = await createDetachedWorktree({
+        cwd: tmpGitDir,
+        dataDir: tmpDataDir,
+        worktreeId: "d-plus-untracked-guard",
+      });
+      try {
+        const beforeSnap = await captureGitSnapshot(wtCreated.worktreePath);
+        assert.ok(beforeSnap);
+        // Simulate rogue turn: `git rm --cached` (`D `) + write new untracked file at exact same path (`??`)
+        git(["rm", "--cached", "src/styles/tracked-theme.css"], { cwd: wtCreated.worktreePath, windowsHide: true, stdio: "ignore" });
+        const wtThemeFile = path.join(wtCreated.worktreePath, "src", "styles", "tracked-theme.css");
+        fs.writeFileSync(wtThemeFile, "/* rogue replacement */\n", "utf8");
+
+        const delta = await collectFrozenGitDiff(wtCreated.worktreePath, wtCreated.worktreeBase, { beforeSnapshot: beforeSnap });
+        const violations = evaluatePathScope(delta.allChangedFiles, buildScopePolicy({ protectUi: true, onViolation: "revert" }));
+        const themeViol = violations.find((v) => v.path === "src/styles/tracked-theme.css");
+        assert.ok(themeViol, "expected tracked-theme.css in UI violations");
+        assert.notEqual(themeViol.status, "??", "staged delete + untracked replacement must NEVER be misclassified as pure untracked '??'");
+
+        const reverted = await revertScopedViolations({
+          repoRoot: wtCreated.worktreePath,
+          violations,
+          worktreeBase: wtCreated.worktreeBase,
+          beforeSnapshot: beforeSnap,
+          dataDir: tmpDataDir,
+        });
+        assert.equal(reverted.reverted.length, 1);
+        assert.equal(reverted.reverted[0].action, "restored_from_base");
+        assert.equal(fs.existsSync(wtThemeFile), true, "tracked file must NOT be unlinked from disk");
+        assert.equal(fs.readFileSync(wtThemeFile, "utf8").replace(/\r\n/g, "\n"), "/* canonical HEAD theme */\n");
+      } finally {
+        await removeDetachedWorktree({
+          originRepoRoot: wtCreated.originRepoRoot,
+          worktreePath: wtCreated.worktreePath,
+          dataDir: tmpDataDir,
+          force: true,
+        });
+      }
+
+      // 4. Cross-conversation subagent_app_control guard + isolated 3-way index worktree integration (zero conflict markers!)
+      const threeWayPath = path.join(tmpGitDir, "threeway.txt");
+      fs.writeFileSync(threeWayPath, "line1\nline2\nline3\nline4\n", "utf8");
+      git(["add", "threeway.txt"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["commit", "-m", "seed threeway.txt"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+
+      const wt3Res = await client.callTool(
+        "subagent_delegate",
+        {
+          prompt: "Create worktree for 3-way merge test",
+          cwd: tmpGitDir,
+          sandbox: "workspace-write",
+          worktree: true,
+          model: "luna",
+          reasoningEffort: "low",
+        },
+        { "com.google.antigravity/conversationId": "conv-3WAY-OWNER" }
+      );
+      assert.equal(wt3Res.isError, false, wt3Res.content[0].text);
+      const wt3JobId = /Job: ([0-9a-f-]+)/.exec(wt3Res.content[0].text)?.[1];
+      const wt3Dir = /Worktree: ([^|\]]+)/.exec(wt3Res.content[0].text)?.[1]?.trim();
+      assert.ok(wt3JobId && wt3Dir);
+
+      // Foreign conversation calling app-only subagent_app_control MUST be blocked from touching conv-3WAY-OWNER's worktree!
+      const foreignAppCtl = await client.callTool(
+        "subagent_app_control",
+        { action: "cleanup_worktree", jobId: wt3JobId, force: true },
+        { "com.google.antigravity/conversationId": "conv-INTRUDER" }
+      );
+      assert.equal(foreignAppCtl.isError, true);
+      assert.match(foreignAppCtl.content[0].text, /different conversation/);
+      assert.equal(fs.existsSync(wt3Dir), true);
+
+      // Worktree edits line1 while origin commits an edit on line4 (within 3-line diff context, forcing 3-way merge!)
+      fs.writeFileSync(path.join(wt3Dir, "threeway.txt"), "WORKTREE-TOP\nline2\nline3\nline4\n", "utf8");
+      fs.writeFileSync(threeWayPath, "line1\nline2\nline3\nORIGIN-BOTTOM\n", "utf8");
+      git(["add", "threeway.txt"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      git(["commit", "-m", "origin advances bottom"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+
+      // First verify overlapping conflict leaves zero conflict markers in originRepoRoot
+      fs.writeFileSync(threeWayPath, "CONFLICTING-LOCAL-UNSTAGED\nline2\nline3\nORIGIN-BOTTOM\n", "utf8");
+      const conflictApply = await client.callTool(
+        "subagent_worktree_integrate",
+        { jobId: wt3JobId, mode: "apply" },
+        { "com.google.antigravity/conversationId": "conv-3WAY-OWNER" }
+      );
+      assert.equal(conflictApply.isError, true);
+      const afterFailedApply = fs.readFileSync(threeWayPath, "utf8");
+      assert.doesNotMatch(afterFailedApply, /<<<<<<</, "failed 3-way apply must NEVER write conflict markers into originRepoRoot");
+
+      // Restore clean origin HEAD and run 3-way apply + cleanupAfter
+      git(["checkout", "--", "threeway.txt"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
+      const clean3WayApply = await client.callTool(
+        "subagent_worktree_integrate",
+        { jobId: wt3JobId, mode: "apply", cleanupAfter: true },
+        { "com.google.antigravity/conversationId": "conv-3WAY-OWNER" }
+      );
+      assert.equal(clean3WayApply.isError, false, clean3WayApply.content[0].text);
+      const clean3WayJson = JSON.parse(clean3WayApply.content[0].text);
+      assert.equal(clean3WayJson.threeWayUsed, true);
+      assert.equal(clean3WayJson.cleanedUp, true);
+      assert.equal(
+        fs.readFileSync(threeWayPath, "utf8").replace(/\r\n/g, "\n"),
+        "WORKTREE-TOP\nline2\nline3\nORIGIN-BOTTOM\n"
+      );
+      assert.equal(fs.existsSync(wt3Dir), false);
+    });
+  } finally {
+    await client?.close();
+    const closed = new Promise((resolve) => offlineServer.close(resolve));
+    offlineServer.closeAllConnections();
+    await closed;
+    fs.rmSync(integrationRoot, { recursive: true, force: true });
+  }
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);
+  process.exitCode = failed.length === 0 ? 0 : 1;
+}

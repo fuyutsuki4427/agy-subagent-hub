@@ -1,0 +1,12 @@
+{
+  "name": "subagent-hub",
+  "displayName": "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
+  "version": "3.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Multi-backend subagent orchestration hub for Gemini: dispatch single tasks or DAG batches across cloud OpenAI Codex (ChatGPT Plus subscription-first gpt-6.2-sol with automatic my-codex relay fallback and Astra escalation) and narrowly-scoped local Strata Qwen4-35B-A3B ($0 offline direct HTTP fast-path for deterministic-checked fixed-template extraction, small test-verified code candidates, passive UI translation, and opt-in offline sessions), unified on a SQLite WAL coordinator with UI/path write-scope guards, SPEC contract locking, Fail-to-Pass TDD hardening, detached Git worktree integration, and a three-character visual dispatch console.",
+  "suggestedPrompts": [
+    "打开子代理调度台并检查当前 Plus 额度、Magpie 网关和本地 Strata Qwen4 的实时状态",
+    "用本地 Qwen4 直连快通道从构建或引擎日志中按固定 JSON 模板提取关键字段，并做原文校验",
+    "把后端核心模块交给云端 Sol 做独立工作树 TDD 加固，完成后安全合入主分支"
+  ]
+}

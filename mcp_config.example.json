@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "subagent-hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/subagent-mcp-server.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "CODEX_WARM_IDLE_MS": "180000",
+        "CODEX_DEFAULT_WAIT_MS": "15000",
+        "SUBAGENT_WORKTREE_DIR": "/path/to/custom/.subagent-worktrees",
+        "SUBAGENT_EXTRA_PATH": "/path/to/extra/cli-tools",
+        "STRATA_BASE_URL": "http://127.0.0.1:8080",
+        "SUBAGENT_LOCAL_MODEL": "qwen4-35b-a3b-compact",
+        "STRATA_START_SCRIPT": "/path/to/strata/start-server.cmd",
+        "STRATA_AUTO_START": "false",
+        "STRATA_IDLE_STOP_MS": "600000",
+        "MAGPIE_GATEWAY_URL": "http://127.0.0.1:3425",
+        "CODEX_SUBSCRIPTION_ALLOWED_PLANS": "plus",
+        "CODEX_QUOTA_RESERVE_5H_PCT": "10",
+        "CODEX_QUOTA_RESERVE_WEEKLY_PCT": "5",
+        "CODEX_PRICE_MULTIPLIER": "0.15"
+      }
+    }
+  }
+}

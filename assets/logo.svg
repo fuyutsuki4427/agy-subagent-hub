@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#1e1b4b"/>
+    </linearGradient>
+    <linearGradient id="gem" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="gpt" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="qwen" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#f59e0b"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)" stroke="#334155" stroke-width="3"/>
+  <path d="M64 38 L36 86 M64 38 L92 86 M36 86 L92 86" stroke="#475569" stroke-width="4" stroke-linecap="round" stroke-dasharray="5 5"/>
+  <circle cx="64" cy="36" r="18" fill="url(#gem)"/>
+  <path d="M64 25 L67.5 32.5 L75 36 L67.5 39.5 L64 47 L60.5 39.5 L53 36 L60.5 32.5 Z" fill="#ffffff"/>
+  <circle cx="36" cy="88" r="16" fill="url(#gpt)"/>
+  <circle cx="36" cy="88" r="6" fill="#064e3b"/>
+  <circle cx="92" cy="88" r="16" fill="url(#qwen)"/>
+  <rect x="86" y="82" width="12" height="12" rx="3" fill="#451a03"/>
+</svg>

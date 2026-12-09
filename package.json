@@ -1,0 +1,32 @@
+{
+  "name": "agy-subagent-hub",
+  "version": "3.1.0",
+  "description": "Multi-backend subagent orchestration plugin for Antigravity: Gemini orchestrator dispatching across Cloud OpenAI Codex (Plus-first + relay fallback) and Local Strata Qwen4 with SQLite WAL coordination, DAG batching, detached Git worktrees, and a three-character visual dispatch console.",
+  "type": "module",
+  "private": false,
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/fuyutsuki4427/agy-subagent-hub.git"
+  },
+  "scripts": {
+    "test": "node scripts/test-subagent-hub.mjs && node scripts/test-local-subagent.mjs",
+    "test:hub": "node scripts/test-subagent-hub.mjs",
+    "test:local": "node scripts/test-local-subagent.mjs",
+    "mcp": "node scripts/subagent-mcp-server.mjs",
+    "viz": "node sidecars/subagent_viz/server.mjs"
+  },
+  "keywords": [
+    "antigravity",
+    "mcp",
+    "subagent",
+    "codex",
+    "qwen",
+    "orchestration",
+    "sqlite",
+    "worktree"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "subagent-hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/subagent-mcp-server.mjs",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "CODEX_WARM_IDLE_MS": "180000",
+        "CODEX_DEFAULT_WAIT_MS": "15000",
+        "STRATA_BASE_URL": "http://127.0.0.1:8080",
+        "SUBAGENT_LOCAL_MODEL": "qwen4-35b-a3b-compact",
+        "STRATA_AUTO_START": "false",
+        "STRATA_IDLE_STOP_MS": "600000"
+      }
+    }
+  }
+}
