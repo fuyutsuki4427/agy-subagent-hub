@@ -29,7 +29,7 @@ import {
   parseModelRequest,
 } from "./routing-policy.mjs";
 import { isDirectChildOfWorktreesDir, resolveWorktreesRoot } from "./git-worktree.mjs";
-import { isAllowedStandaloneRequest, loadAvatarPack } from "../sidecars/subagent_viz/server.mjs";
+import { isAllowedStandaloneRequest, loadAvatarPack, loadPluginEnvDefaults } from "../sidecars/subagent_viz/server.mjs";
 import { createCodexVizCollector } from "../sidecars/subagent_viz/data-collector.mjs";
 import { createTranslator } from "../sidecars/subagent_viz/translator.mjs";
 import { buildUiHtml } from "../sidecars/subagent_viz/ui.mjs";
@@ -1190,6 +1190,33 @@ await test("stdio MCP direct defaults to reasoningEffort='none', forwards reason
     assert.match(errTurn.content[0].text, /structured_output_failed/);
     assert.doesNotMatch(errTurn.content[0].text, /empty stream/i);
   }));
+}));
+
+await test("subagent_viz: loadPluginEnvDefaults merges mcp_config.json env without overriding explicit env or placeholders", () => withTempDir((dir) => {
+  fs.writeFileSync(
+    path.join(dir, "mcp_config.json"),
+    JSON.stringify({
+      mcpServers: {
+        "subagent-hub": {
+          env: {
+            SUBAGENT_WORKTREE_DIR: "/custom/worktrees",
+            STRATA_START_SCRIPT: "/custom/start-server.cmd",
+            STRATA_BASE_URL: "http://127.0.0.1:8080",
+            IGNORED_PLACEHOLDER: "${PLUGIN_DATA}/ignored",
+          },
+        },
+      },
+    }),
+    "utf8"
+  );
+  const merged = loadPluginEnvDefaults(dir, {
+    STRATA_BASE_URL: "http://127.0.0.1:9999",
+    SUBAGENT_WORKTREE_DIR: "",
+  });
+  assert.equal(merged.SUBAGENT_WORKTREE_DIR, "/custom/worktrees");
+  assert.equal(merged.STRATA_START_SCRIPT, "/custom/start-server.cmd");
+  assert.equal(merged.STRATA_BASE_URL, "http://127.0.0.1:9999");
+  assert.equal(merged.IGNORED_PLACEHOLDER, undefined);
 }));
 
 assert.ok(passed, `No tests matched ${JSON.stringify(testFilter)}`);

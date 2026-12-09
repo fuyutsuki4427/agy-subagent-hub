@@ -126,10 +126,54 @@ function installEpipeGuard(proc = process) {
   proc.on('unhandledRejection', fatal);
 }
 
-const collector = createCodexVizCollector(process.env);
+export function loadPluginEnvDefaults(pluginRoot = path.resolve(sidecarDir, '..', '..'), baseEnv = process.env) {
+  const merged = { ...(baseEnv || {}) };
+  const configPath = path.join(pluginRoot, 'mcp_config.json');
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  } catch {
+    return merged;
+  }
+  const envDefaults = parsed?.mcpServers?.['subagent-hub']?.env;
+  if (!envDefaults || typeof envDefaults !== 'object' || Array.isArray(envDefaults)) {
+    return merged;
+  }
+  for (const [key, value] of Object.entries(envDefaults)) {
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim();
+    if (!trimmed || /\$\{[^}]+\}/.test(trimmed)) continue;
+    const existing = merged[key];
+    if (existing === undefined || existing === null || String(existing).trim() === '') {
+      merged[key] = trimmed;
+    }
+  }
+  return merged;
+}
+
+function applyPluginEnvDefaults(pluginRoot = path.resolve(sidecarDir, '..', '..'), targetEnv = process.env) {
+  const merged = loadPluginEnvDefaults(pluginRoot, targetEnv);
+  for (const [key, value] of Object.entries(merged)) {
+    if (typeof value !== 'string') continue;
+    const existing = targetEnv[key];
+    if (existing === undefined || existing === null || String(existing).trim() === '') {
+      targetEnv[key] = value;
+    }
+  }
+  return targetEnv;
+}
+
+let collectorInstance = null;
+function getCollector() {
+  if (!collectorInstance) {
+    collectorInstance = createCodexVizCollector(process.env);
+  }
+  return collectorInstance;
+}
 const UI_HTML = buildUiHtml();
 
 async function startSidecarMode() {
+  const collector = getCollector();
   const { SidecarApp } = await import('sidecar_sdk');
   const app = new SidecarApp();
 
@@ -261,6 +305,7 @@ export function isAllowedStandaloneRequest(req, expectedToken) {
 }
 
 function startStandaloneMode() {
+  const collector = getCollector();
   const parsedPort = process.env.PORT !== undefined && process.env.PORT !== '' ? Number(process.env.PORT) : 3789;
   const port = Number.isFinite(parsedPort) && parsedPort >= 0 ? parsedPort : 3789;
   const host = '127.0.0.1';
@@ -391,6 +436,7 @@ function startStandaloneMode() {
 
 if (import.meta.main ?? (process.argv[1] && path.resolve(process.argv[1]) === serverFile)) {
   installEpipeGuard();
+  applyPluginEnvDefaults();
   if (process.env.ANTIGRAVITY_SIDECAR_WEB_PORT) {
     await startSidecarMode();
   } else {
