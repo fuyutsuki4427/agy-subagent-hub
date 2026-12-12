@@ -172,6 +172,18 @@ function getCollector() {
 }
 const UI_HTML = buildUiHtml();
 
+function translateRequest(collector, data, defaultConversationId = '') {
+  const conversationId = data?.conversationId || defaultConversationId;
+  const scope = data?.scope === 'current' ? 'current' : 'all';
+  if (data?.mode === 'snippets') {
+    if (!Array.isArray(data.flowIds)) throw new Error('请刷新面板后选择要翻译的摘要');
+    return collector.translateSnippets({ conversationId, scope, flowIds: data.flowIds.slice(0, 20) });
+  }
+  return collector.translateJob({
+    flowId: data?.flowId, jobId: data?.jobId, conversationId, scope, automatic: data?.manual !== true,
+  });
+}
+
 async function startSidecarMode() {
   const collector = getCollector();
   const { SidecarApp } = await import('sidecar_sdk');
@@ -203,12 +215,11 @@ async function startSidecarMode() {
   app.api(
     '/api/translate',
     async (data = {}) => {
-      const conversationId = data?.conversationId || app.config?.conversationId || '';
-      const scope = data?.scope === 'current' ? 'current' : 'all';
-      if (data?.mode === 'snippets') {
-        return collector.translateSnippets({ conversationId, scope, limit: Number(data?.limit) || 20 });
+      try {
+        return await translateRequest(collector, data, app.config?.conversationId);
+      } catch (err) {
+        return { ok: false, error: err?.message || '翻译失败' };
       }
-      return collector.translateJob({ flowId: data?.flowId, jobId: data?.jobId, conversationId, scope });
     },
     'POST'
   );
@@ -379,19 +390,7 @@ function startStandaloneMode() {
     if (url.pathname === '/api/translate' && req.method === 'POST') {
       try {
         const parsed = await readJsonBody(req);
-        const result =
-          parsed?.mode === 'snippets'
-            ? await collector.translateSnippets({
-                conversationId: parsed.conversationId || '',
-                scope: parsed.scope === 'current' ? 'current' : 'all',
-                limit: Number(parsed.limit) || 20,
-              })
-            : await collector.translateJob({
-                flowId: parsed.flowId,
-                jobId: parsed.jobId,
-                conversationId: parsed.conversationId || '',
-                scope: parsed.scope === 'current' ? 'current' : 'all',
-              });
+        const result = await translateRequest(collector, parsed);
         sendJson(res, 200, result);
       } catch (err) {
         sendJson(res, err?.statusCode || 400, { ok: false, error: err?.message || '翻译失败' });

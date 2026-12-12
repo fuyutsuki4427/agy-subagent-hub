@@ -1057,7 +1057,6 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(resJob.interactions[1].text, "Recovered summary from result_json");
   }));
 
-  const translationPrimary = "codex/gpt-6-luna";
   const translationRelay = "my-codex/gpt-6-luna";
 
   async function withTranslationCache(run) {
@@ -1071,8 +1070,9 @@ if (process.argv.includes("--mock-app-server")) {
     }
   }
 
-  function translationResponse(translations, provider) {
+  function translationResponse(translations, provider = "my-codex") {
     return Response.json({
+      model: translationRelay,
       output_text: typeof translations === "string" ? translations : JSON.stringify(translations),
       usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 20 }, output_tokens: 30 },
     }, provider ? { headers: { "x-magpie-provider": provider } } : undefined);
@@ -1092,90 +1092,87 @@ if (process.argv.includes("--mock-app-server")) {
     ]);
   });
 
-  await test("Translation prefers Plus without reasoning and loads legacy caches", () => withTranslationCache(async (cacheFile, readCache) => {
+  await test("Translation uses only relay Luna and reuses only verified relay cache entries", () => withTranslationCache(async (cacheFile, readCache) => {
     const cached = "This sentence already has a translation.";
     const fresh = "This sentence needs a new translation.";
     fs.writeFileSync(cacheFile, JSON.stringify({
       entries: { [hashText(cached)]: { zh: "已有译文" } },
-      stats: { requests: 3, model: translationRelay },
+      stats: { requests: 3, model: translationRelay, route: "relay", lastError: "旧错误" },
     }), "utf8");
     const calls = [];
     const translator = createTranslator({
       cacheFile,
-      fetchImpl: async (url, { body, signal }) => {
+      fetchImpl: async (url, { body, signal, redirect }) => {
         assert.equal(new URL(url).pathname, "/v1/responses");
         assert.ok(signal instanceof AbortSignal);
+        assert.equal(redirect, "error");
         calls.push(JSON.parse(body));
-        return translationResponse(["新译文"], "codex");
+        return translationResponse(["重新翻译", "新译文"]);
       },
     });
-    assert.equal(translator.getStats().route, "relay");
-    const { results, cachedCount, stats } = await translator.translateTexts([cached, fresh]);
-    assert.equal(cachedCount, 1);
-    assert.deepEqual(results, { [hashText(cached)]: "已有译文", [hashText(fresh)]: "新译文" });
-    assert.deepEqual(calls.map(({ model }) => model), [translationPrimary]);
-    assert.equal(Object.hasOwn(calls[0], "reasoning"), false);
-    assert.equal(stats.requests, 4);
-    assert.equal(stats.model, translationPrimary);
-    assert.equal(stats.route, "subscription");
-    assert.equal(stats.costUsd, 0);
-    assert.equal(stats.plusRequests, 1);
-    assert.equal(stats.relayRequests, 0);
-    assert.equal(stats.fallbackCount, 0);
-    assert.equal(readCache().stats.route, "subscription");
-  }));
-
-  await test("Translation falls back on Plus 429, bills relay, and honors cooldown", () => withTranslationCache(async (cacheFile, readCache) => {
-    const calls = [];
-    const translator = createTranslator({
-      cacheFile,
-      fetchImpl: async (_url, { body }) => {
-        const request = JSON.parse(body);
-        calls.push(request);
-        return request.model === translationPrimary
-          ? new Response("Too many requests", { status: 429 })
-          : translationResponse(["中继译文"], "my-codex");
-      },
-    });
-    const { stats } = await translator.translateTexts(["This log entry needs a translation."]);
-    assert.equal(stats.route, "relay");
+    assert.equal(translator.getCached(cached), null);
+    assert.equal(translator.getStats().lastError, null);
+    const { results, cachedCount, stats } = await translator.translateTexts([cached, fresh, cached]);
+    assert.equal(cachedCount, 0);
+    assert.deepEqual(results, { [hashText(cached)]: "重新翻译", [hashText(fresh)]: "新译文" });
+    assert.deepEqual(calls.map(({ model }) => model), [translationRelay]);
+    assert.deepEqual(JSON.parse(calls[0].input), [cached, fresh]);
+    assert.deepEqual(calls[0].reasoning, { effort: "low" });
+    assert.equal(stats.requests, 1);
     assert.equal(stats.model, translationRelay);
+    assert.equal(stats.route, "relay");
     assert.equal(stats.costUsd, 0.0000232);
-    assert.equal(stats.plusRequests, 0);
-    assert.equal(stats.relayRequests, 1);
-    assert.equal(stats.fallbackCount, 1);
-
-    await translator.translateTexts(["This other log entry also needs translation."]);
-    assert.deepEqual(calls.map(({ model }) => model), [translationPrimary, translationRelay, translationRelay]);
-    assert.deepEqual(calls.slice(1).map(({ reasoning }) => reasoning), [{ effort: "low" }, { effort: "low" }]);
-    assert.equal(readCache().stats.relayRequests, 2);
-    assert.equal(readCache().stats.fallbackCount, 1);
-    assert.equal(readCache().stats.costUsd, 0.0000464);
+    const reopened = createTranslator({ cacheFile, fetchImpl: () => assert.fail("unexpected network request") });
+    assert.equal((await reopened.translateTexts([fresh, cached])).cachedCount, 2);
+    assert.equal(readCache().stats.cacheHits, 2);
+    assert.equal(readCache().stats.relayRequests, 1);
   }));
 
-  await test("Translation honors the quota preference and accounts for the reported provider", () => withTranslationCache(async (cacheFile) => {
+  await test("Translation rate limits and timeouts fail without retries or cache pollution", () => withTranslationCache(async (cacheFile, readCache) => {
     const calls = [];
-    let preferPlus = false;
+    const texts = ["This log entry needs a translation.", "Another log entry needs a translation."];
     const translator = createTranslator({
       cacheFile,
-      shouldPreferPlus: () => preferPlus,
       fetchImpl: async (_url, { body }) => {
-        const { model } = JSON.parse(body);
-        calls.push(model);
-        return translationResponse(["译文"], model === translationRelay ? undefined : "my-codex");
+        calls.push(JSON.parse(body).model);
+        if (calls.length === 1) return new Response("Too many requests", { status: 429 });
+        if (calls.length === 2) throw new DOMException("Deadline exceeded", "TimeoutError");
+        return translationResponse(["中转译文", "另一条译文"]);
       },
     });
-    await translator.translateTexts(["The cached quota is below the threshold."]);
-    preferPlus = true;
-    const { stats } = await translator.translateTexts(["The cached quota now allows Plus routing."]);
-    assert.deepEqual(calls, [translationRelay, translationPrimary]);
-    assert.equal(stats.route, "relay");
-    assert.equal(stats.model, translationRelay);
-    assert.equal(stats.relayRequests, 2);
-    assert.equal(stats.fallbackCount, 0);
+    await assert.rejects(translator.translateTexts(texts), /HTTP 429/);
+    await assert.rejects(translator.translateTexts(texts), { name: "TimeoutError" });
+    assert.deepEqual(calls, [translationRelay, translationRelay]);
+    assert.deepEqual(readCache().entries, {});
+    const { stats } = await translator.translateTexts(texts);
+    assert.equal(stats.lastError, null);
+    assert.equal(stats.relayRequests, 1);
+    assert.equal(stats.costUsd, 0.0000232);
+    assert.deepEqual(calls, [translationRelay, translationRelay, translationRelay]);
   }));
 
-  await test("Translation splits timed-out batches and persists progress for in-flight callers", () => withTranslationCache(async (cacheFile, readCache) => {
+  await test("Translation rejects unverified routes, contradictory model reports and broken replies", () => withTranslationCache(async (cacheFile) => {
+    const text = "Never cache an invalid translation.";
+    const headers = { "x-magpie-provider": "my-codex" };
+    for (const response of [
+      translationResponse(["错用订阅"], "codex"),
+      translationResponse(["缺少渠道"], null),
+      Response.json({ output_text: '["缺少模型"]' }, { headers }),
+      Response.json({ model: "codex/gpt-6-luna", output_text: '["错误渠道"]' }, { headers }),
+      Response.json({ model: translationRelay, output_text: '["错误模型"]' },
+        { headers: { ...headers, "x-magpie-model": "my-codex/gpt-6.3-astra" } }),
+      translationResponse([null]),
+      translationResponse([" "]),
+      translationResponse(""),
+      translationResponse("Invalid output"),
+    ]) {
+      const translator = createTranslator({ cacheFile, fetchImpl: async () => response });
+      await assert.rejects(translator.translateTexts([text]), /中转站|网关/);
+      assert.equal(translator.getCached(text), null);
+    }
+  }));
+
+  await test("Translation persists partial batches and coalesces in-flight callers", () => withTranslationCache(async (cacheFile, readCache) => {
     const texts = Array.from({ length: 7 }, (_, i) => `Translate technical log entry ${i}.`);
     const translated = Array.from({ length: 5 }, (_, i) => `日志条目 ${i}`);
     const calls = [];
@@ -1188,7 +1185,7 @@ if (process.argv.includes("--mock-app-server")) {
         if (inputs[0] === texts[0]) return translationResponse(translated.slice(0, 4));
         if (inputs.length > 1) {
           assert.equal(readCache().entries[hashText(texts[3])].zh, translated[3]);
-          throw new DOMException("Request exceeded its deadline", "TimeoutError");
+          return translationResponse(["条数不符"]);
         }
         if (inputs[0] === texts[4]) return translationResponse([translated[4]]);
         assert.equal(readCache().entries[hashText(texts[4])].zh, translated[4]);
@@ -1197,18 +1194,18 @@ if (process.argv.includes("--mock-app-server")) {
     });
     const initial = translator.translateTexts(texts);
     const overlapping = translator.translateTexts(texts);
-    await assert.rejects(initial, /HTTP 503: Later item failed/);
+    await assert.rejects(initial, /HTTP 503/);
     const expected = Object.fromEntries(translated.map((zh, i) => [hashText(texts[i]), zh]));
     assert.deepEqual((await overlapping).results, expected);
     const saved = readCache();
     assert.deepEqual(Object.fromEntries(Object.entries(saved.entries).map(([key, { zh }]) => [key, zh])), expected);
-    assert.equal(saved.stats.plusRequests, 2);
-    assert.match(saved.stats.lastError, /HTTP 503: Later item failed/);
+    assert.equal(saved.stats.relayRequests, 3);
+    assert.match(saved.stats.lastError, /HTTP 503/);
     assert.deepEqual(calls, [
-      [translationPrimary, texts.slice(0, 4)],
-      [translationPrimary, texts.slice(4)], [translationRelay, texts.slice(4)],
-      [translationPrimary, [texts[4]]],
-      [translationPrimary, [texts[5]]], [translationRelay, [texts[5]]],
+      [translationRelay, texts.slice(0, 4)],
+      [translationRelay, texts.slice(4)],
+      [translationRelay, [texts[4]]],
+      [translationRelay, [texts[5]]],
     ]);
   }));
 
@@ -1223,7 +1220,7 @@ if (process.argv.includes("--mock-app-server")) {
         if (calls.length === 1) return translationResponse("Malformed batch output");
         if (calls.length === 2) return translationResponse(["第一行"]);
         assert.equal(readCache().entries[hashText(texts[0])].zh, "第一行");
-        return translationResponse("第二行");
+        return translationResponse(["第二行"]);
       },
     });
     const { results, translatedCount } = await translator.translateTexts(texts);

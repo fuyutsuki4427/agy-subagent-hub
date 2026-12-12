@@ -3,17 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:3425';
-const PRIMARY_MODEL = 'codex/gpt-6-luna';
-const FALLBACK_MODEL = 'my-codex/gpt-6-luna';
-const PLUS_COOLDOWN_STATUSES = new Set([401, 402, 403, 404, 429]);
-const PLUS_COOLDOWN_ERROR = /usage.?limit|rate.?limit|quota|insufficient|unauthorized|forbidden|not.?plus/i;
+export const TRANSLATION_MODEL = 'my-codex/gpt-6-luna';
 const MAX_TRANSLATE_CHARS = 6500;
 const MAX_CACHE_ENTRIES = 2000;
 
 // Magpie gateway pricing per 1M tokens for translation model
-const TRANSLATION_MODEL_PRICING = {
-  [FALLBACK_MODEL]: { uncachedInput: 0.1, cachedInput: 0.01, output: 0.5 },
-};
+const TRANSLATION_MODEL_PRICING = { uncachedInput: 0.1, cachedInput: 0.01, output: 0.5 };
 
 function readJsonSafe(filePath, fallback) {
   try {
@@ -92,8 +87,8 @@ function restoreCodeBlocks(translated, blocks, truncated) {
   return out.trim();
 }
 
-function computeTranslationCostUsd(model, usage) {
-  const pricing = TRANSLATION_MODEL_PRICING[model];
+function computeTranslationCostUsd(usage) {
+  const pricing = TRANSLATION_MODEL_PRICING;
   const promptTokens = Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0);
   const cachedTokens = Number(
     usage?.prompt_cache_hit_tokens ??
@@ -104,11 +99,11 @@ function computeTranslationCostUsd(model, usage) {
   const completionTokens = Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0);
   const uncachedPrompt = Math.max(0, promptTokens - cachedTokens);
 
-  const cost = pricing ? (
+  const cost = (
     (uncachedPrompt / 1_000_000) * pricing.uncachedInput +
     (cachedTokens / 1_000_000) * pricing.cachedInput +
     (completionTokens / 1_000_000) * pricing.output
-  ) : 0;
+  );
 
   return {
     promptTokens,
@@ -125,24 +120,14 @@ function parseJsonArrayOutput(content, expectedLen) {
   const fence = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
   if (fence) cleaned = fence[1].trim();
 
-  try {
-    const parsed = JSON.parse(cleaned);
-    if (Array.isArray(parsed) && parsed.length === expectedLen) {
-      return parsed.map((x) => (typeof x === 'string' ? x : String(x ?? '')));
-    }
-  } catch {}
-
-  // Try extracting outermost array brackets
   const start = cleaned.indexOf('[');
   const end = cleaned.lastIndexOf(']');
-  if (start !== -1 && end > start) {
-    try {
-      const parsed = JSON.parse(cleaned.slice(start, end + 1));
-      if (Array.isArray(parsed) && parsed.length === expectedLen) {
-        return parsed.map((x) => (typeof x === 'string' ? x : String(x ?? '')));
-      }
-    } catch {}
-  }
+  if (start === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1));
+    if (Array.isArray(parsed) && parsed.length === expectedLen &&
+        parsed.every((text) => typeof text === 'string' && text.trim())) return parsed;
+  } catch {}
   return null;
 }
 
@@ -167,15 +152,11 @@ export function createTranslator({
   cacheFile,
   gatewayUrl = DEFAULT_GATEWAY_URL,
   apiKey = 'magpie',
-  shouldPreferPlus = null,
-  probeLocalStrata = null,
-  acquireLocalLease = null,
   fetchImpl = fetch,
   requestTimeoutMs = 60000,
-  plusCooldownMs = 300000,
 } = {}) {
-  let plusCooldownUntil = 0;
   const cacheData = {
+    version: 2,
     entries: {},
     stats: {
       requests: 0,
@@ -184,12 +165,9 @@ export function createTranslator({
       cachedTokens: 0,
       completionTokens: 0,
       costUsd: 0,
-      model: PRIMARY_MODEL,
-      route: 'subscription',
-      localRequests: 0,
-      plusRequests: 0,
+      model: TRANSLATION_MODEL,
+      route: 'relay',
       relayRequests: 0,
-      fallbackCount: 0,
       lastError: null,
     },
   };
@@ -197,23 +175,9 @@ export function createTranslator({
   function loadCache() {
     if (!cacheFile) return;
     const raw = readJsonSafe(cacheFile, null);
-    if (raw && typeof raw === 'object') {
-      if (raw.entries && typeof raw.entries === 'object') cacheData.entries = raw.entries;
-      if (raw.stats && typeof raw.stats === 'object') {
-        cacheData.stats = {
-          ...cacheData.stats,
-          ...raw.stats,
-          localRequests: Number(raw.stats.localRequests || 0),
-          route:
-            raw.stats.route ??
-            (raw.stats.model === FALLBACK_MODEL
-              ? 'relay'
-              : /qwen|strata/i.test(String(raw.stats.model || ''))
-              ? 'local'
-              : 'subscription'),
-        };
-      }
-    }
+    if (raw?.version !== cacheData.version || raw.stats?.model !== TRANSLATION_MODEL || raw.stats.route !== 'relay') return;
+    if (raw.entries && typeof raw.entries === 'object') cacheData.entries = raw.entries;
+    cacheData.stats = { ...cacheData.stats, ...raw.stats };
   }
 
   function saveCache() {
@@ -276,65 +240,17 @@ export function createTranslator({
   const TRANSLATION_INSTRUCTIONS =
     'Translate English technical logs/prompts into concise Simplified Chinese. Keep @@CODE_n@@ tokens, file paths, symbols, commands, and numbers unchanged. Return ONLY a JSON array of strings matching input length.';
 
-  async function callLocalStrataChat(localHealth, texts) {
-    const cleanBase = String(localHealth?.baseUrl || 'http://127.0.0.1:8080')
-      .replace(/\/+$/, '')
-      .replace(/\/v1$/i, '');
-    const localModel = localHealth?.model || 'qwen4-35b-a3b-compact';
-    const res = await fetchImpl(`${cleanBase}/v1/chat/completions`, {
+  async function requestTranslation(texts) {
+    const res = await fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/responses`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model: localModel,
-        reasoning_effort: 'none',
-        temperature: 0,
-        max_tokens: 4096,
-        stream: false,
-        messages: [
-          { role: 'system', content: TRANSLATION_INSTRUCTIONS },
-          { role: 'user', content: JSON.stringify(texts) },
-        ],
-      }),
-      signal: AbortSignal.timeout(requestTimeoutMs),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      const error = new Error(`Local Strata ${localModel} HTTP ${res.status}: ${errText.slice(0, 160)}`);
-      error.status = res.status;
-      throw error;
-    }
-
-    const json = await res.json();
-    if (json?.error) throw new Error(json.error.message || String(json.error));
-    const content = json?.choices?.[0]?.message?.content || '';
-    const promptTokens = Number(json?.usage?.prompt_tokens ?? 0) || 0;
-    const cachedTokens = Number(json?.usage?.prompt_tokens_details?.cached_tokens ?? 0) || 0;
-    const completionTokens = Number(json?.usage?.completion_tokens ?? 0) || 0;
-
-    cacheData.stats.requests += 1;
-    cacheData.stats.model = localModel;
-    cacheData.stats.route = 'local';
-    cacheData.stats.localRequests = (cacheData.stats.localRequests || 0) + 1;
-    cacheData.stats.promptTokens += promptTokens;
-    cacheData.stats.cachedTokens += cachedTokens;
-    cacheData.stats.completionTokens += completionTokens;
-    cacheData.stats.lastError = null;
-    return typeof content === 'string' ? content : '';
-  }
-
-  async function callResponsesLuna(model, texts) {
-    const res = await fetchImpl(`${gatewayUrl}/v1/responses`, {
-      method: 'POST',
+      redirect: 'error',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey || 'magpie'}`,
       },
       body: JSON.stringify({
-        model,
-        ...(model === FALLBACK_MODEL ? { reasoning: { effort: 'low' } } : {}),
+        model: TRANSLATION_MODEL,
+        reasoning: { effort: 'low' },
         instructions: TRANSLATION_INSTRUCTIONS,
         input: JSON.stringify(texts),
       }),
@@ -342,115 +258,55 @@ export function createTranslator({
     });
 
     if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      const error = new Error(`Magpie ${model} HTTP ${res.status}: ${errText.slice(0, 160)}`);
+      const error = new Error(`Luna 中转站 HTTP ${res.status}`);
       error.status = res.status;
       throw error;
     }
 
     const json = await res.json();
-    if (json?.error) throw new Error(json.error.message || String(json.error));
+    if (json?.error || (json?.status && json.status !== 'completed')) throw new Error('Luna 中转站未完成翻译');
+    const provider = res.headers?.get('x-magpie-provider');
+    const models = [res.headers?.get('x-magpie-model'), json?.model].filter(Boolean);
+    if (provider !== 'my-codex' || !models.length ||
+        models.some((model) => model !== TRANSLATION_MODEL && model !== 'gpt-6-luna')) {
+      throw new Error('网关未确认使用 my-codex 的 GPT-6 Luna，已忽略该响应');
+    }
     const content =
       json?.output_text ||
       json?.output?.find((o) => o.type === 'message')?.content?.map((c) => c.text || '').join('') ||
       '';
-    const provider = res.headers?.get('x-magpie-provider');
-    const subscription = provider === 'codex' || (provider == null && model === PRIMARY_MODEL);
-    const effectiveModel = subscription ? PRIMARY_MODEL : FALLBACK_MODEL;
-    const costInfo = computeTranslationCostUsd(effectiveModel, json?.usage);
+    const costInfo = computeTranslationCostUsd(json?.usage);
     cacheData.stats.requests += 1;
-    cacheData.stats.model = effectiveModel;
-    cacheData.stats.route = subscription ? 'subscription' : 'relay';
-    cacheData.stats[subscription ? 'plusRequests' : 'relayRequests'] += 1;
+    cacheData.stats.relayRequests += 1;
     cacheData.stats.promptTokens += costInfo.promptTokens;
     cacheData.stats.cachedTokens += costInfo.cachedTokens;
     cacheData.stats.completionTokens += costInfo.completionTokens;
     cacheData.stats.costUsd = Number(((cacheData.stats.costUsd || 0) + costInfo.costUsd).toFixed(8));
     cacheData.stats.lastError = null;
-    return typeof content === 'string' ? content : '';
+    if (typeof content !== 'string' || !content.trim()) throw new Error('Luna 中转站返回空译文');
+    return content;
   }
 
-  async function requestTranslation(inputs, { allowCloudFallback = true } = {}) {
-    // Passive check only: if Qwen4 is ALREADY running & idle in the background, translate locally ($0); never auto-start Qwen4 here.
-    let localHealth = null;
-    let localError = null;
-    if (typeof probeLocalStrata === 'function') {
-      localHealth = await Promise.resolve(probeLocalStrata()).catch(() => null);
-      if (localHealth?.available === true) {
-        const lease = acquireLocalLease?.();
-        if (lease && !lease.acquired) {
-          const busy = new Error('本地槽位正忙，翻译已延后。');
-          busy.code = 'SLOT_BUSY';
-          throw busy;
-        }
-        try {
-          return await callLocalStrataChat(localHealth, inputs);
-        } catch (err) {
-          localError = err;
-          if (allowCloudFallback) {
-            cacheData.stats.fallbackCount += 1;
-          }
-        } finally {
-          lease?.release();
-        }
-      }
-    }
-
-    if (!allowCloudFallback) {
-      const reason = localError
-        ? `本地 Qwen4 翻译失败（${localError.message || localError}）`
-        : localHealth?.reason === 'slot_busy'
-        ? '本地 Qwen4 当前正忙'
-        : '本地 Qwen4 当前未启动';
-      const err = new Error(`本地离线任务仅允许在本地翻译（${reason}），已阻止回退云端以保护资料边界。`);
-      err.code = 'LOCAL_ONLY_BOUNDARY';
-      throw err;
-    }
-
-    if (Date.now() < plusCooldownUntil || (typeof shouldPreferPlus === 'function' && shouldPreferPlus() === false)) {
-      return callResponsesLuna(FALLBACK_MODEL, inputs);
-    }
-    try {
-      return await callResponsesLuna(PRIMARY_MODEL, inputs);
-    } catch (err) {
-      if (PLUS_COOLDOWN_STATUSES.has(err?.status) || PLUS_COOLDOWN_ERROR.test(String(err?.message || err))) {
-        plusCooldownUntil = Date.now() + plusCooldownMs;
-      }
-      const content = await callResponsesLuna(FALLBACK_MODEL, inputs);
-      cacheData.stats.fallbackCount += 1;
-      return content;
-    }
-  }
-
-  async function translateBatchNetwork(chunk, { onItemResolved, allowCloudFallback = true } = {}) {
-    let content;
-    try {
-      content = await requestTranslation(chunk.map((item) => item.stripped), { allowCloudFallback });
-    } catch (err) {
-      const timedOut = err?.name === 'TimeoutError' || err?.name === 'AbortError' ||
-        /timeout|aborted/i.test(String(err?.message || ''));
-      if (chunk.length === 1 || !timedOut) throw err;
-    }
-
+  async function translateBatchNetwork(chunk, { onItemResolved }) {
+    const content = await requestTranslation(chunk.map((item) => item.stripped));
     const parsed = parseJsonArrayOutput(content, chunk.length);
     if (parsed) return parsed;
-    if (chunk.length === 1) return [content.trim()];
+    if (chunk.length === 1) throw new Error('Luna 中转站返回的译文格式不正确');
 
     for (const item of chunk) {
-      const singleContent = await requestTranslation([item.stripped], { allowCloudFallback });
+      const singleContent = await requestTranslation([item.stripped]);
       const singleParsed = parseJsonArrayOutput(singleContent, 1);
-      onItemResolved?.(item, singleParsed ? singleParsed[0] : singleContent.trim());
+      if (!singleParsed) throw new Error('Luna 中转站返回的译文格式不正确');
+      onItemResolved(item, singleParsed[0]);
     }
     return null;
   }
 
   /**
    * Translate a list of texts with persistent deduplication and in-flight coalescing.
-   * Pass `allowCloudFallback: false` for local-only/offline jobs so sensitive local text
-   * never falls back to cloud models.
    * Returns { results: Record<hash, string>, translatedCount, cachedCount, stats }.
    */
-  async function translateTexts(rawTexts, { allowCloudFallback = true } = {}) {
+  async function translateTexts(rawTexts) {
     const uniqueByHash = new Map();
     for (const raw of rawTexts || []) {
       if (!needsTranslation(raw)) continue;
@@ -491,7 +347,7 @@ export function createTranslator({
       }
 
       const storeTranslation = (item, translation) => {
-        const finalZh = restoreCodeBlocks(translation || item.stripped, item.blocks, item.truncated);
+        const finalZh = restoreCodeBlocks(translation, item.blocks, item.truncated);
         cacheData.entries[item.key] = { zh: finalZh, chars: item.text.length, ts: Date.now() };
         results[item.key] = finalZh;
         translatedCount += 1;
@@ -506,7 +362,6 @@ export function createTranslator({
       try {
         for (const chunk of buildTranslationBatches(toTranslate)) {
           const translations = await translateBatchNetwork(chunk, {
-            allowCloudFallback,
             onItemResolved(item, translation) {
               storeTranslation(item, translation);
               saveCache();

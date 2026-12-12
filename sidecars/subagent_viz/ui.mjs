@@ -1,4 +1,4 @@
-export const UI_VERSION = 22;
+export const UI_VERSION = 23;
 
 export function buildUiHtml() {
   return `<!DOCTYPE html>
@@ -1538,7 +1538,7 @@ export function buildUiHtml() {
       error: null,
       translatingFlows: new Set(),
       translatingSnippets: false,
-      autoAttemptedKeys: new Set(),
+      autoAttempts: new Map(),
       translateErrByFlow: {},
       snippetTranslateErr: null,
       busyActions: new Set(),
@@ -2288,8 +2288,19 @@ export function buildUiHtml() {
       return saveSettingsPatch({ multiplier: num });
     }
 
+    function confirmRelay(key, message) {
+      if (state.confirmingKey === key) {
+        state.confirmingKey = null;
+        return true;
+      }
+      armInlineConfirm(key);
+      showToast(message);
+      return false;
+    }
+
     async function triggerTranslateFlow(flowId, { manual = false } = {}) {
-      if (!flowId || state.translatingFlows.has(flowId)) return;
+      const settings = state.data?.meta?.settings;
+      if (!flowId || settings?.metadataOnly || settings?.translationDisabled || state.translatingFlows.has(flowId)) return;
       state.translatingFlows.add(flowId);
       if (manual) delete state.translateErrByFlow[flowId];
       render();
@@ -2300,16 +2311,16 @@ export function buildUiHtml() {
         const res = await (window.sidecar?.fetch || fetch)('/api/translate', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ flowId, conversationId, scope: state.scope }),
+          body: JSON.stringify({ flowId, conversationId, scope: state.scope, manual }),
         });
         const payload = await res.json().catch(() => ({}));
-        if (!res.ok || payload.ok === false) {
+        if (!res.ok || payload.ok !== true) {
           throw new Error(payload.error || ('HTTP ' + res.status));
         }
         delete state.translateErrByFlow[flowId];
         await fetchOverview();
       } catch (err) {
-        state.translateErrByFlow[flowId] = err.message || '翻译服务暂不可用';
+        state.translateErrByFlow[flowId] = { manual, message: err.message || '翻译服务暂不可用' };
         await fetchOverview().catch(() => {});
       } finally {
         state.translatingFlows.delete(flowId);
@@ -2317,8 +2328,17 @@ export function buildUiHtml() {
       }
     }
 
+    function snippetKey(flows) {
+      return 'snippets:' + JSON.stringify(flows.slice(0, 20).map((flow) => flow.id));
+    }
+
     async function triggerTranslateSnippets() {
-      if (state.translatingSnippets) return;
+      const settings = state.data?.meta?.settings;
+      if (state.translatingSnippets || settings?.metadataOnly || settings?.translationDisabled) return;
+      const flows = state.data.threads.slice(0, 20);
+      if (flows.some((flow) => flow.hasLocal && !flow.autoTranslate) &&
+          !confirmRelay(snippetKey(flows), '本页含本地任务，再次点击将摘要发送到 Luna 中转站')) return;
+      const flowIds = flows.map((flow) => flow.id);
       state.translatingSnippets = true;
       state.snippetTranslateErr = null;
       render();
@@ -2329,16 +2349,16 @@ export function buildUiHtml() {
         const res = await (window.sidecar?.fetch || fetch)('/api/translate', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ mode: 'snippets', conversationId, scope: state.scope, limit: 20 }),
+          body: JSON.stringify({ mode: 'snippets', conversationId, scope: state.scope, flowIds }),
         });
         const payload = await res.json().catch(() => ({}));
-        if (!res.ok || payload.ok === false) {
+        if (!res.ok || payload.ok !== true) {
           throw new Error(payload.error || ('HTTP ' + res.status));
         }
         await fetchOverview();
       } catch (err) {
         state.snippetTranslateErr = err.message || '列表翻译失败';
-        showToast('批量译摘要失败: ' + state.snippetTranslateErr);
+        showToast('摘要已保留原文，请重试：' + state.snippetTranslateErr);
         await fetchOverview().catch(() => {});
       } finally {
         state.translatingSnippets = false;
@@ -2349,15 +2369,16 @@ export function buildUiHtml() {
     function maybeAutoTranslate(data) {
       const settings = data?.meta?.settings || {};
       const viewMode = settings.translationView || 'zh';
-      if (settings.metadataOnly || viewMode === 'en') return;
+      if (settings.metadataOnly || settings.translationDisabled || viewMode === 'en') return;
       if (state.tab !== 'flow' || state.subTab !== 'interactions') return;
       const sel = selectedFlow();
       if (!sel?.autoTranslate) return;
       const flowKey = sel?.id || sel?.jobId;
       if (!sel || !flowKey || sel.summaryOnly || !sel.hasUntranslated) return;
-      const attemptKey = flowKey + ':' + (sel.interactions?.length || 0);
-      if (state.autoAttemptedKeys.has(attemptKey) || state.translatingFlows.has(flowKey)) return;
-      state.autoAttemptedKeys.add(attemptKey);
+      const attemptKey = sel.status + ':' + (sel.interactions?.length || 0);
+      if (state.autoAttempts.get(flowKey) === attemptKey || state.translatingFlows.has(flowKey) ||
+          state.translateErrByFlow[flowKey]) return;
+      state.autoAttempts.set(flowKey, attemptKey);
       triggerTranslateFlow(flowKey, { manual: false });
     }
 
@@ -2476,6 +2497,7 @@ export function buildUiHtml() {
       const settings = data?.meta?.settings || {};
       const viewMode = settings.translationView || 'zh'; // 'zh' | 'bilingual' | 'en'
       const transStats = data?.meta?.translation || {};
+      const translationDisabled = settings.metadataOnly || settings.translationDisabled;
 
       const listHtml = flows.length ? flows.map((f) => {
         const flowKey = f.id || f.jobId;
@@ -2527,28 +2549,20 @@ export function buildUiHtml() {
       let detailBody = '';
       if (state.subTab === 'interactions') {
         const transTokens = (transStats.promptTokens || 0) + (transStats.completionTokens || 0);
-        const rawTransModel = String(transStats.model || 'codex/gpt-6-luna');
-        const isLocalTrans = transStats.route === 'local' || /qwen|strata/i.test(rawTransModel);
-        const isPlusTrans = !isLocalTrans && (transStats.route === 'subscription' || rawTransModel.startsWith('codex/'));
-        const transModelLabel = isLocalTrans
-          ? 'Qwen4 本地直译'
-          : rawTransModel.includes('flash')
-          ? 'Flash'
-          : isPlusTrans
-          ? 'GPT-6 Luna (Plus)'
-          : 'GPT-6 Luna (中转备选)';
         const transCostVal = transStats.actualCostUsd ?? transStats.costUsd ?? 0;
-        const transCostPart = isLocalTrans
-          ? ' · 本地 $0'
-          : transCostVal > 0
-          ? (' (' + fmtUsd(transCostVal) + ')')
-          : (isPlusTrans ? ' · Plus $0' : ' ($0.00)');
-        const curTranslateErr = state.translateErrByFlow[selKey] || null;
-        const transSummary = curTranslateErr
-          ? ('译文异常: ' + curTranslateErr)
-          : isTranslatingThis
-          ? (sel.allowCloudTranslation ? '正在翻译（本地优先，允许云端）...' : '正在本地翻译...')
-          : (transModelLabel + ' · 缓存 ' + (transStats.cacheEntries || 0) + ' 条 · 累计 ' + fmtNum(transTokens) + ' tok' + transCostPart);
+        const failure = state.translateErrByFlow[selKey];
+        const curTranslateErr = !translationDisabled && (autoTrans || failure?.manual) && failure?.message;
+        const autoLabel = state.confirmingKey === 'auto-trans:' + sel.projectKey ? '确认自动中转？' :
+          (autoTrans ? '自动翻译: 开' : '自动翻译: 关');
+        const translateLabel = isTranslatingThis ? '翻译中...' :
+          state.confirmingKey === 'translate:' + selKey ? '确认发送至中转站？' :
+          curTranslateErr ? '重试翻译' : '立即翻译';
+        let transSummary = 'GPT-6 Luna · 中转站 · 缓存 ' + (transStats.cacheEntries || 0) +
+          ' 条 · 累计 ' + fmtNum(transTokens) + ' tok · 预估 ' + fmtUsd(transCostVal);
+        if (sel.hasLocal) transSummary += ' · 翻译时会发送本地内容';
+        if (translationDisabled) transSummary = settings.metadataOnly ? '仅元数据视图不提供翻译' : '已禁止翻译外发';
+        else if (isTranslatingThis) transSummary = 'GPT-6 Luna · 中转站翻译中…';
+        else if (curTranslateErr) transSummary = 'Luna 中转翻译未完成，已保留原文：' + curTranslateErr;
 
         const transBarHtml = \`
           <div class="trans-bar">
@@ -2558,9 +2572,8 @@ export function buildUiHtml() {
                 <button type="button" class="seg-btn\${viewMode === 'bilingual' ? ' active' : ''}" data-trans-view="bilingual">双语</button>
                 <button type="button" class="seg-btn\${viewMode === 'en' ? ' active' : ''}" data-trans-view="en">原文</button>
               </div>
-              <button type="button" id="toggle-auto-trans" class="mini-btn\${autoTrans ? ' active' : ''}" \${!sel.projectKey || settings.metadataOnly ? 'disabled' : ''} title="按项目保存，仅处理当前选中会话">\${autoTrans ? '项目自动译: 开' : '项目自动译: 关'}</button>
-              <button type="button" id="toggle-cloud-trans" class="mini-btn" \${!sel.projectKey || sel.hasLocal || settings.metadataOnly ? 'disabled' : ''} title="按项目保存；含本地任务的会话不向云端回退">\${sel.allowCloudTranslation ? '云任务可云译' : '仅本地翻译'}</button>
-              <button type="button" id="translate-job-btn" class="mini-btn" \${isTranslatingThis || settings.metadataOnly ? 'disabled' : ''}>\${isTranslatingThis ? '翻译中...' : (sel.hasUntranslated ? '立即翻译' : '重新检查翻译')}</button>
+              <button type="button" id="toggle-auto-trans" class="mini-btn\${autoTrans ? ' active' : ''}" \${!sel.projectKey || translationDisabled ? 'disabled' : ''} title="按项目保存，仅将当前选中会话的待译文本（含本地任务）发送至 Luna 中转站">\${autoLabel}</button>
+              <button type="button" id="translate-job-btn" class="mini-btn" \${isTranslatingThis || translationDisabled || sel.summaryOnly ? 'disabled' : ''} title="将本会话的待译文本发送至 Luna 中转站">\${translateLabel}</button>
             </div>
             <span class="trans-meta"\${curTranslateErr ? ' style="color:var(--err)"' : ''}>\${esc(transSummary)}</span>
           </div>\`;
@@ -2808,7 +2821,7 @@ export function buildUiHtml() {
             <span>\${esc(listTitle)}</span>
             <div style="display:flex;gap:5px;align-items:center">
               <button type="button" id="export-json-btn" class="mini-btn" title="导出当前对话或全部历史范围，不受项目筛选限制">导出范围</button>
-              <button type="button" id="translate-snippets-btn" class="mini-btn" \${state.translatingSnippets || settings.metadataOnly ? 'disabled' : ''}>\${state.translatingSnippets ? '翻译中...' : '批量译摘要'}</button>
+              <button type="button" id="translate-snippets-btn" class="mini-btn" \${state.translatingSnippets || translationDisabled || !flows.length ? 'disabled' : ''} title="将当前页前 20 条任务摘要发送至 Luna 中转站">\${state.translatingSnippets ? '翻译中...' : state.confirmingKey === snippetKey(flows) ? '确认中转？' : '批量译摘要'}</button>
             </div>
           </div>
           <div class="filter-bar">
@@ -3122,7 +3135,7 @@ export function buildUiHtml() {
         data?.meta?.revision,
         state.error,
         data?.meta?.settings?.metadataOnly,
-        data?.meta?.settings?.allowCloudTranslation,
+        data?.meta?.settings?.translationDisabled,
         data?.meta?.settings?.autoTranslate,
         state.loadingHealth,
         state.translatingSnippets,
@@ -3217,10 +3230,6 @@ export function buildUiHtml() {
         state.confirmingKey = null;
         render(true);
       });
-      document.getElementById('toggle-cloud-trans')?.addEventListener('click', () => {
-        const flow = selectedFlow();
-        if (flow?.projectKey) saveSettingsPatch({ projectKey: flow.projectKey, allowCloudTranslation: !flow.allowCloudTranslation });
-      });
       document.getElementById('toggle-metadata')?.addEventListener('click', () =>
         saveSettingsPatch({ metadataOnly: !state.data?.meta?.settings?.metadataOnly }));
       mainEl.querySelectorAll('[data-flow-id]').forEach((btn) => {
@@ -3244,17 +3253,23 @@ export function buildUiHtml() {
       if (toggleAutoBtn) {
         toggleAutoBtn.addEventListener('click', () => {
           const flow = selectedFlow();
-          if (flow?.projectKey) saveSettingsPatch({ projectKey: flow.projectKey, autoTranslate: !flow.autoTranslate });
+          if (!flow?.projectKey) return;
+          if (!flow.autoTranslate && !confirmRelay('auto-trans:' + flow.projectKey,
+              '再次点击将为本项目开启中转翻译，包括本地任务的待译内容')) return;
+          state.autoAttempts.delete(flow.id);
+          delete state.translateErrByFlow[flow.id];
+          saveSettingsPatch({ projectKey: flow.projectKey, autoTranslate: !flow.autoTranslate });
         });
       }
 
       const transJobBtn = document.getElementById('translate-job-btn');
       if (transJobBtn) {
         transJobBtn.addEventListener('click', () => {
-          const flows = state.data?.threads || state.data?.jobs || [];
-          const sel = flows.find((f) => (f.id || f.jobId) === state.selectedFlowId) || flows[0];
-          const flowKey = sel?.id || sel?.jobId;
-          if (flowKey) triggerTranslateFlow(flowKey, { manual: true });
+          const flow = selectedFlow();
+          if (!flow || flow.summaryOnly) return;
+          if (flow.hasLocal && !flow.autoTranslate && !confirmRelay('translate:' + flow.id,
+              '再次点击将本地任务的待译文本发送至 Luna 中转站')) return;
+          triggerTranslateFlow(flow.id, { manual: true });
         });
       }
 

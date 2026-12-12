@@ -15,7 +15,7 @@
 | 工作树隔离失败时停止 | `worktree:true` 不再降级为原目录写入。未提交首版的仓库请先建立 `HEAD`。 |
 | 代码依赖与文本交接分开 | `context` 传文本，`snapshot` 合成代码，`review` 审查指定的上游工作树。任务完成不代表通过验收。 |
 | 等待与结果认领分开 | `waitCommand` 不领取结果。超大结果按 `nextOffset` 续读；已经领取的普通结果不能重复领取。 |
-| 调度台默认不自动翻译、不云译 | 可按项目分别启用。当前会话没有匹配项时不会自动显示全部历史。 |
+| 调度台翻译固定使用中转站 Luna | 自动翻译默认关闭，按项目确认开启。当前会话没有匹配项时不会自动显示全部历史。 |
 | 运行环境 | 对照下方 Node 版本要求。升级时需一并更新 `scripts/job-protocol.mjs` 和 `scripts/version.mjs`，不能只覆盖主服务脚本。 |
 
 ---
@@ -24,7 +24,7 @@
 
 - **4 级智能调度矩阵**：
   - **Tier 0A · Local Direct (`subagent_direct`)**：通过 HTTP 调用 Strata（默认 `qwen4-35b-a3b-compact`、`reasoningEffort:"none"`），不启动 Codex 工具执行器。适合有原文可查的固定模板提取、可用测试验证的表达式候选。
-  - **Tier 0B · Local Agent (`subagent_delegate` + `model:"local"`)**：通过 Codex 执行器接入 Strata，按需使用工具；不自动回退至云模型。与直连、面板本地翻译共用单个推理槽位。
+  - **Tier 0B · Local Agent (`subagent_delegate` + `model:"local"`)**：通过 Codex 执行器接入 Strata，按需使用工具；不自动回退至云模型。与直连共用单个推理槽位，面板翻译不占用该槽位。
   - **Tier 1 · Cloud Primary (`sol`)**：`auto` 先检查订阅资格、两个额度窗口和并发预占；不满足时改走 `my-codex` 中转。运行中触发限额时只对满足重试条件的任务回退，详见[路由与估算](skills/subagent-hub/references/models-and-cache.md)。
   - **Tier 2 · Cloud Scout & Batch (`terra`)**：低权重并行只读仓库侦察（`preset: "scout"`）与确定性批量改动。
   - **Tier 3 · Cloud Audit & Escalation (`astra`)**：专用审计默认通道（`subagent_review` 与 `preset: "audit-strict"` 默认 `gpt-6.3-astra` + `medium` 思考强度）及顽固问题升级通道，支持 Plus 订阅优先并在额度不足时自动回退至 `my-codex/gpt-6.3-astra` 中转。
@@ -34,7 +34,7 @@
 - **三角色可视化调度台 (`sidecars/subagent_viz`) + MCP App 伴侣卡 (`subagent_open_monitor`)**：
   - `Gemini` ⇄ `GPT` ⇄ `Qwen4` 三角色群聊流与 14 套状态表情
   - 并发瀑布图、执行轨迹、Token 与缓存统计。操作前先选择具体节点，核对工作目录和基准提交；预检和合入是两个动作
-  - 自动翻译、云翻译默认关闭；可按项目开启。含本地任务的组禁止翻译回退到云端
+  - 手动翻译、按项目自动翻译和批量译摘要统一请求 `my-codex/gpt-6-luna`，不切换到 Plus 或 Qwen4。中转站不可用时保留原文，可手动重试，不影响任务执行。
 
 ---
 
@@ -89,7 +89,7 @@ agy-subagent-hub/
 - **Git**（用于 diff 审计与 detached worktree 隔离）
 - **Codex CLI**（云端、本地 Agent 和 Git 审查需要；纯 `subagent_direct` 不需要。可用 `CODEX_EXE_PATH` 指定可执行文件）
 - **Sidecar SDK**（嵌入反重力时由宿主提供 `sidecar_sdk`；MCP 主服务、独立预览和测试不需要安装此包）
-- **可选：本地 Strata Qwen4 服务**（默认 `http://127.0.0.1:8080`，用于 `$0` 离线直连与本地翻译）
+- **可选：本地 Strata Qwen4 服务**（默认 `http://127.0.0.1:8080`，用于 `$0` 离线直连与本地代理）
 - **可选：本地 Relay / Gateway**（默认检测 `http://127.0.0.1:3425`，并在 `~/.codex/config.toml` 中配置对应 `my-codex` provider）
 
 ---
@@ -123,6 +123,7 @@ git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\c
 | `SUBAGENT_EXTRA_PATH` / `CODEX_EXTRA_PATH` | *(空)* | 注入到 Windows 沙箱子代理 `PATH` 中的额外 CLI 工具目录（分号分隔） |
 | `SUBAGENT_STORE_PROMPTS` | `true` | 设为 `false` 后不再把新调度提示词写到任务记录的 `prompt` 字段；不清除历史、上下文、结果或宿主日志 |
 | `SUBAGENT_HISTORY_MODE` | `full` | `metadata` 锁定调度台仅元数据视图；只影响展示和面板导出，不改变 MCP 存储策略 |
+| `SUBAGENT_DISABLE_TRANSLATION` | `false` | `true` 禁止调度台外发翻译请求（含手动、自动及批量摘要），不改变主任务路由或清除缓存 |
 | `ANTIGRAVITY_CONVERSATION_ID` | *(空)* | 宿主未传会话元数据时的备用标识；只适用于按对话独立启动的进程，切勿跨窗口写死同一个值 |
 | `CODEX_EXE_PATH` | 自动探测 | 显式指定 `codex` 可执行文件路径 |
 | `CODEX_DEFAULT_WAIT_MS` | `15000` | MCP 工具默认等待毫秒数，超时返回 `jobId` 与 `waitCommand` 避免 RPC 超时 |
@@ -134,7 +135,7 @@ git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\c
 | `STRATA_AUTO_START` | `false` | 显式本地任务是否按需拉起服务；不阻止面板手动启动，探活和翻译不会拉起模型 |
 | `STRATA_START_TIMEOUT_MS` | `90000` | 启动等待预算，最小有效值 `5000` |
 | `STRATA_IDLE_STOP_MS` | `600000` | 托管拉起的本地服务空闲自动停止时间（ms，用于释放显存） |
-| `MAGPIE_GATEWAY_URL` | `http://127.0.0.1:3425` | 可选本地 OpenAI 兼容网关探活/翻译地址 |
+| `MAGPIE_GATEWAY_URL` | `http://127.0.0.1:3425` | 本地网关地址。翻译使用 `/v1/responses`，要求 `x-magpie-provider: my-codex` 且 `x-magpie-model` 或响应 `model` 确认 Luna；缺失或冲突时拒收译文 |
 | `CODEX_SUBSCRIPTION_ALLOWED_PLANS` | `plus` | 允许走官方订阅通道的 ChatGPT 计划列表（逗号分隔） |
 | `CODEX_QUOTA_RESERVE_5H_PCT` | `10` | 5 小时额度安全保留水位（%） |
 | `CODEX_QUOTA_RESERVE_WEEKLY_PCT` | `5` | 周额度安全保留水位（%） |
@@ -261,7 +262,9 @@ node scripts/test-local-subagent.mjs
 - 交互流每页 60 组，按需读取所选组的回复，瀑布图最多展示 24 项。**“导出范围”按当前对话或全部历史导出，不限于当前页、项目筛选或仅有改动的任务。** 分享前检查范围和正文。面板导出不是数据库备份。
 - `auto` 路由要求两个额度窗口的有效值，按订阅任务统一预占；自动回退不会永久固定新会话的路由。旧会话如只存实际模型，显式指定 `model:"sol",route:"auto"` 恢复意图。账户窗口变化不等于单任务消耗，缺失的线程用量不摊入每轮，展示金额为估算而非账单。
 - 对 `~/.codex/` 目录下的配置文件与状态文件仅做只读读取，从不直接修改用户本地 Codex 配置。
-- 本地任务及含本地任务的会话不会回退到云翻译。但主动把本地结果经 `dependsOn` / `upstreamJobIds` 交给云端任务，会把文本送入该云模型的上下文。仅限本机处理的材料不要这样交接。
+- **本地执行不代表翻译也离线。** 本地、云端、混合会话的面板翻译都会通过中转站发送待译提示词、对话和部分过程说明。批量译摘要只取当前页前 20 个会话的提示词摘要，每条最多 120 个字符。未开启自动翻译时，含本地任务的会话需要再次点击确认外发。
+- 自动翻译只处理当前选中的会话。升级后须按项目重新确认开启；旧版混合来源的译文和统计保留在旧缓存文件，不会混入 Luna 缓存。仅元数据视图禁用翻译。
+- 仅限本机处理的资料请设 `SUBAGENT_DISABLE_TRANSLATION=true` 并重启调度台，也不要通过 `dependsOn` / `upstreamJobIds` 把本地结果交给云端任务。
 
 ---
 

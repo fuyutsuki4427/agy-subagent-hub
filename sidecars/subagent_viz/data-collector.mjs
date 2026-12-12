@@ -12,14 +12,10 @@ import {
   resolveStrataConfig,
 } from '../../scripts/local-strata.mjs';
 import { createQuotaCache } from '../../scripts/quota-cache.mjs';
-import {
-  evaluateSubscriptionStatus,
-  inferChannelFromModelId,
-  resolveRoutingConfig,
-} from '../../scripts/routing-policy.mjs';
+import { inferChannelFromModelId } from '../../scripts/routing-policy.mjs';
 import { createStateStore, isOwnerAlive, writeJsonAtomic } from '../../scripts/state-store.mjs';
 import { resolvePriceMultiplier } from '../../scripts/workflow-guards.mjs';
-import { createTranslator } from './translator.mjs';
+import { createTranslator, TRANSLATION_MODEL } from './translator.mjs';
 import { HUB_VERSION } from '../../scripts/version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -225,8 +221,8 @@ export function resolvePluginPaths(env = process.env) {
     : path.join(codexDataDir, 'codex_viz_settings.json');
 
   const translationCacheFile = sidecarDataDir
-    ? path.join(sidecarDataDir, 'translation-cache.json')
-    : path.join(codexDataDir, 'codex_viz_translations.json');
+    ? path.join(sidecarDataDir, 'translation-cache.luna-relay.json')
+    : path.join(codexDataDir, 'codex_viz_translations.luna-relay.json');
 
   const brainDir = path.join(appDataRoot, 'brain');
   const codexHomeDir = env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : path.join(home, '.codex');
@@ -1462,7 +1458,6 @@ function extractProjectName(cwd, originRepoRoot) {
 
 export function createCodexVizCollector(env = process.env) {
   const paths = resolvePluginPaths(env);
-  const routingConfig = resolveRoutingConfig(env);
   const defaultMultiplier = resolvePriceMultiplier(env);
   const strataConfig = resolveStrataConfig(env);
   const stateStore = createStateStore({ dataDir: paths.codexDataDir });
@@ -1476,30 +1471,6 @@ export function createCodexVizCollector(env = process.env) {
     cacheFile: paths.translationCacheFile,
     gatewayUrl: env.MAGPIE_GATEWAY_URL || 'http://127.0.0.1:3425',
     apiKey: env.MAGPIE_API_KEY || 'magpie',
-    acquireLocalLease: () => stateStore.tryAcquireRepoWriteLock('strata:slot', { jobId: 'viz:translation' }),
-    // Passively probe if Local Qwen4 is ALREADY running & idle in the background; NEVER auto-start Qwen4 or contend with an active 1-slot local job!
-    probeLocalStrata: async () => {
-      if (stateStore.isRepoWriteLocked('strata:slot')) {
-        return { available: false, reason: 'slot_busy' };
-      }
-      const activeLocal = stateStore
-        .loadJobs()
-        .some((j) => j.status === 'running' && (j.route === 'local' || j.kind === 'direct') && isOwnerAlive(j.ownerPid, j.ownerInstanceId));
-      if (activeLocal) {
-        return { available: false, reason: 'slot_busy' };
-      }
-      return probeStrataHealth({ baseUrl: strataConfig.baseUrl, timeoutMs: 400 });
-    },
-    shouldPreferPlus() {
-      const q = quotaCache.getCached();
-      if (!q || q.available !== true || q.stale) return false;
-      const subStatus = evaluateSubscriptionStatus(q, routingConfig);
-      if (!subStatus.isPlusActive || !subStatus.ordinaryUsageAllowed || !subStatus.hasRateLimitData) return false;
-      const reserved = stateStore.getCrossProcessSubscriptionReservation();
-      if (q.primary.remainingPercent - reserved.estimated5hPct <= routingConfig.reserve5hPct) return false;
-      if (q.secondary.remainingPercent - reserved.estimatedWeeklyPct <= routingConfig.reserveWeeklyPct) return false;
-      return true;
-    },
   });
 
   function sanitizeMultiplier(raw) {
@@ -1514,13 +1485,15 @@ export function createCodexVizCollector(env = process.env) {
 
   function loadSettings() {
     const raw = readJsonSafe(paths.settingsFile, {});
+    const relayPreferences = raw?.translationModel === TRANSLATION_MODEL;
     return {
       multiplier: sanitizeMultiplier(raw?.multiplier ?? defaultMultiplier),
-      autoTranslate: raw?.autoTranslate === true,
-      allowCloudTranslation: raw?.allowCloudTranslation === true,
+      translationModel: TRANSLATION_MODEL,
+      translationDisabled: /^(1|true|yes|on)$/i.test(String(env.SUBAGENT_DISABLE_TRANSLATION || '').trim()),
+      autoTranslate: relayPreferences && raw.autoTranslate === true,
       metadataOnly: raw?.metadataOnly === true || env.SUBAGENT_HISTORY_MODE === 'metadata',
       metadataLocked: env.SUBAGENT_HISTORY_MODE === 'metadata',
-      projects: raw?.projects && typeof raw.projects === 'object' ? raw.projects : {},
+      projects: relayPreferences && raw.projects && typeof raw.projects === 'object' ? raw.projects : {},
       translationView: sanitizeTranslationView(raw?.translationView),
     };
   }
@@ -1531,7 +1504,6 @@ export function createCodexVizCollector(env = process.env) {
     if (projectKey && !/^[0-9a-f]{24}$/.test(projectKey)) throw new Error('Invalid translation project');
     const preferences = {
       ...(patch.autoTranslate !== undefined ? { autoTranslate: patch.autoTranslate === true } : {}),
-      ...(patch.allowCloudTranslation !== undefined ? { allowCloudTranslation: patch.allowCloudTranslation === true } : {}),
     };
     const next = {
       ...current,
@@ -1546,6 +1518,7 @@ export function createCodexVizCollector(env = process.env) {
         : {}),
     };
     delete next.metadataLocked;
+    delete next.translationDisabled;
     if (current.metadataLocked) next.metadataOnly = readJsonSafe(paths.settingsFile, {}).metadataOnly === true;
     fs.mkdirSync(path.dirname(paths.settingsFile), { recursive: true });
     writeJsonAtomic(paths.settingsFile, next);
@@ -2222,8 +2195,8 @@ export function createCodexVizCollector(env = process.env) {
       threads.push({
         id: flowId,
         projectKey,
-        autoTranslate: roots.size <= 1 && (preferences.autoTranslate ?? settings.autoTranslate) === true,
-        allowCloudTranslation: !hasLocal && roots.size <= 1 && (preferences.allowCloudTranslation ?? settings.allowCloudTranslation) === true,
+        autoTranslate: !settings.metadataOnly && !settings.translationDisabled && !!projectKey &&
+          (preferences.autoTranslate ?? settings.autoTranslate) === true,
         jobId: latest.jobId,
         jobIds: turns.map((t) => t.jobId),
         runningJobIds,
@@ -2410,15 +2383,24 @@ export function createCodexVizCollector(env = process.env) {
     };
   }
 
-  async function translateJob({ flowId, jobId, conversationId = '', scope = 'all' } = {}) {
+  function translationOverview(conversationId, scope) {
+    const snapshot = collect({ conversationId, scope });
+    if (snapshot.meta.settings.metadataOnly) throw new Error('仅元数据视图不提供翻译');
+    if (snapshot.meta.settings.translationDisabled) throw new Error('已禁止发送内容到翻译中转站');
+    return snapshot;
+  }
+
+  async function translateJob({ flowId, jobId, conversationId = '', scope = 'all', automatic = false } = {}) {
     if (!flowId && !jobId) throw new Error('flowId or jobId is required');
-    const overview = collect({ conversationId, scope });
+    const overview = translationOverview(conversationId, scope);
     const targetFlow =
       (flowId && overview.threads.find((t) => t.id === flowId)) ||
       (jobId && overview.threads.find((t) => t.jobIds.includes(jobId))) ||
       null;
     if (!targetFlow) throw new Error('Job or thread not found');
-    if (overview.meta.settings.metadataOnly) throw new Error('仅元数据视图不提供翻译');
+    if (automatic && (!targetFlow.autoTranslate || overview.meta.settings.translationView === 'en')) {
+      return { ok: true, skipped: true };
+    }
 
     const texts = [];
     if (targetFlow.prompt && !targetFlow.promptZh) texts.push(targetFlow.prompt);
@@ -2444,62 +2426,19 @@ export function createCodexVizCollector(env = process.env) {
     }
     texts.push(...stepTexts);
 
-    const allowCloudFallback = targetFlow.allowCloudTranslation === true;
-    const res = await translator.translateTexts(texts, { allowCloudFallback });
-    return { ok: true, flowId: targetFlow.id, jobId: targetFlow.jobId, localOnlyBoundary: !allowCloudFallback, ...res };
+    const res = await translator.translateTexts(texts);
+    return { ok: true, flowId: targetFlow.id, jobId: targetFlow.jobId, ...res };
   }
 
-  async function translateSnippets({ conversationId = '', scope = 'all', limit = 20 } = {}) {
-    const overview = collect({ conversationId, scope });
-    if (overview.meta.settings.metadataOnly) throw new Error('仅元数据视图不提供翻译');
-    const cloudTexts = [];
-    const localTexts = [];
-    for (const thread of overview.threads.slice(0, limit)) {
-      if (!thread.prompt || thread.promptZh || thread.snippetZh) continue;
-      const snippet = thread.prompt.replace(/\s+/g, ' ').slice(0, 120);
-      if (!thread.allowCloudTranslation) {
-        localTexts.push(snippet);
-      } else {
-        cloudTexts.push(snippet);
-      }
-    }
-
-    const mergedResults = {};
-    let translatedCount = 0;
-    let cachedCount = 0;
-    let skippedLocalOnlyCount = 0;
-
-    if (cloudTexts.length > 0) {
-      const cloudRes = await translator.translateTexts(cloudTexts, { allowCloudFallback: true });
-      Object.assign(mergedResults, cloudRes.results || {});
-      translatedCount += cloudRes.translatedCount || 0;
-      cachedCount += cloudRes.cachedCount || 0;
-    }
-
-    if (localTexts.length > 0) {
-      try {
-        const localRes = await translator.translateTexts(localTexts, { allowCloudFallback: false });
-        Object.assign(mergedResults, localRes.results || {});
-        translatedCount += localRes.translatedCount || 0;
-        cachedCount += localRes.cachedCount || 0;
-      } catch (err) {
-        if (err?.code === 'LOCAL_ONLY_BOUNDARY') {
-          skippedLocalOnlyCount = localTexts.length;
-        } else {
-          throw err;
-        }
-      }
-    }
-
-    return {
-      ok: true,
-      mode: 'snippets',
-      results: mergedResults,
-      translatedCount,
-      cachedCount,
-      skippedLocalOnlyCount,
-      stats: translator.getStats(),
-    };
+  async function translateSnippets({ conversationId = '', scope = 'all', limit = 20, flowIds } = {}) {
+    const overview = translationOverview(conversationId, scope);
+    const selected = flowIds === undefined ? null : new Set(flowIds);
+    const snippets = overview.threads
+      .filter((thread) => !selected || selected.has(thread.id))
+      .slice(0, Math.max(0, Math.min(limit, 20)))
+      .filter((thread) => thread.prompt && !thread.promptZh && !thread.snippetZh)
+      .map((thread) => thread.prompt.replace(/\s+/g, ' ').slice(0, 120));
+    return { ok: true, mode: 'snippets', ...await translator.translateTexts(snippets) };
   }
 
   function enrichStrataWithRuntime(localStrata) {

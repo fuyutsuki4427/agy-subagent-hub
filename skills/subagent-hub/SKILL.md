@@ -12,7 +12,7 @@ Load only the relevant reference: [models and quota](references/models-and-cache
 
 ## Primary Visual Command Center (`subagent_viz` Sidecar)
 
-- **Primary panel**: [子代理调度台](sidecar://subagent-hub/subagent_viz/) — inspect batch status, select a job, then verify its path and base before any mutation. The Sidecar cannot integrate, clean or start/stop Strata without MCP. Automatic and cloud translation default off; a group with a local job cannot fall back to cloud translation.
+- **Primary panel**: [子代理调度台](sidecar://subagent-hub/subagent_viz/) — inspect batch status, select a job, then verify its path and base before any mutation. The Sidecar cannot integrate, clean or start/stop Strata without MCP. Translation always uses `my-codex/gpt-6-luna`, including for local and mixed groups. Automatic translation is opt-in per project. Set `SUBAGENT_DISABLE_TRANSLATION=true` to prevent translation requests for offline-only work.
 - **History**: an empty current conversation is not a request for all history. The flow list pages 60 groups at a time; the waterfall shows up to 24 jobs. Export includes the full chosen conversation/history scope, even with a project filter applied.
 - **Lightweight Companion Card**: `subagent_open_monitor` (`ui://subagent-hub/monitor.html`) provides an inline MCP App status/control summary card and links directly to the Sidecar command center.
 
@@ -43,7 +43,7 @@ Load only the relevant reference: [models and quota](references/models-and-cache
    - **Check verification cost first**: require bounded input, an explicit schema/spec and a deterministic check. If a reviewer must re-read the whole document, skip the local extraction step. Never send local-only input or outputs to another provider without permission.
    - **Startup and idle release**: `STRATA_AUTO_START` defaults to false. Explicit local tasks start the configured Windows script only if opted in. Manual start is independent of auto-start. Translation never starts the service. Only managed instances are eligible for idle shutdown (default 10 min).
    - **Effort and budget**: `subagent_direct` accepts `none`, `low`, `medium` or `high`, default `none`. Other efforts reserve answer space unless `reasoningBudgetTokens: 0` disables that budget. A token-limit stop, missing terminal evidence, invalid requested JSON or empty answer fails the turn. Do not increase effort automatically or treat valid JSON as factually correct.
-   - **One shared slot**: local MCP tasks and local translation share `strata:slot` in one coordinator directory. A direct `sessionKey` reuses message history, not a Codex thread or a guaranteed KV cache. Do not dispatch duplicate jobs while the first is queued.
+   - **One shared slot**: local direct and agent tasks share `strata:slot` in one coordinator directory. Dashboard translation never acquires this slot. A direct `sessionKey` reuses message history, not a Codex thread or a guaranteed KV cache. Do not dispatch duplicate jobs while the first is queued.
 
 ## Gemini + Subagent 4-Step Relay Workflow
 

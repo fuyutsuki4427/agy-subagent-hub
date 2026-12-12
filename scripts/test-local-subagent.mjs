@@ -722,96 +722,45 @@ await test("subagent_viz: collector ingests local direct jobs with $0 cost", () 
   assert.equal(job.tokenUsage.cachedInputTokens, 5866);
 }));
 
-await test("subagent_viz: dual-route translator uses passive Qwen4 ($0) when online and 6-luna when offline without starting Qwen4", () => withTempDir(async (tmpDir) => {
-  let localHits = 0;
-  let localBodies = [];
-  let localFail = false;
-  let cloudHits = 0;
-  let qwenOnline = true;
-  let autoStartCalled = 0;
-
-  await withHttpServer((req, res) => {
-    if (req.url === "/v1/chat/completions") {
-      localHits += 1;
-      let body = "";
-      req.setEncoding("utf8").on("data", (c) => { body += c; });
-      req.on("end", () => {
-        const parsed = JSON.parse(body);
-        localBodies.push(parsed);
-        if (localFail) {
-          res.writeHead(503, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({ error: "local busy" }));
-          return;
-        }
-        const userPayload = JSON.parse(parsed.messages.at(-1).content);
-        const translations = userPayload.map((s) => `[千问译] ${s}`);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({
-          choices: [{ message: { content: JSON.stringify(translations) } }],
-          usage: { prompt_tokens: 42, completion_tokens: 18 },
-        }));
-      });
-      return;
+await test("Sidecar translation never inherits legacy automatic consent or sends when disabled", () => withTempDir(async (dir) => {
+  const store = createStateStore({ dataDir: dir });
+  store.upsertJob({
+    jobId: "offline", conversationId: "sample", kind: "direct", model: "qwen4", route: "local",
+    cwd: dir, prompt: "Check a private document offline", startedAt: new Date().toISOString(), status: "completed", ok: true,
+  });
+  let requests = 0;
+  await withHttpServer((_req, res) => {
+    requests += 1;
+    res.writeHead(503).end();
+  }, async (serverUrl) => {
+    const sidecarDir = path.join(dir, "sidecar_data");
+    const env = {
+      SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: sidecarDir, CODEX_HOME: dir,
+      MAGPIE_GATEWAY_URL: serverUrl, STRATA_BASE_URL: serverUrl,
+    };
+    const collector = createCodexVizCollector(env);
+    const { projectKey, id } = collector.collect().threads[0];
+    fs.mkdirSync(sidecarDir, { recursive: true });
+    fs.writeFileSync(path.join(sidecarDir, "settings.json"), JSON.stringify({
+      translationView: "bilingual", autoTranslate: true, allowCloudTranslation: false,
+      projects: { [projectKey]: { autoTranslate: true, allowCloudTranslation: true } },
+    }));
+    assert.equal(collector.loadSettings().translationView, "bilingual");
+    assert.equal(collector.collect().threads[0].autoTranslate, false);
+    assert.equal((await collector.translateJob({ flowId: id, automatic: true })).skipped, true);
+    collector.saveSettings({ projectKey, autoTranslate: true });
+    assert.equal(collector.collect().threads[0].autoTranslate, true);
+    collector.saveSettings({ translationView: "en" });
+    assert.equal((await collector.translateJob({ flowId: id, automatic: true })).skipped, true);
+    collector.saveSettings({ translationView: "zh" });
+    for (const override of [{ SUBAGENT_DISABLE_TRANSLATION: "true" }, { SUBAGENT_HISTORY_MODE: "metadata" }]) {
+      const locked = createCodexVizCollector({ ...env, ...override });
+      locked.saveSettings({ metadataOnly: false, translationDisabled: false, projectKey, autoTranslate: true });
+      assert.equal(locked.collect().threads[0].autoTranslate, false);
+      await assert.rejects(locked.translateJob({ flowId: id }), /禁止|仅元数据/);
+      await assert.rejects(locked.translateSnippets({ flowIds: [id] }), /禁止|仅元数据/);
     }
-    res.writeHead(404).end();
-  }, async (localUrl) => {
-    await withHttpServer((req, res) => {
-      if (req.url === "/v1/responses") {
-        cloudHits += 1;
-        let body = "";
-        req.setEncoding("utf8").on("data", (c) => { body += c; });
-        req.on("end", () => {
-          const parsed = JSON.parse(body);
-          const userPayload = JSON.parse(parsed.input);
-          const translations = userPayload.map((s) => `[Luna译] ${s}`);
-          res.writeHead(200, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            model: parsed.model,
-            output_text: JSON.stringify(translations),
-            usage: { input_tokens: 50, output_tokens: 20, input_tokens_details: { cached_tokens: 0 } },
-          }));
-        });
-        return;
-      }
-      res.writeHead(404).end();
-    }, async (cloudUrl) => {
-      const translator = createTranslator({
-        cacheFile: path.join(tmpDir, "trans-cache.json"),
-        gatewayUrl: cloudUrl,
-        shouldPreferPlus: () => true,
-        probeLocalStrata: async () => {
-          if (!qwenOnline) return { available: false };
-          return { available: true, baseUrl: localUrl, model: "qwen4-35b-a3b-compact" };
-        },
-      });
-
-      // 1. Qwen4 already online -> translates locally at $0 with reasoning_effort='none'
-      await translator.translateTexts(["Audit passed without regressions"]);
-      assert.equal(translator.getCached("Audit passed without regressions"), "[千问译] Audit passed without regressions");
-      assert.equal(localHits, 1);
-      assert.equal(cloudHits, 0);
-      assert.equal(localBodies[0].reasoning_effort, "none");
-      assert.equal(translator.getStats().route, "local");
-      assert.equal(translator.getStats().localRequests, 1);
-      assert.equal(translator.getStats().costUsd, 0);
-
-      // 2. Qwen4 offline -> falls back cleanly to Plus 6-luna WITHOUT starting Qwen4
-      qwenOnline = false;
-      await translator.translateTexts(["Second message while Qwen4 is offline"]);
-      assert.equal(translator.getCached("Second message while Qwen4 is offline"), "[Luna译] Second message while Qwen4 is offline");
-      assert.equal(localHits, 1, "must not send requests to offline Qwen4");
-      assert.equal(autoStartCalled, 0, "must never auto-start Qwen4 for UI translation");
-      assert.equal(cloudHits, 1);
-      assert.equal(translator.getStats().route, "subscription");
-
-      // 3. Qwen4 online but returns HTTP 503 -> seamlessly falls back to 6-luna
-      qwenOnline = true;
-      localFail = true;
-      await translator.translateTexts(["Third message on transient local error"]);
-      assert.equal(translator.getCached("Third message on transient local error"), "[Luna译] Third message on transient local error");
-      assert.equal(localHits, 2);
-      assert.equal(cloudHits, 2);
-    });
+    assert.equal(requests, 0);
   });
 }));
 
@@ -1016,32 +965,24 @@ await test("local-strata: runLocalDirectTurn surfaces mid-stream SSE error frame
   });
 });
 
-await test("subagent_viz: local-only data boundary blocks cloud fallback for local jobs and snippets", () => withTempDir(async (tmpDir) => {
-  let cloudHits = 0;
-  let qwenOnline = false;
+await test("Sidecar translation uses relay Luna for local, Plus, mixed and filtered snippet requests", () => withTempDir(async (tmpDir) => {
+  const calls = [];
+  const paths = [];
   await withHttpServer((req, res) => {
-    if (req.url === "/v1/chat/completions") {
-      let body = "";
-      req.setEncoding("utf8").on("data", (c) => { body += c; });
-      req.on("end", () => {
-        const parsed = JSON.parse(body);
-        const userPayload = JSON.parse(parsed.messages.at(-1).content);
-        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
-          choices: [{ message: { content: JSON.stringify(userPayload.map((s) => `[本地译] ${s}`)) } }],
-          usage: { prompt_tokens: 20, completion_tokens: 10 },
-        }));
-      });
-      return;
-    }
+    paths.push(req.url);
     if (req.url === "/v1/responses") {
-      cloudHits += 1;
       let body = "";
       req.setEncoding("utf8").on("data", (c) => { body += c; });
       req.on("end", () => {
         const parsed = JSON.parse(body);
+        calls.push(parsed);
         const userPayload = JSON.parse(parsed.input);
-        res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify({
-          model: parsed.model,
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "x-magpie-provider": "my-codex",
+          "x-magpie-model": parsed.model,
+        }).end(JSON.stringify({
+          model: "gpt-6-luna",
           output_text: JSON.stringify(userPayload.map((s) => `[云端译] ${s}`)),
           usage: { input_tokens: 20, output_tokens: 10 },
         }));
@@ -1050,27 +991,6 @@ await test("subagent_viz: local-only data boundary blocks cloud fallback for loc
     }
     res.writeHead(404).end();
   }, async (serverUrl) => {
-    const translator = createTranslator({
-      cacheFile: path.join(tmpDir, "boundary-cache.json"),
-      gatewayUrl: serverUrl,
-      shouldPreferPlus: () => true,
-      probeLocalStrata: async () => (qwenOnline ? { available: true, baseUrl: serverUrl, model: "qwen4-35b-a3b-compact" } : { available: false }),
-    });
-
-    // 1. Local-only boundary rejects cloud fallback when Qwen4 is offline
-    await assert.rejects(
-      () => translator.translateTexts(["Confidential local CAD compliance report summary"], { allowCloudFallback: false }),
-      (err) => err?.code === "LOCAL_ONLY_BOUNDARY"
-    );
-    assert.equal(cloudHits, 0, "must NEVER send local-only texts to cloud fallback");
-
-    // 2. When Qwen4 is online, local-only translation succeeds locally with 0 cloud hits
-    qwenOnline = true;
-    const okLocal = await translator.translateTexts(["Confidential local CAD compliance report summary"], { allowCloudFallback: false });
-    assert.equal(okLocal.translatedCount, 1);
-    assert.equal(cloudHits, 0);
-
-    // 3. Collector translateJob & translateSnippets enforce boundary for local-routed jobs while still translating cloud snippets
     const dataDir = path.join(tmpDir, "hub-data");
     const store = createStateStore({ dataDir });
     const now = new Date().toISOString();
@@ -1089,8 +1009,9 @@ await test("subagent_viz: local-only data boundary blocks cloud fallback for loc
       updatedAt: now,
       finishedAt: now,
       durationMs: 400,
-      trace: [],
+      trace: [{ type: "commentary", text: "Checking the spreadsheet for missing fields", ts: now }],
     });
+    store.saveJobArtifact({ jobId: "local-secret-1", finalMessage: "There are no missing fields" });
     store.upsertJob({
       jobId: "cloud-public-1",
       conversationId: "conv-cloud-only",
@@ -1132,25 +1053,37 @@ await test("subagent_viz: local-only data boundary blocks cloud fallback for loc
       SUBAGENT_HUB_DATA_DIR: dataDir,
       ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(tmpDir, "sidecar_data", "subagent-hub", "subagent_viz", "data"),
       CODEX_HOME: path.join(tmpDir, "codex-home"),
-      STRATA_BASE_URL: "http://127.0.0.1:1",
+      STRATA_BASE_URL: serverUrl,
       MAGPIE_GATEWAY_URL: serverUrl,
     });
 
-    assert.equal(collector.loadSettings().allowCloudTranslation, false);
     assert.equal(collector.loadSettings().autoTranslate, false);
-    collector.saveSettings({ allowCloudTranslation: true });
-    await assert.rejects(
-      () => collector.translateJob({ jobId: "local-secret-1", scope: "all" }),
-      (err) => err?.code === "LOCAL_ONLY_BOUNDARY"
-    );
-    assert.equal(cloudHits, 0);
-
-    // translateSnippets translates cloud snippet via cloud fallback while skipping local-only snippet safely
-    const snipRes = await collector.translateSnippets({ scope: "all" });
-    assert.equal(snipRes.ok, true);
-    assert.equal(snipRes.translatedCount, 1);
-    assert.equal(snipRes.skippedLocalOnlyCount, 1);
-    assert.equal(cloudHits, 1);
+    const snippets = await collector.translateSnippets({ flowIds: ["conv:conv-local-only"] });
+    assert.equal(snippets.translatedCount, 1);
+    assert.deepEqual(JSON.parse(calls[0].input), ["Analyze confidential offline PLM export failure log"]);
+    assert.equal((await collector.translateSnippets({ flowIds: [] })).translatedCount, 0);
+    const { projectKey } = collector.collect().threads.find((flow) => flow.hasLocal);
+    collector.saveSettings({ projectKey, autoTranslate: true });
+    const local = await collector.translateJob({ jobId: "local-secret-1", automatic: true });
+    assert.equal(local.stats.route, "relay");
+    assert.match(calls.map((call) => call.input).join(" "), /Checking the spreadsheet for missing fields/);
+    assert.match(calls.map((call) => call.input).join(" "), /There are no missing fields/);
+    await collector.translateJob({ jobId: "cloud-public-1" });
+    assert.match(calls.at(-1).input, /Refactor public helper/);
+    for (const [jobId, route, model] of [["local", "local", "qwen4"], ["relay", "relay", "my-codex/gpt-6.3-astra"]]) {
+      store.upsertJob({
+        jobId, route, model, cwd: tmpDir, conversationId: "mixed", status: "completed", ok: true,
+        startedAt: now, prompt: `Perform the ${route} task in a mixed conversation`,
+      });
+    }
+    const mixed = collector.collect().threads.find((flow) => flow.conversationId === "mixed");
+    assert.ok(mixed.hasLocal && mixed.hasCloud && mixed.autoTranslate);
+    await collector.translateJob({ flowId: mixed.id, automatic: true });
+    assert.match(calls.at(-1).input, /Perform the local task/);
+    assert.match(calls.at(-1).input, /Perform the relay task/);
+    assert.ok(paths.every((url) => url === "/v1/responses"));
+    assert.ok(calls.every((call) => call.model === "my-codex/gpt-6-luna" && call.reasoning.effort === "low"));
+    assert.ok(collector.collect().threads.every((flow) => flow.promptZh?.startsWith("[云端译]")));
   });
 }));
 
@@ -1325,19 +1258,27 @@ await test("Strata health rejects HTML, manual start works with auto-start off a
   await manager.shutdown();
 });
 
-await test("Sidecar translation holds the Strata slot for the entire request", () => withTempDir(async (dir) => {
+await test("Sidecar translation is independent of the Strata slot", () => withTempDir(async (dir) => {
   const store = createStateStore({ dataDir: dir });
+  const lease = store.tryAcquireRepoWriteLock("strata:slot");
+  assert.ok(lease.acquired);
   const translator = createTranslator({
-    probeLocalStrata: () => ({ available: true }),
-    acquireLocalLease: () => store.tryAcquireRepoWriteLock("strata:slot"),
-    fetchImpl: async () => {
-      assert.equal(store.tryAcquireRepoWriteLock("strata:slot").acquired, false);
-      return Response.json({ choices: [{ message: { content: '["翻译完成"]' } }] });
+    probeLocalStrata: () => assert.fail("must not probe Qwen4"),
+    acquireLocalLease: () => assert.fail("must not acquire Strata slot"),
+    shouldPreferPlus: () => assert.fail("must not check Plus quota"),
+    fetchImpl: async (_url, { body }) => {
+      assert.equal(JSON.parse(body).model, "my-codex/gpt-6-luna");
+      return Response.json({ model: "my-codex/gpt-6-luna", output_text: '["翻译完成"]' },
+        { headers: { "x-magpie-provider": "my-codex" } });
     },
   });
-  const result = await translator.translateTexts(["Translate this sentence into Chinese."], { allowCloudFallback: false });
-  assert.equal(result.translatedCount, 1);
-  assert.equal(store.isRepoWriteLocked("strata:slot"), false);
+  try {
+    const result = await translator.translateTexts(["Translate this sentence into Chinese."]);
+    assert.equal(result.translatedCount, 1);
+    assert.equal(store.isRepoWriteLocked("strata:slot"), true);
+  } finally {
+    lease.release();
+  }
 }));
 
 await test("Sidecar keeps empty conversations empty, summarizes parallel failures and avoids repeat bodies", () => withTempDir((dir) => {
@@ -1385,18 +1326,88 @@ await test("Sidecar projects isolate translation preferences, selections load de
   assert.ok(selected.projectKey);
   const next = collector.overview({ revision: initial.meta.revision, selectedFlowId: selected.id });
   assert.ok(next.threads.find((flow) => flow.id === selected.id).turns.length);
-  collector.saveSettings({ projectKey: selected.projectKey, autoTranslate: true, allowCloudTranslation: true });
+  collector.saveSettings({ projectKey: selected.projectKey, autoTranslate: true });
   const full = collector.overview({ full: true });
   assert.equal(full.jobs.length, 27);
   for (const flow of full.threads) {
     assert.equal(flow.autoTranslate, flow.projectKey === selected.projectKey);
-    assert.equal(flow.allowCloudTranslation, flow.projectKey === selected.projectKey);
+    assert.equal(Object.hasOwn(flow, "allowCloudTranslation"), false);
     assert.ok(flow.turns.length);
   }
   collector.saveSettings({ metadataOnly: true });
   const masked = collector.overview({ full: true });
   assert.doesNotMatch(JSON.stringify(masked), /message-\d+/);
   assert.ok(masked.threads.every((flow) => !flow.interactions.length));
+}));
+
+async function mountSidecarUi(handleRequest) {
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      id, classList: { toggle() {} }, querySelector: () => null, querySelectorAll: () => [],
+      addEventListener(type, callback) { this[type] = callback; },
+    });
+    return elements.get(id);
+  };
+  const context = {
+    URLSearchParams, setTimeout() {}, clearTimeout() {}, setInterval() {},
+    window: { location: { search: "" }, scrollY: 0 },
+    document: { getElementById: element, querySelectorAll: () => [], addEventListener() {} },
+    fetch: async (url, { body }) => {
+      const response = await handleRequest(url, JSON.parse(body || "{}"));
+      return { ok: true, json: async () => response };
+    },
+  };
+  const script = (html) => html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  new vm.Script(script(buildMonitorAppHtml()));
+  vm.runInNewContext(script(buildUiHtml()), context);
+  await new Promise(setImmediate);
+  return element;
+}
+
+await test("Sidecar translation UI confirms local transfers, clears automatic errors and supports retry", () => withTempDir(async (dir) => {
+  const store = createStateStore({ dataDir: dir });
+  store.upsertJob({
+    jobId: "local", kind: "direct", cwd: dir, model: "qwen4", route: "local", conversationId: "demo",
+    status: "completed", ok: true, startedAt: new Date().toISOString(), prompt: "Translate a sample report",
+  });
+  const collector = createCodexVizCollector({
+    SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
+  });
+  const attempts = [];
+  const element = await mountSidecarUi((url, request) => {
+    if (url === "/api/overview") return collector.overview(request);
+    if (url === "/api/settings") return collector.saveSettings(request);
+    if (url === "/api/translate") {
+      attempts.push(request);
+      return { ok: false, error: "HTTP 503" };
+    }
+    return {};
+  });
+  const click = async (button) => {
+    element(button).click();
+    await new Promise(setImmediate);
+  };
+  assert.match(element("main").innerHTML, /GPT-6 Luna · 中转站/);
+  assert.doesNotMatch(element("main").innerHTML, /toggle-cloud-trans|仅本地翻译/);
+  await click("toggle-auto-trans");
+  assert.equal(attempts.length, 0);
+  await click("toggle-auto-trans");
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].manual, false);
+  assert.match(element("main").innerHTML, /已保留原文：HTTP 503/);
+  assert.match(element("main").innerHTML, /Translate a sample report/);
+  await click("toggle-auto-trans");
+  assert.doesNotMatch(element("main").innerHTML, /HTTP 503/);
+  await click("translate-job-btn");
+  assert.equal(attempts.length, 1);
+  await click("translate-job-btn");
+  assert.equal(attempts[1].manual, true);
+  assert.match(element("main").innerHTML, /重试翻译/);
+  await click("translate-snippets-btn");
+  assert.equal(attempts.length, 2);
+  await click("translate-snippets-btn");
+  assert.deepEqual(attempts[2].flowIds, ["conv:demo"]);
 }));
 
 await test("Sidecar runtime reselects filtered details and ties mutation buttons to one job", () => withTempDir(async (dir) => {
@@ -1412,28 +1423,11 @@ await test("Sidecar runtime reselects filtered details and ties mutation buttons
   const collector = createCodexVizCollector({
     SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
   });
-  const elements = new Map();
-  const element = (id) => {
-    if (!elements.has(id)) elements.set(id, {
-      id, classList: { toggle() {} }, querySelector: () => null, querySelectorAll: () => [],
-      addEventListener(type, callback) { this[type] = callback; },
-    });
-    return elements.get(id);
-  };
   const requests = [];
-  const context = {
-    URLSearchParams, setTimeout, clearTimeout, setInterval() {},
-    window: { location: { search: "" }, scrollY: 0 },
-    document: { getElementById: element, querySelectorAll: () => [], addEventListener() {} },
-    fetch: async (url, { body }) => {
-      requests.push(url);
-      return { ok: true, json: async () => url === "/api/overview" ? collector.overview(JSON.parse(body)) : {} };
-    },
-  };
-  const script = (html) => html.match(/<script>([\s\S]*?)<\/script>/)[1];
-  new vm.Script(script(buildMonitorAppHtml()));
-  vm.runInNewContext(script(buildUiHtml()), context);
-  await new Promise(setImmediate);
+  const element = await mountSidecarUi((url, request) => {
+    requests.push(url);
+    return url === "/api/overview" ? collector.overview(request) : {};
+  });
   assert.match(element("main").innerHTML, /data-cancel-job="live"/);
   assert.doesNotMatch(element("main").innerHTML, /data-integrate-wt-apply=/);
   element("job-target").change({ target: { value: "writer" } });
