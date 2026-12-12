@@ -284,6 +284,7 @@ function sanitizePersistedJob(raw) {
     scopeViolationsCount: scopeViolationsTotal,
     verificationSignal:
       raw.verificationSignal && typeof raw.verificationSignal === "object" ? raw.verificationSignal : null,
+    prompt: typeof raw.prompt === "string" && raw.prompt ? raw.prompt.slice(0, 16_000) : null,
     error: typeof raw.error === "string" && raw.error ? raw.error.slice(0, 1_200) : null,
     liveThinkingSummary:
       typeof raw.liveThinkingSummary === "string" && raw.liveThinkingSummary
@@ -1136,6 +1137,36 @@ export function createStateStore({ dataDir }) {
     }
   };
 
+  const loadJobArtifacts = () => {
+    const map = new Map();
+    if (!fs.existsSync(dbPath)) return map;
+    withCoordinatorDb(dbPath, (db) => {
+      const rows = db.prepare("SELECT job_id, data_json FROM job_artifacts ORDER BY created_at_ms DESC").all();
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(row.data_json);
+          if (parsed && typeof parsed === "object" && row.job_id) map.set(row.job_id, parsed);
+        } catch {}
+      }
+    });
+    return map;
+  };
+
+  const loadJobResults = () => {
+    const map = new Map();
+    if (!fs.existsSync(dbPath)) return map;
+    withCoordinatorDb(dbPath, (db) => {
+      const rows = db.prepare("SELECT job_id, result_json FROM jobs WHERE result_json IS NOT NULL").all();
+      for (const row of rows) {
+        try {
+          const parsed = JSON.parse(row.result_json);
+          if (parsed && typeof parsed === "object" && row.job_id) map.set(row.job_id, parsed);
+        } catch {}
+      }
+    });
+    return map;
+  };
+
   // Worktree integration receipts (protects unintegrated detached commits against accidental cleanup)
   const recordWorktreeIntegration = ({ worktreeKey, worktreePath, jobId = null, sessionKey = null, targetRepoRoot, mode, headCommit }) => {
     if (!worktreeKey) return null;
@@ -1420,6 +1451,8 @@ export function createStateStore({ dataDir }) {
     setStrataRuntime,
     saveJobArtifact,
     getJobArtifact,
+    loadJobArtifacts,
+    loadJobResults,
     recordWorktreeIntegration,
     getWorktreeIntegration,
   };

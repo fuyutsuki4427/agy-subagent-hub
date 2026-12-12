@@ -1639,6 +1639,7 @@ function createServer() {
     scopeViolations: job.scopeViolations ?? [],
     scopeViolationsTotal: job.scopeViolations?.length ?? 0,
     verificationSignal: job.verificationSignal ?? null,
+    prompt: typeof job.prompt === "string" && job.prompt ? job.prompt.slice(0, 16_000) : null,
     error: job.error ?? null,
     liveThinkingSummary: job.liveThinkingSummary ?? null,
     trace: job.trace.slice(-MAX_TRACE_EVENTS),
@@ -1916,6 +1917,7 @@ function createServer() {
     originCwd = null,
     worktreeBase = null,
     upstreamJobIds = [],
+    prompt = null,
     controller = null,
   }) => {
     const nowMs = Date.now();
@@ -1943,6 +1945,7 @@ function createServer() {
       originCwd,
       worktreeBase,
       upstreamJobIds: Array.isArray(upstreamJobIds) ? [...upstreamJobIds] : [],
+      prompt: typeof prompt === "string" && prompt ? prompt.slice(0, 16_000) : null,
       diffStat: "",
       changedFiles: [],
       preset: "default",
@@ -2498,6 +2501,7 @@ function createServer() {
         originRepoRoot: existing?.originRepoRoot ?? null,
         originCwd: existing?.originCwd ?? requestedCwd,
         worktreeBase: existing?.worktreeBase ?? null,
+        prompt: "[Compact Session]",
       });
 
       const runCompact = async () => {
@@ -2726,6 +2730,7 @@ function createServer() {
         originCwd: existing?.originCwd ?? requestedCwd,
         worktreeBase: existing?.worktreeBase ?? null,
         upstreamJobIds: upstreamArtifacts.map((a) => a.jobId),
+        prompt: args.prompt,
       });
       if (committedRouting.channel === "subscription") {
         persistJobState(created, { emitSignal: false });
@@ -4491,6 +4496,7 @@ function createServer() {
       reasoningEffort,
       sandbox: "read-only",
       upstreamJobIds: upstreamArtifacts.map((a) => a.jobId),
+      prompt,
     });
     job.mode = "direct";
     job.upstreamLabels = upstreamArtifacts.map((a) => `${a.jobId}@${a.sha256 || "meta"}`);
@@ -4733,6 +4739,7 @@ function createServer() {
         sandbox: "read-only",
         worktreePath: reviewWorktreePath,
         upstreamJobIds: upstreamArtifacts.map((a) => a.jobId),
+        prompt: typeof args.prompt === "string" && args.prompt.trim() ? args.prompt : "[Git Code Review]",
       });
       job.upstreamLabels = upstreamArtifacts.map((a) => `${a.jobId}@${a.sha256 || "meta"}`);
 
@@ -5041,6 +5048,12 @@ function createServer() {
         route: task.kind === "direct" ? "local" : (task.route && task.route !== "auto" ? task.route : null),
         reasoningEffort: task.reasoningEffort || null,
         sandbox: task.sandbox,
+        prompt:
+          typeof task.prompt === "string" && task.prompt.trim()
+            ? task.prompt
+            : task.kind === "review"
+              ? "[Git Code Review]"
+              : null,
       });
       placeholder.preset = task.preset ?? "default";
       placeholder.phase = task.dependsOn.length > 0 ? "waiting_dependencies" : "queued";

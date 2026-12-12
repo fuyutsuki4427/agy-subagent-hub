@@ -262,10 +262,62 @@ function parseJsonFromStepContent(content) {
 const isDelegateTool = (n) => n === 'subagent_delegate' || n === 'codex_delegate';
 const isDirectTool = (n) => n === 'subagent_direct';
 const isReviewTool = (n) => n === 'subagent_review' || n === 'codex_review';
+const isBatchTool = (n) => n === 'subagent_batch';
 const isDispatchTool = (n) => isDelegateTool(n) || isDirectTool(n) || isReviewTool(n);
 const isWaitTool = (n) => n === 'subagent_wait' || n === 'codex_wait';
 const isWorktreeCleanupTool = (n) =>
   n === 'subagent_worktree_cleanup' || n === 'codex_worktree_cleanup' || n === 'subagent_worktree_integrate';
+
+const MAX_SPILLED_OUTPUT_BYTES = 4 * 1024 * 1024;
+const SPILLED_OUTPUT_RE = /The output was large and was saved to:\s*(file:\/\/[^\s\r\n"'<>]+)/i;
+
+function resolveSpilledStepContent(content, brainDir) {
+  if (typeof content !== 'string' || !content || !brainDir) return content;
+  const match = content.match(SPILLED_OUTPUT_RE);
+  if (!match) return content;
+  let targetPath;
+  try {
+    targetPath = fileURLToPath(match[1]);
+  } catch {
+    return content;
+  }
+  try {
+    const resolvedBrain = normalizeCwdKey(brainDir);
+    const resolvedTarget = normalizeCwdKey(targetPath);
+    const insideBrain =
+      resolvedTarget === resolvedBrain || resolvedTarget.startsWith(`${resolvedBrain}${path.sep}`);
+    if (!insideBrain) return content;
+    const stat = fs.statSync(targetPath);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_SPILLED_OUTPUT_BYTES) return content;
+    return fs.readFileSync(targetPath, 'utf8');
+  } catch {
+    return content;
+  }
+}
+
+function extractTextFromMcpResult(resultPayload) {
+  if (!resultPayload || typeof resultPayload !== 'object') return '';
+  const textParts = Array.isArray(resultPayload.content)
+    ? resultPayload.content
+        .filter((item) => item && item.type === 'text' && typeof item.text === 'string' && item.text.trim())
+        .map((item) => item.text)
+    : [];
+  const combined = textParts.join('\n').trim();
+  if (!combined) return '';
+  const parsedCompleted = parseCompletedHeaderFromStepContent(combined);
+  if (parsedCompleted?.summary) return parsedCompleted.summary;
+  const parsedJson = parseJsonFromStepContent(combined);
+  if (parsedJson && typeof parsedJson === 'object') {
+    const candidate =
+      (typeof parsedJson.output === 'string' && parsedJson.output.trim()) ||
+      (typeof parsedJson.summary === 'string' && parsedJson.summary.trim()) ||
+      (typeof parsedJson.error === 'string' && parsedJson.error.trim()) ||
+      (typeof parsedJson.message === 'string' && parsedJson.message.trim()) ||
+      '';
+    if (candidate) return boundInteractionText(candidate);
+  }
+  return boundInteractionText(combined);
+}
 
 function parseCompletedHeaderFromStepContent(content) {
   if (typeof content !== 'string') return null;
@@ -299,8 +351,11 @@ function parseCompletedHeaderFromStepContent(content) {
   const mode = modelMatch[2] ? modelMatch[2].trim().toLowerCase() : null;
   const exitCode = modelMatch[6] !== undefined ? Number(modelMatch[6]) : 0;
   const durationMs = Math.round(Number(modelMatch[5]) * 1000);
-  const bodyIdx = content.indexOf('\n\n', modelMatch.index);
-  const summaryText = bodyIdx !== -1 ? content.slice(bodyIdx + 2).trim() : '';
+  const tailFromHeader = content.slice(modelMatch.index);
+  const bodySepMatch = tailFromHeader.match(/\r?\n\r?\n/);
+  const summaryText = bodySepMatch
+    ? tailFromHeader.slice(bodySepMatch.index + bodySepMatch[0].length).trim()
+    : '';
 
   return {
     jobId: jobMatch ? jobMatch[1].trim() : null,
@@ -442,6 +497,7 @@ export function extractParentFollowups(steps, afterIdx, { getFullStep, terminalA
       (call) =>
         call.toolName === 'subagent_delegate' ||
         call.toolName === 'subagent_direct' ||
+        call.toolName === 'subagent_batch' ||
         call.toolName === 'subagent_review' ||
         call.toolName === 'codex_delegate' ||
         call.toolName === 'codex_review'
@@ -669,6 +725,56 @@ function createTranscriptScanner(brainDir) {
       const lastMatchedCall = codexCalls.findLast((call) => responseEntries[call.tcIdx]);
       const afterIdx = (responseEntries[lastMatchedCall?.tcIdx] || responseEntries.at(-1))?.stepIdx ?? i;
 
+      const ensureTranscriptJob = (jobId, { kind = 'delegate', createdAt = null } = {}) => {
+        let jobRec = jobsById.get(jobId);
+        if (!jobRec) {
+          const isDirect = kind === 'direct';
+          jobRec = {
+            jobId,
+            conversationId,
+            kind,
+            mode: isDirect ? 'direct' : 'agent',
+            prompt: null,
+            model: isDirect ? 'qwen4-35b-a3b-compact' : null,
+            route: isDirect ? 'local' : null,
+            reasoningEffort: null,
+            sandbox: isDirect ? 'read-only' : null,
+            cwd: null,
+            sessionKey: null,
+            threadId: null,
+            startedAt: createdAt,
+            finishedAt: null,
+            durationMs: null,
+            status: null,
+            ok: null,
+            tokenUsage: null,
+            diffStat: '',
+            changedFiles: [],
+            interactions: [],
+          };
+          jobsById.set(jobId, jobRec);
+        }
+        return jobRec;
+      };
+
+      const applyCompletedHeaderToJob = (jobRec, parsedCompleted, completedAt) => {
+        if (!parsedCompleted) return;
+        jobRec.model = parsedCompleted.model || jobRec.model;
+        if (parsedCompleted.mode) jobRec.mode = parsedCompleted.mode;
+        if (parsedCompleted.route) jobRec.route = parsedCompleted.route;
+        jobRec.reasoningEffort = parsedCompleted.reasoningEffort || jobRec.reasoningEffort;
+        jobRec.sandbox = parsedCompleted.sandbox || jobRec.sandbox;
+        if (parsedCompleted.threadId) jobRec.threadId = parsedCompleted.threadId;
+        if (parsedCompleted.sessionKey) jobRec.sessionKey = parsedCompleted.sessionKey;
+        jobRec.status = parsedCompleted.status;
+        jobRec.ok = parsedCompleted.ok;
+        if (parsedCompleted.durationMs !== null) jobRec.durationMs = parsedCompleted.durationMs;
+        jobRec.finishedAt = completedAt || jobRec.finishedAt;
+        if (parsedCompleted.tokenUsage) jobRec.tokenUsage = parsedCompleted.tokenUsage;
+      };
+
+      const stepTerminalEntries = [];
+
       for (const call of codexCalls) {
         const respEntry = responseEntries[call.tcIdx] || null;
         let respStep = respEntry?.step || null;
@@ -680,14 +786,280 @@ function createTranscriptScanner(brainDir) {
           const fullResp = getFullStep(respEntry.lineIdx, respStep.step_index);
           if (fullResp) respStep = fullResp;
         }
+        const resolvedRespContent =
+          respStep && typeof respStep.content === 'string'
+            ? resolveSpilledStepContent(respStep.content, brainDir)
+            : '';
         const respTextCombined = respStep
-          ? [respStep.content, respStep.error].filter((s) => typeof s === 'string' && s).join('\n')
+          ? [resolvedRespContent, respStep.error].filter((s) => typeof s === 'string' && s).join('\n')
           : '';
-        const respJson = respStep ? parseJsonFromStepContent(respStep.content) : null;
+        const respJson = resolvedRespContent ? parseJsonFromStepContent(resolvedRespContent) : null;
         const respCompleted = !respJson && respTextCombined ? parseCompletedHeaderFromStepContent(respTextCombined) : null;
         const createdAt = step.created_at || null;
         const completedAt = respStep?.created_at || null;
 
+        // 1. Handle subagent_batch (multi-task DAG dispatch, running or synchronously completed)
+        if (isBatchTool(call.toolName)) {
+          const taskArgs = Array.isArray(call.args?.tasks) ? call.args.tasks : [];
+          const taskArgsById = new Map();
+          for (const t of taskArgs) {
+            if (t && typeof t.id === 'string' && t.id) taskArgsById.set(t.id, t);
+          }
+          const respTasks = Array.isArray(respJson?.tasks)
+            ? respJson.tasks
+            : Array.isArray(respJson?.jobIds)
+            ? respJson.jobIds.map((jid, idx) => ({
+                id: taskArgs[idx]?.id || `task_${idx + 1}`,
+                jobId: jid,
+                kind: taskArgs[idx]?.kind || 'delegate',
+                status: respJson?.status || 'running',
+              }))
+            : [];
+
+          respTasks.forEach((respTask, idx) => {
+            const batchJobId = typeof respTask?.jobId === 'string' && respTask.jobId ? respTask.jobId : null;
+            if (!batchJobId) return;
+            const taskArg = (respTask.id && taskArgsById.get(respTask.id)) || taskArgs[idx] || {};
+            const kind = respTask.kind || taskArg.kind || 'delegate';
+            const jobRec = ensureTranscriptJob(batchJobId, { kind, createdAt });
+            jobRec.kind = kind;
+            if (kind === 'direct') {
+              jobRec.mode = 'direct';
+              jobRec.route = 'local';
+            }
+            const promptText =
+              typeof taskArg.prompt === 'string' && taskArg.prompt.trim()
+                ? boundInteractionText(taskArg.prompt)
+                : kind === 'review'
+                ? '[Git Code Review]'
+                : jobRec.prompt;
+            if (promptText) jobRec.prompt = promptText;
+            jobRec.model = respTask.model || taskArg.model || jobRec.model;
+            if (respTask.route) jobRec.route = respTask.route;
+            jobRec.reasoningEffort =
+              taskArg.reasoningEffort || jobRec.reasoningEffort || (kind === 'direct' ? 'low' : 'high');
+            jobRec.sandbox = taskArg.sandbox || jobRec.sandbox || (kind === 'direct' || kind === 'review' ? 'read-only' : null);
+            jobRec.cwd = taskArg.cwd || call.args?.cwd || jobRec.cwd;
+            jobRec.sessionKey = taskArg.sessionKey || jobRec.sessionKey;
+            jobRec.startedAt = jobRec.startedAt || createdAt;
+            if (respTask.status) jobRec.status = respTask.status;
+            if (respTask.ok !== undefined) jobRec.ok = Boolean(respTask.ok);
+            if (respTask.diffStat) jobRec.diffStat = respTask.diffStat;
+
+            const dispatchLabel =
+              kind === 'direct' ? '本地直连提问' : kind === 'review' ? '发起 Git 审查' : '派发任务';
+            jobRec.interactions.push({
+              ts: createdAt,
+              role: 'parent',
+              action: kind === 'review' ? 'review_dispatch' : 'dispatch',
+              label: dispatchLabel,
+              text: jobRec.prompt || '',
+              meta: {
+                model: jobRec.model,
+                effort: jobRec.reasoningEffort,
+                sandbox: jobRec.sandbox,
+                mode: jobRec.mode,
+                batchStepId: respTask.id || taskArg.id || null,
+              },
+            });
+
+            if (respTask.status && respTask.status !== 'running') {
+              const outputStr = typeof respTask.output === 'string' ? respTask.output : '';
+              const parsedOut = outputStr ? parseCompletedHeaderFromStepContent(outputStr) : null;
+              if (parsedOut) {
+                applyCompletedHeaderToJob(jobRec, parsedOut, completedAt);
+                if (respTask.ok !== undefined) jobRec.ok = Boolean(respTask.ok);
+                if (respTask.status) jobRec.status = respTask.status;
+              } else {
+                jobRec.finishedAt = completedAt || jobRec.finishedAt;
+              }
+              const terminalStatus = respTask.status;
+              const errorText = respTask.error || respTask.message || parsedOut?.summary || outputStr;
+              const action = classifyTerminalAction(terminalStatus, respTask.ok, errorText);
+              const replyText =
+                (parsedOut?.summary && boundInteractionText(parsedOut.summary)) ||
+                (outputStr && boundInteractionText(outputStr)) ||
+                (typeof respTask.error === 'string' && respTask.error) ||
+                respTask.message ||
+                '';
+              const termInteraction = {
+                ts: completedAt || createdAt,
+                role: 'codex',
+                action,
+                terminalStatus,
+                label: TERMINAL_ACTION_LABELS[action],
+                text: replyText,
+              };
+              jobRec.interactions.push(termInteraction);
+              stepTerminalEntries.push({ jobRec, action, interaction: termInteraction });
+            }
+
+            interactions.push({
+              conversationId,
+              toolName: call.toolName,
+              ts: createdAt,
+              completedAt,
+              args: taskArg,
+              result: respTask,
+              rawResultText: null,
+              jobId: batchJobId,
+            });
+          });
+          continue;
+        }
+
+        // 2. Handle multi-job subagent_wait({ jobIds: [...] })
+        const isBatchWaitCall =
+          isWaitTool(call.toolName) &&
+          (Array.isArray(call.args?.jobIds) ||
+            Array.isArray(respJson?.results) ||
+            Array.isArray(respJson?.runningJobs) ||
+            (respJson?.status === 'cancelled_batch' && Array.isArray(respJson?.jobs)));
+
+        if (isBatchWaitCall) {
+          const handledIds = new Set();
+
+          if (respJson?.status === 'cancelled_batch' && Array.isArray(respJson.jobs)) {
+            for (const item of respJson.jobs) {
+              const jid = typeof item?.jobId === 'string' && item.jobId ? item.jobId : null;
+              if (!jid) continue;
+              handledIds.add(jid);
+              const jobRec = ensureTranscriptJob(jid, { createdAt });
+              jobRec.interactions.push({
+                ts: createdAt,
+                role: 'parent',
+                action: 'cancel',
+                label: '中断任务 (cancel)',
+                text: '请求终止当前子代理轮次',
+              });
+              if (item.status && item.status !== 'running') {
+                const action = classifyTerminalAction(item.status, item.ok, item.error || item.message);
+                jobRec.status = item.status;
+                jobRec.ok = Boolean(item.ok);
+                jobRec.finishedAt = completedAt || jobRec.finishedAt;
+                const termInteraction = {
+                  ts: completedAt || createdAt,
+                  role: 'codex',
+                  action,
+                  terminalStatus: item.status,
+                  label: TERMINAL_ACTION_LABELS[action],
+                  text:
+                    (typeof item.error === 'string' && item.error) ||
+                    (typeof item.message === 'string' && item.message) ||
+                    (typeof item.raw === 'string' && boundInteractionText(item.raw)) ||
+                    '',
+                };
+                jobRec.interactions.push(termInteraction);
+                stepTerminalEntries.push({ jobRec, action, interaction: termInteraction });
+              }
+            }
+          }
+
+          if (Array.isArray(respJson?.runningJobs)) {
+            for (const rj of respJson.runningJobs) {
+              const jid = typeof rj?.jobId === 'string' && rj.jobId ? rj.jobId : null;
+              if (!jid) continue;
+              handledIds.add(jid);
+              const jobRec = ensureTranscriptJob(jid, { kind: rj.kind || 'delegate', createdAt });
+              if (rj.model) jobRec.model = rj.model;
+              if (rj.route) jobRec.route = rj.route;
+              if (rj.status) jobRec.status = rj.status;
+              if (rj.elapsedMs && !jobRec.durationMs) jobRec.durationMs = rj.elapsedMs;
+              const usage = rj.telemetry?.tokenUsage;
+              if (usage && typeof usage === 'object') jobRec.tokenUsage = normalizeUsage(usage);
+              jobRec.interactions.push({
+                ts: createdAt,
+                role: 'parent',
+                action: 'wait',
+                label: `轮询等待 (${call.toolName})`,
+                text: `阶段: ${rj.telemetry?.phase || rj.status || 'running'} · 已耗时 ${Math.round(
+                  (rj.elapsedMs || 0) / 1000
+                )}s`,
+              });
+            }
+          }
+
+          if (Array.isArray(respJson?.results)) {
+            for (const item of respJson.results) {
+              const jid = typeof item?.jobId === 'string' && item.jobId ? item.jobId : null;
+              if (!jid) continue;
+              handledIds.add(jid);
+              const jobRec = ensureTranscriptJob(jid, { createdAt });
+              const outputStr = typeof item.output === 'string' ? item.output : '';
+              const parsedOut = outputStr ? parseCompletedHeaderFromStepContent(outputStr) : null;
+              if (parsedOut) {
+                applyCompletedHeaderToJob(jobRec, parsedOut, completedAt);
+              } else {
+                jobRec.finishedAt = completedAt || jobRec.finishedAt;
+              }
+              if (item.model) jobRec.model = item.model;
+              if (item.route) jobRec.route = item.route;
+              if (item.status) jobRec.status = item.status;
+              if (item.ok !== undefined) jobRec.ok = Boolean(item.ok);
+              else if (item.isError !== undefined) jobRec.ok = !item.isError;
+
+              jobRec.interactions.push({
+                ts: createdAt,
+                role: 'parent',
+                action: 'wait',
+                label: `轮询等待 (${call.toolName})`,
+                text:
+                  parsedOut && typeof parsedOut.durationMs === 'number'
+                    ? `等待结束 · 总耗时 ${Math.round(parsedOut.durationMs / 1000)}s`
+                    : '等待结束',
+              });
+
+              const terminalStatus = item.status || parsedOut?.status || (item.isError ? 'failed' : 'completed');
+              const errorText = item.error || item.message || (item.isError ? outputStr : parsedOut?.summary);
+              const action = classifyTerminalAction(terminalStatus, jobRec.ok, errorText);
+              const replyText =
+                (parsedOut?.summary && boundInteractionText(parsedOut.summary)) ||
+                (outputStr && boundInteractionText(outputStr)) ||
+                (typeof item.error === 'string' && item.error) ||
+                item.message ||
+                '';
+              const termInteraction = {
+                ts: completedAt || createdAt,
+                role: 'codex',
+                action,
+                terminalStatus,
+                label: TERMINAL_ACTION_LABELS[action],
+                text: replyText,
+              };
+              jobRec.interactions.push(termInteraction);
+              stepTerminalEntries.push({ jobRec, action, interaction: termInteraction });
+
+              interactions.push({
+                conversationId,
+                toolName: call.toolName,
+                ts: createdAt,
+                completedAt,
+                args: { jobId: jid, mode: call.args?.mode },
+                result: item,
+                rawResultText: null,
+                jobId: jid,
+              });
+            }
+          }
+
+          if (handledIds.size === 0 && Array.isArray(call.args?.jobIds)) {
+            for (const jid of call.args.jobIds) {
+              if (typeof jid !== 'string' || !jid) continue;
+              const jobRec = jobsById.get(jid);
+              if (!jobRec) continue;
+              jobRec.interactions.push({
+                ts: createdAt,
+                role: 'parent',
+                action: call.args?.cancel ? 'cancel' : 'wait',
+                label: call.args?.cancel ? '中断任务 (cancel)' : `轮询等待 (${call.toolName})`,
+                text: call.args?.cancel ? '请求终止当前子代理轮次' : '等待任务更新',
+              });
+            }
+          }
+          continue;
+        }
+
+        // 3. Single-job tools (subagent_delegate, subagent_direct, subagent_review, single subagent_wait, worktree cleanup)
         let jobId = respJson?.jobId || respCompleted?.jobId || call.args?.jobId || null;
         if (!jobId && isDispatchTool(call.toolName) && respCompleted) {
           jobId = `sync_${conversationId.slice(0, 8)}_${step.step_index}_${call.tcIdx}`;
@@ -706,42 +1078,21 @@ function createTranscriptScanner(brainDir) {
           completedAt,
           args: call.args,
           result: respJson || respCompleted,
-          rawResultText: respJson || respCompleted ? null : respStep?.content?.slice(0, 600) || null,
+          rawResultText: respJson || respCompleted ? null : resolvedRespContent?.slice(0, 600) || null,
           jobId,
         };
         interactions.push(evt);
 
         if (jobId && !(isUnknownJobError && !jobsById.has(jobId))) {
-          let jobRec = jobsById.get(jobId);
-          if (!jobRec) {
-            jobRec = {
-              jobId,
-              conversationId,
-              kind: isReviewTool(call.toolName) ? 'review' : (isDirectTool(call.toolName) ? 'direct' : 'delegate'),
-              mode: isDirectTool(call.toolName) ? 'direct' : 'agent',
-              prompt: null,
-              model: isDirectTool(call.toolName) ? 'qwen4-35b-a3b-compact' : null,
-              route: isDirectTool(call.toolName) ? 'local' : null,
-              reasoningEffort: null,
-              sandbox: isDirectTool(call.toolName) ? 'read-only' : null,
-              cwd: null,
-              sessionKey: null,
-              threadId: null,
-              startedAt: createdAt,
-              finishedAt: null,
-              durationMs: null,
-              status: null,
-              ok: null,
-              tokenUsage: null,
-              diffStat: '',
-              changedFiles: [],
-              interactions: [],
-            };
-            jobsById.set(jobId, jobRec);
-          }
+          const defaultKind = isReviewTool(call.toolName)
+            ? 'review'
+            : isDirectTool(call.toolName)
+            ? 'direct'
+            : 'delegate';
+          const jobRec = ensureTranscriptJob(jobId, { kind: defaultKind, createdAt });
 
           if (isDispatchTool(call.toolName)) {
-            jobRec.kind = isReviewTool(call.toolName) ? 'review' : (isDirectTool(call.toolName) ? 'direct' : 'delegate');
+            jobRec.kind = defaultKind;
             if (isDirectTool(call.toolName)) {
               jobRec.mode = 'direct';
               jobRec.route = 'local';
@@ -778,18 +1129,7 @@ function createTranscriptScanner(brainDir) {
               jobRec.tokenUsage = normalizeUsage(usage);
             }
           } else if (respCompleted) {
-            jobRec.model = respCompleted.model || jobRec.model;
-            if (respCompleted.mode) jobRec.mode = respCompleted.mode;
-            if (respCompleted.route) jobRec.route = respCompleted.route;
-            jobRec.reasoningEffort = respCompleted.reasoningEffort || jobRec.reasoningEffort;
-            jobRec.sandbox = respCompleted.sandbox || jobRec.sandbox;
-            if (respCompleted.threadId) jobRec.threadId = respCompleted.threadId;
-            if (respCompleted.sessionKey) jobRec.sessionKey = respCompleted.sessionKey;
-            jobRec.status = respCompleted.status;
-            jobRec.ok = respCompleted.ok;
-            if (respCompleted.durationMs !== null) jobRec.durationMs = respCompleted.durationMs;
-            jobRec.finishedAt = completedAt || jobRec.finishedAt;
-            if (respCompleted.tokenUsage) jobRec.tokenUsage = respCompleted.tokenUsage;
+            applyCompletedHeaderToJob(jobRec, respCompleted, completedAt);
           }
 
           // Record readable parent <-> subagent interaction entry
@@ -862,7 +1202,7 @@ function createTranscriptScanner(brainDir) {
             const errorText = terminalResp.error || terminalResp.message || respCompleted?.summary;
             const action = classifyTerminalAction(terminalStatus, terminalResp.ok, errorText);
             jobRec.error = terminalResp.error || null;
-            jobRec.interactions.push({
+            const termInteraction = {
               ts: completedAt || createdAt,
               role: 'codex',
               action,
@@ -874,9 +1214,44 @@ function createTranscriptScanner(brainDir) {
                 (typeof terminalResp.error === 'string' && terminalResp.error) ||
                 terminalResp.message ||
                 '',
+            };
+            jobRec.interactions.push(termInteraction);
+            stepTerminalEntries.push({ jobRec, action, interaction: termInteraction });
+          }
+        }
+      }
+
+      if (stepTerminalEntries.length > 0) {
+        const distinctJobIds = new Set(stepTerminalEntries.map((entry) => entry.jobRec.jobId));
+        if (distinctJobIds.size === 1) {
+          const firstEntry = stepTerminalEntries[0];
+          if (!firstEntry.jobRec.interactions.some(isParentFollowup)) {
+            const followups = extractParentFollowups(steps, afterIdx, {
+              getFullStep,
+              terminalAction: firstEntry.action,
             });
-            if (!jobRec.interactions.some(isParentFollowup)) {
-              jobRec.interactions.push(...extractParentFollowups(steps, afterIdx, { getFullStep, terminalAction: action }));
+            if (followups.length > 0) {
+              const insertPos = firstEntry.jobRec.interactions.indexOf(firstEntry.interaction);
+              if (insertPos >= 0) {
+                firstEntry.jobRec.interactions.splice(insertPos + 1, 0, ...followups);
+              } else {
+                firstEntry.jobRec.interactions.push(...followups);
+              }
+            }
+          }
+        } else {
+          // Multi-job batch or parallel waits finishing in the same step: attach Gemini acceptance once to the last completed job.
+          const anyAlreadyHasFollowup = stepTerminalEntries.some((entry) =>
+            entry.jobRec.interactions.some(isParentFollowup)
+          );
+          if (!anyAlreadyHasFollowup) {
+            const lastEntry = stepTerminalEntries[stepTerminalEntries.length - 1];
+            const followups = extractParentFollowups(steps, afterIdx, {
+              getFullStep,
+              terminalAction: lastEntry.action,
+            });
+            if (followups.length > 0) {
+              lastEntry.jobRec.interactions.push(...followups);
             }
           }
         }
@@ -1061,10 +1436,10 @@ function createCodexStoreReader(codexHomeDir) {
         } else if (evt.type === 'response_item' && evt.payload?.type === 'message') {
           if (evt.payload.role === 'user' && !firstPrompt) {
             const txt = evt.payload.content?.map((c) => c.text || '').join('\n').trim();
-            if (txt) firstPrompt = txt.slice(0, 1000);
+            if (txt) firstPrompt = boundInteractionText(txt);
           } else if (evt.payload.role === 'assistant') {
             const txt = evt.payload.content?.map((c) => c.text || '').join('\n').trim();
-            if (txt) finalAnswer = txt.slice(0, 1200);
+            if (txt) finalAnswer = boundInteractionText(txt);
           }
         }
       }
@@ -1166,6 +1541,8 @@ export function createCodexVizCollector(env = process.env) {
     const multiplier = settings.multiplier;
     const persistedJobs = stateStore.loadJobs();
     const persistedSessions = stateStore.loadSessions();
+    const persistedArtifacts = stateStore.loadJobArtifacts();
+    const persistedResults = stateStore.loadJobResults();
     const { transcriptJobs, convIds } = transcriptScanner.scanAll();
 
     const mergedById = new Map();
@@ -1248,7 +1625,7 @@ export function createCodexVizCollector(env = process.env) {
               : existing?.changedFiles || [],
           error: resolvedError,
           scopeViolationsCount: Number(pJob.scopeViolationsTotal ?? pJob.scopeViolationsCount ?? 0),
-          prompt: existing?.prompt || null,
+          prompt: existing?.prompt || (pJob.prompt ? boundInteractionText(pJob.prompt) : null),
           interactions: Array.isArray(existing?.interactions) ? existing.interactions.map((it) => ({ ...it })) : [],
           tokenUsage: pJob.tokenUsage || existing?.tokenUsage || null,
           liveThinkingSummary: pJob.liveThinkingSummary || null,
@@ -1256,28 +1633,64 @@ export function createCodexVizCollector(env = process.env) {
           source: existing ? 'merged' : 'jobs.json',
         };
 
+        const artifact = persistedArtifacts.get(pJob.jobId) || null;
+        const persistedReplyText =
+          (typeof artifact?.finalMessage === 'string' && artifact.finalMessage.trim()
+            ? boundInteractionText(artifact.finalMessage.trim())
+            : '') || extractTextFromMcpResult(persistedResults.get(pJob.jobId));
+
         // Backfill lifecycle interactions missing from the transcript.
         if (merged.interactions.length === 0) {
+          const hasRealPrompt = Boolean(merged.prompt && merged.prompt.trim());
           merged.interactions.push({
             ts: merged.startedAt,
             role: 'parent',
             action: merged.kind === 'review' ? 'review_dispatch' : 'dispatch',
             label: merged.kind === 'review' ? '发起 Git 审查' : (merged.kind === 'direct' ? '本地直连快通道' : '派发子代理任务'),
-            text: merged.cwd ? `工作目录: ${merged.cwd}` : '通过 subagent-hub 调度执行',
-            meta: { model: merged.model, effort: merged.reasoningEffort, sandbox: merged.sandbox },
+            text: hasRealPrompt
+              ? merged.prompt
+              : merged.cwd
+              ? `工作目录: ${merged.cwd}`
+              : '通过 subagent-hub 调度执行',
+            meta: {
+              model: merged.model,
+              effort: merged.reasoningEffort,
+              sandbox: merged.sandbox,
+              ...(hasRealPrompt ? {} : { placeholder: true }),
+            },
           });
+        } else if (merged.prompt) {
+          const dispatchItem = merged.interactions.find(
+            (it) =>
+              it.role === 'parent' &&
+              (it.action === 'dispatch' || it.action === 'review_dispatch') &&
+              (!it.text || it.meta?.placeholder)
+          );
+          if (dispatchItem) {
+            dispatchItem.text = merged.prompt;
+            if (dispatchItem.meta?.placeholder) dispatchItem.meta = { ...dispatchItem.meta, placeholder: false };
+          }
         }
-        if (merged.status !== 'running' && !merged.interactions.some((it) => it.terminalStatus)) {
+        const existingTerminal = merged.interactions.findLast((it) => it.role === 'codex' && it.terminalStatus);
+        if (merged.status !== 'running' && !existingTerminal) {
           const terminalStatus = merged.status;
           const action = classifyTerminalAction(terminalStatus, merged.ok, merged.error);
+          const resolvedReply = persistedReplyText || merged.error || merged.diffStat || '';
+          const isPlaceholder = !resolvedReply;
           merged.interactions.push({
             ts: merged.finishedAt || merged.updatedAt,
             role: 'codex',
             action,
             terminalStatus,
             label: TERMINAL_ACTION_LABELS[action],
-            text: merged.error || merged.diffStat || `耗时 ${Math.round((merged.durationMs || 0) / 1000)}s`,
+            text: resolvedReply || `耗时 ${Math.round((merged.durationMs || 0) / 1000)}s`,
+            ...(isPlaceholder ? { meta: { placeholder: true } } : {}),
           });
+        } else if (existingTerminal && persistedReplyText && (!existingTerminal.text || existingTerminal.meta?.placeholder)) {
+          existingTerminal.text = persistedReplyText;
+          if (existingTerminal.meta?.placeholder) {
+            existingTerminal.meta = { ...existingTerminal.meta, placeholder: false };
+          }
         }
 
         mergedById.set(pJob.jobId, merged);
@@ -1309,9 +1722,24 @@ export function createCodexVizCollector(env = process.env) {
         }
         if (job.prompt && Array.isArray(job.interactions)) {
           const dispatchItem = job.interactions.find(
-            (it) => it.role === 'parent' && (it.action === 'dispatch' || it.action === 'review_dispatch') && !it.text
+            (it) =>
+              it.role === 'parent' &&
+              (it.action === 'dispatch' || it.action === 'review_dispatch') &&
+              (!it.text || it.meta?.placeholder)
           );
-          if (dispatchItem) dispatchItem.text = job.prompt;
+          if (dispatchItem) {
+            dispatchItem.text = job.prompt;
+            if (dispatchItem.meta?.placeholder) dispatchItem.meta = { ...dispatchItem.meta, placeholder: false };
+          }
+        }
+        if (rollout?.finalAnswer && Array.isArray(job.interactions)) {
+          const terminalItem = job.interactions.findLast(
+            (it) => it.role === 'codex' && it.terminalStatus && (!it.text || it.meta?.placeholder)
+          );
+          if (terminalItem) {
+            terminalItem.text = boundInteractionText(String(rollout.finalAnswer));
+            if (terminalItem.meta?.placeholder) terminalItem.meta = { ...terminalItem.meta, placeholder: false };
+          }
         }
       }
     }

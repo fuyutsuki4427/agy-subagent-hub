@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCodexVizCollector, extractParentFollowups } from "../sidecars/subagent_viz/data-collector.mjs";
 import { buildTranslationBatches, createTranslator, hashText } from "../sidecars/subagent_viz/translator.mjs";
 import {
@@ -727,7 +727,7 @@ if (process.argv.includes("--mock-app-server")) {
       const writeTranscript = (name, steps) => {
         fs.writeFileSync(path.join(logDir, name), steps.map((step) => step && JSON.stringify(step)).join("\n"), "utf8");
       };
-      run({ collector, writeTranscript, jobsFile: path.join(dataDir, "jobs.json") });
+      run({ collector, writeTranscript, jobsFile: path.join(dataDir, "jobs.json"), dir, dataDir });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
@@ -792,6 +792,238 @@ if (process.argv.includes("--mock-app-server")) {
     fs.unlinkSync(jobsFile);
     const [{ interactions: cached }] = collector.collect().jobs;
     assert.deepEqual(cached.map((it) => it.action), ["dispatch"]);
+  }));
+
+  await test("Data collector resolves spilled step output.txt and extracts GPT reply + Gemini acceptance", () => withTranscriptCollector(({
+    collector, writeTranscript, dir,
+  }) => {
+    const jobId = "spilled-wait-job";
+    const stepDir = path.join(dir, "brain", "test-conversation", ".system_generated", "steps", "58");
+    fs.mkdirSync(stepDir, { recursive: true });
+    const outputFile = path.join(stepDir, "output.txt");
+    fs.writeFileSync(
+      outputFile,
+      `[Model: gpt-6.2-sol | Reasoning: high | Sandbox: read-only | Duration: 191.1s | Exit: 0 | Job: ${jobId}]\n` +
+        `[Route: subscription (plus)]\n` +
+        `[Tokens: input=1000, uncached=200, cached=800, output=150, reasoning=30 | Context: 1200/475000]\n\n` +
+        `## 结论\n\n这是从落盘 output.txt 恢复的完整审计正文。`,
+      "utf8",
+    );
+    const outsideFile = path.join(dir, "outside-secret.txt");
+    fs.writeFileSync(
+      outsideFile,
+      `[Model: gpt-6.2-sol | Reasoning: high | Sandbox: read-only | Duration: 5.0s | Exit: 0 | Job: outside-job]\n\nSECRET`,
+      "utf8",
+    );
+    writeTranscript("transcript.jsonl", [
+      plannerStep("", [{
+        name: "call_mcp_tool",
+        args: {
+          ServerName: JSON.stringify("subagent-hub_subagent-hub"),
+          ToolName: JSON.stringify("subagent_delegate"),
+          Arguments: JSON.stringify({ prompt: "Audit forwarded phishing email", model: "sol" }),
+        },
+      }]),
+      { type: "GENERIC", content: `Created At: 2026-12-09\n${JSON.stringify({ jobId, status: "running", model: "gpt-6.2-sol" })}` },
+      plannerStep("", [{
+        name: "call_mcp_tool",
+        args: {
+          ServerName: JSON.stringify("subagent-hub_subagent-hub"),
+          ToolName: JSON.stringify("subagent_wait"),
+          Arguments: JSON.stringify({ jobId, waitMs: 0 }),
+        },
+      }]),
+      {
+        type: "GENERIC",
+        content: `Created At: 2026-12-09\nThe output was large and was saved to: ${pathToFileURL(outputFile).href}`,
+      },
+      plannerStep("", [{ name: "read_file" }]),
+      { type: "GENERIC", content: "read ok" },
+      plannerStep("主控已完成最终复核与验收。"),
+      { type: "USER_INPUT" },
+      plannerStep("", [{
+        name: "call_mcp_tool",
+        args: {
+          ServerName: JSON.stringify("subagent-hub_subagent-hub"),
+          ToolName: JSON.stringify("subagent_wait"),
+          Arguments: JSON.stringify({ jobId: "outside-job", waitMs: 0 }),
+        },
+      }]),
+      {
+        type: "GENERIC",
+        content: `The output was large and was saved to: ${pathToFileURL(outsideFile).href}`,
+      },
+    ]);
+    const collected = collector.collect();
+    const job = collected.jobs.find((j) => j.jobId === jobId);
+    assert.ok(job);
+    assert.equal(job.status, "completed");
+    assert.equal(job.durationMs, 191100);
+    assert.deepEqual(job.interactions.map((it) => it.action), ["dispatch", "wait", "completed", "parent_accept"]);
+    assert.equal(job.interactions[1].text, "等待结束 · 总耗时 191s");
+    assert.match(job.interactions[2].text, /从落盘 output\.txt 恢复的完整审计正文/);
+    assert.equal(job.interactions[3].text, "主控已完成最终复核与验收。");
+    const outsideJob = collected.jobs.find((j) => j.jobId === "outside-job");
+    assert.ok(outsideJob);
+    assert.equal(outsideJob.interactions.some((it) => it.text.includes("SECRET")), false);
+  }));
+
+  await test("Data collector parses subagent_batch and multi-job subagent_wait without duplicating acceptance", () => withTranscriptCollector(({
+    collector, writeTranscript, dir,
+  }) => {
+    const jobA = "batch-job-a";
+    const jobB = "batch-job-b";
+    const stepDir = path.join(dir, "brain", "test-conversation", ".system_generated", "steps", "42");
+    fs.mkdirSync(stepDir, { recursive: true });
+    const waitOutputFile = path.join(stepDir, "output.txt");
+    fs.writeFileSync(
+      waitOutputFile,
+      JSON.stringify({
+        status: "completed",
+        mode: "all",
+        totalCount: 2,
+        completedCount: 2,
+        runningCount: 0,
+        hasErrors: false,
+        results: [
+          {
+            jobId: jobA,
+            status: "completed",
+            ok: true,
+            isError: false,
+            model: "gpt-6.1-terra",
+            route: "subscription",
+            output: `[Model: gpt-6.1-terra | Reasoning: medium | Sandbox: read-only | Duration: 69.5s | Exit: 0 | Job: ${jobA}]\n\nTask A 诊断报告正文`,
+          },
+          {
+            jobId: jobB,
+            status: "completed",
+            ok: true,
+            isError: false,
+            model: "gpt-6.2-sol",
+            route: "subscription",
+            output: `[Model: gpt-6.2-sol | Reasoning: high | Sandbox: read-only | Duration: 170.3s | Exit: 0 | Job: ${jobB}]\n\nTask B 安全复核结论`,
+          },
+        ],
+        runningJobs: [],
+      }),
+      "utf8",
+    );
+    writeTranscript("transcript.jsonl", [
+      plannerStep("", [{
+        name: "call_mcp_tool",
+        args: {
+          ServerName: JSON.stringify("subagent-hub_subagent-hub"),
+          ToolName: JSON.stringify("subagent_batch"),
+          Arguments: JSON.stringify({
+            cwd: "C:\\scratch",
+            tasks: [
+              { id: "scout-a", kind: "delegate", model: "terra", prompt: "Inspect hardware and disk usage" },
+              { id: "audit-b", kind: "delegate", model: "sol", dependsOn: ["scout-a"], prompt: "Perform final safety audit" },
+            ],
+          }),
+        },
+      }]),
+      {
+        type: "GENERIC",
+        content: JSON.stringify({
+          status: "running",
+          batchId: "batch_test_1",
+          jobIds: [jobA, jobB],
+          tasks: [
+            { id: "scout-a", jobId: jobA, kind: "delegate", status: "running" },
+            { id: "audit-b", jobId: jobB, kind: "delegate", status: "running" },
+          ],
+        }),
+      },
+      plannerStep("", [{
+        name: "call_mcp_tool",
+        args: {
+          ServerName: JSON.stringify("subagent-hub_subagent-hub"),
+          ToolName: JSON.stringify("subagent_wait"),
+          Arguments: JSON.stringify({ jobIds: [jobA, jobB], mode: "all", waitMs: 0 }),
+        },
+      }]),
+      {
+        type: "GENERIC",
+        content: `The output was large and was saved to: ${pathToFileURL(waitOutputFile).href}`,
+      },
+      plannerStep("批次全部验收完成并生成报告。"),
+    ]);
+    const collected = collector.collect();
+    assert.equal(collected.threads.length, 1);
+    const [thread] = collected.threads;
+    assert.equal(thread.id, "conv:test-conversation");
+    assert.equal(thread.turnCount, 2);
+    const dispatches = thread.interactions.filter((it) => it.action === "dispatch");
+    assert.deepEqual(dispatches.map((it) => it.text), [
+      "Inspect hardware and disk usage",
+      "Perform final safety audit",
+    ]);
+    const replies = thread.interactions.filter((it) => it.role === "codex" && it.action === "completed");
+    assert.deepEqual(replies.map((it) => it.text), ["Task A 诊断报告正文", "Task B 安全复核结论"]);
+    const accepts = thread.interactions.filter((it) => it.action === "parent_accept");
+    assert.equal(accepts.length, 1);
+    assert.equal(accepts[0].text, "批次全部验收完成并生成报告。");
+    assert.equal(accepts[0].turnJobId, jobB);
+  }));
+
+  await test("Data collector backfills prompt and final reply from SQLite job_artifacts and result_json", () => withTranscriptCollector(({
+    collector, dataDir,
+  }) => {
+    const store = createStateStore({ dataDir });
+    store.upsertJob(
+      {
+        jobId: "sqlite-artifact-job",
+        kind: "delegate",
+        status: "completed",
+        ok: true,
+        model: "gpt-6.2-sol",
+        cwd: "C:\\workspace",
+        prompt: "Persisted prompt from SQLite job record",
+        durationMs: 42_000,
+      },
+      { emitSignal: false },
+    );
+    store.saveJobArtifact({
+      jobId: "sqlite-artifact-job",
+      kind: "delegate",
+      model: "gpt-6.2-sol",
+      finalMessage: "Persisted finalMessage from job_artifacts",
+    });
+    store.upsertJob(
+      {
+        jobId: "sqlite-result-only-job",
+        kind: "delegate",
+        status: "completed",
+        ok: true,
+        model: "gpt-6.2-sol",
+        cwd: "C:\\workspace",
+        prompt: "Prompt with result_json fallback",
+        durationMs: 18_000,
+      },
+      {
+        emitSignal: false,
+        resultPayload: {
+          isError: false,
+          content: [
+            {
+              type: "text",
+              text: "[Model: gpt-6.2-sol | Reasoning: high | Sandbox: read-only | Duration: 18.0s | Exit: 0]\n\nRecovered summary from result_json",
+            },
+          ],
+        },
+      },
+    );
+    const collected = collector.collect();
+    const artJob = collected.jobs.find((j) => j.jobId === "sqlite-artifact-job");
+    assert.ok(artJob);
+    assert.equal(artJob.interactions[0].text, "Persisted prompt from SQLite job record");
+    assert.equal(artJob.interactions[1].text, "Persisted finalMessage from job_artifacts");
+    const resJob = collected.jobs.find((j) => j.jobId === "sqlite-result-only-job");
+    assert.ok(resJob);
+    assert.equal(resJob.interactions[0].text, "Prompt with result_json fallback");
+    assert.equal(resJob.interactions[1].text, "Recovered summary from result_json");
   }));
 
   const translationPrimary = "codex/gpt-6-luna";
