@@ -1,30 +1,40 @@
-# AGY Subagent Hub (`subagent-hub` v3.1)
+# AGY Subagent Hub (`subagent-hub` v3.2.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
 </p>
 
-Multi-backend subagent orchestration plugin for **Antigravity**: lets Gemini act as the frontstage architect, planner, and dispatcher while routing execution, parallel DAG batches, Git reviews, and offline local inference across **Cloud OpenAI Codex** (ChatGPT Plus subscription-first with automatic relay fallback) and **Local Strata Qwen4** (`$0` offline, 1-slot serial).
+**Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责拆分任务和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
-Zero external npm dependencies — built purely on Node.js built-in modules (including `node:sqlite`).
+[安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 3.2.0 升级要点
+
+| 变化 | 对调用方的影响 |
+| :--- | :--- |
+| 工作树隔离失败时停止 | `worktree:true` 不再降级为原目录写入。未提交首版的仓库请先建立 `HEAD`。 |
+| 代码依赖与文本交接分开 | `context` 传文本，`snapshot` 合成代码，`review` 审查指定的上游工作树。任务完成不代表通过验收。 |
+| 等待与结果认领分开 | `waitCommand` 不领取结果。超大结果按 `nextOffset` 续读；已经领取的普通结果不能重复领取。 |
+| 调度台默认不自动翻译、不云译 | 可按项目分别启用。当前会话没有匹配项时不会自动显示全部历史。 |
+| 运行环境 | 对照下方 Node 版本要求。升级时需一并更新 `scripts/job-protocol.mjs` 和 `scripts/version.mjs`，不能只覆盖主服务脚本。 |
 
 ---
 
 ## 核心特性 / Features
 
 - **4 级智能调度矩阵**：
-  - **Tier 0A · Local Direct (`subagent_direct`)**：直连本地 OpenAI 兼容服务（默认 Strata `qwen4-35b-a3b-compact`，`$0` 离线，默认 `reasoningEffort: "none"`），适合固定模板 JSON 提取、可测试纯函数片段、被动 UI 翻译等低校验成本任务。
-  - **Tier 0B · Local Agent (`model: "local"`)**：显式开启的本地离线沙箱子代理，严格遵守本地数据边界，禁止向云端回退。
-  - **Tier 1 · Cloud Primary (`sol`)**：默认优先消耗 ChatGPT Plus 订阅额度（带跨进程 SQLite 额度预占与安全水位保留），不足或触发限流时自动切至 relay 通道（默认前缀 `my-codex/`）。
+  - **Tier 0A · Local Direct (`subagent_direct`)**：通过 HTTP 调用 Strata（默认 `qwen4-35b-a3b-compact`、`reasoningEffort:"none"`），不启动 Codex 工具执行器。适合有原文可查的固定模板提取、可用测试验证的表达式候选。
+  - **Tier 0B · Local Agent (`subagent_delegate` + `model:"local"`)**：通过 Codex 执行器接入 Strata，按需使用工具；不自动回退至云模型。与直连、面板本地翻译共用单个推理槽位。
+  - **Tier 1 · Cloud Primary (`sol`)**：`auto` 先检查订阅资格、两个额度窗口和并发预占；不满足时改走 `my-codex` 中转。运行中触发限额时只对满足重试条件的任务回退，详见[路由与估算](skills/subagent-hub/references/models-and-cache.md)。
   - **Tier 2 · Cloud Scout & Batch (`terra`)**：低权重并行只读仓库侦察（`preset: "scout"`）与确定性批量改动。
-  - **Tier 3 · Cloud Escalation (`astra`)**：顽固问题深度升级通道（严格限定 relay，不占用 Plus 订阅额度）。
-- **DAG 并行编排与零拷贝工件传递**：通过 `subagent_batch` 一次下发 1–12 个并行或有向无环依赖（`dependsOn`）任务，上游输出和 diff 统计通过 `hub-state.sqlite` 的 `job_artifacts`（`upstreamJobIds`）零拷贝注入下游。
-- **独立 Git Worktree 隔离与安全合入**：多写入任务自动分配独立 detached Git worktree；提供 `subagent_worktree_integrate`（`check` / `apply` / `cherry-pick`）做临时索引冲突预检、互斥锁原子合入与未合入提交防误删保护。
+  - **Tier 3 · Cloud Audit & Escalation (`astra`)**：专用审计默认通道（`subagent_review` 与 `preset: "audit-strict"` 默认 `gpt-6.3-astra` + `medium` 思考强度）及顽固问题升级通道，支持 Plus 订阅优先并在额度不足时自动回退至 `my-codex/gpt-6.3-astra` 中转。
+- **DAG 并行编排与自动交接**：`subagent_batch` 支持 1–12 个任务。`dependsOn` 等待上游成功，`upstreamJobIds` 引用已完成的工件。文本交接会占用下游输入上下文，代码状态交接另用 `dependencyMode`。
+- **Git 工作树隔离**：多写者批次默认要求独立工作树。`subagent_worktree_integrate` 提供 `check` / `apply` / `cherry-pick`，分别返回合入、回执、清理状态。工作树从提交创建，不包含主仓未提交的改动。
 - **UI 与路径写范围守卫**：支持 `protectUi`、`allowUiPaths`、`allowedPaths`、`forbiddenPaths`、`contractFiles` 及 `onViolation: "warn" | "revert" | "fail"`。
 - **三角色可视化调度台 (`sidecars/subagent_viz`) + MCP App 伴侣卡 (`subagent_open_monitor`)**：
   - `Gemini` ⇄ `GPT` ⇄ `Qwen4` 三角色群聊流与 14 套状态表情
-  - 并发瀑布图、实时 Trace 时间线、Token/缓存命中率统计、Plus/Strata 状态控制与一键 Worktree 冲突检查/合入
-  - 本地路由任务严格阻断云端翻译回退，保护本地敏感数据边界
+  - 并发瀑布图、执行轨迹、Token 与缓存统计。操作前先选择具体节点，核对工作目录和基准提交；预检和合入是两个动作
+  - 自动翻译、云翻译默认关闭；可按项目开启。含本地任务的组禁止翻译回退到云端
 
 ---
 
@@ -34,27 +44,29 @@ Zero external npm dependencies — built purely on Node.js built-in modules (inc
 agy-subagent-hub/
 ├── plugin.json                        # Antigravity 插件清单
 ├── mcp_config.json                    # MCP Server 默认配置（无本机硬编码路径）
-├── mcp_config.example.json            # 完整可选环境变量配置模板
+├── mcp_config.example.json            # 常用环境变量示例，路径需按本机替换
 ├── package.json                       # Node ESM 元数据与测试脚本（零外部依赖）
 ├── assets/
 │   └── logo.svg
 ├── scripts/
-│   ├── subagent-mcp-server.mjs        # 主 MCP Server（12 个工具 + SQLite WAL 协调）
+│   ├── subagent-mcp-server.mjs        # 主 MCP Server（12 个常规工具 + 4 个 App 专用工具）
+│   ├── job-protocol.mjs               # 会话租约、任务句柄、快照来源、等待预算及分页
+│   ├── version.mjs                    # 统一读取 plugin.json 版本
 │   ├── codex-app-client.mjs           # Codex app-server 客户端、额度与网关探测
 │   ├── codex-runner.mjs               # Codex CLI / 沙箱环境封装与回退执行器
 │   ├── codex-wire.mjs                 # Codex JSON-RPC / 协议解析
 │   ├── routing-policy.mjs             # Plus 优先路由、额度估算与 Astra/本地边界策略
-│   ├── quota-cache.mjs                # 跨进程额度缓存与预占
+│   ├── quota-cache.mjs                # 额度缓存与刷新；并发预占查询由 state-store 提供
 │   ├── local-strata.mjs               # 本地 Strata Qwen4 生命周期、直连推理与 1-slot 队列
-│   ├── git-worktree.mjs               # Detached Git Worktree 隔离、预检与原子合入
+│   ├── git-worktree.mjs               # Detached Git Worktree 隔离、指纹、快照合成与合入
 │   ├── workflow-guards.mjs            # UI/路径写范围守卫、契约文件与验证信号检测
 │   ├── local-path-guard.mjs           # 路径规范化与 UNC/设备/越界路径拦截
 │   ├── state-store.mjs                # SQLite WAL 状态库、会话、工件与进程锁
 │   ├── subprocess-utils.mjs           # 子进程管理与超时/取消控制
 │   ├── mcp-app-ui.mjs                 # 内联 MCP App 监控卡 UI
-│   ├── wait-job.mjs                   # 零 Token 阻塞等待脚本
-│   ├── test-subagent-hub.mjs          # 核心 Hub 单元测试套件（33 项）
-│   └── test-local-subagent.mjs        # 本地 Strata / 边界 / 调度台测试套件（28 项）
+│   ├── wait-job.mjs                   # 等完成信号，必要时只读查询 SQLite，不领取正文
+│   ├── test-subagent-hub.mjs          # Hub、真实 Git、模拟 app-server 与多进程测试
+│   └── test-local-subagent.mjs        # 本地 Strata / 交接 / 调度台测试
 ├── sidecars/
 │   └── subagent_viz/                  # 三角色可视化调度台 Sidecar Web UI
 │       ├── sidecar.json
@@ -73,9 +85,10 @@ agy-subagent-hub/
 
 ## 环境要求 / Prerequisites
 
-- **Node.js >= 22.5.0**（需要内置 `node:sqlite`，推荐 Node.js 24 LTS；无需 `npm install`）
+- **Node.js `^22.13.0 || >=23.4.0`**（无额外启动参数即可加载 `node:sqlite`；本版主要在 Windows + Node 24 上验证；无需 `npm install`）
 - **Git**（用于 diff 审计与 detached worktree 隔离）
-- **OpenAI Codex CLI**（云端路由需要；自动从 `CODEX_EXE_PATH`、`~/.codex/config.toml` 或系统路径解析）
+- **Codex CLI**（云端、本地 Agent 和 Git 审查需要；纯 `subagent_direct` 不需要。可用 `CODEX_EXE_PATH` 指定可执行文件）
+- **Sidecar SDK**（嵌入反重力时由宿主提供 `sidecar_sdk`；MCP 主服务、独立预览和测试不需要安装此包）
 - **可选：本地 Strata Qwen4 服务**（默认 `http://127.0.0.1:8080`，用于 `$0` 离线直连与本地翻译）
 - **可选：本地 Relay / Gateway**（默认检测 `http://127.0.0.1:3425`，并在 `~/.codex/config.toml` 中配置对应 `my-codex` provider）
 
@@ -85,7 +98,7 @@ agy-subagent-hub/
 
 ### 1. 安装为 Antigravity 插件
 
-将本仓库克隆到 Antigravity 插件目录：
+**首次安装**：把包含目标版本 `plugin.json` 的完整目录放入 `~/.gemini/config/plugins/subagent-hub`，避免解压成两层 `subagent-hub/subagent-hub`。使用 Git 时，下列命令取得的是远端默认分支，不保证等于本地开发版。安装后检查清单中的版本。
 
 ```bash
 git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git ~/.gemini/config/plugins/subagent-hub
@@ -97,30 +110,62 @@ Windows PowerShell 示例：
 git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\config\plugins\subagent-hub"
 ```
 
-在 Antigravity 中启用 `subagent-hub` 插件并重载 MCP / Sidecar 即可使用。
+**升级已有安装**：等在途任务结束，备份插件和数据目录，更新程序、资源与 Skill，保留本机 `mcp_config.json`。不要把旧工作树或数据库复制进插件源码目录。启用插件并重载 MCP 和 Sidecar；若不能分别重载，重启反重力。`plugin.json` 显示的是磁盘版本，MCP `initialize` 返回的 `serverInfo.version` 才是该进程加载的版本。
 
 ### 2. 按需配置环境变量
 
-默认的 `mcp_config.json` 不含任何本机私有路径，可直接开箱运行。如需自定义 Worktree 盘符、本地 Strata 自动拉起脚本或额外沙箱 CLI 目录，可参考 [mcp_config.example.json](mcp_config.example.json) 在本地 `mcp_config.json` 的 `env` 中配置：
+参考 [mcp_config.example.json](mcp_config.example.json)，只把需要的字段填入已装插件 `mcp_config.json` 的 `mcpServers.subagent-hub.env`。示例路径是占位符，不能原样使用。下表描述仓库默认值，不代表某台机器的实际覆盖值。
 
 | 环境变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `SUBAGENT_WORKTREE_DIR` | `<PLUGIN_DATA>/worktrees` | 自定义 detached Git worktree 存放目录（如放到非系统盘） |
+| `SUBAGENT_HUB_DATA_DIR` | 见下方 | 手动启动时指定协调数据目录。MCP 显式传入的 `--data-dir` 优先 |
 | `SUBAGENT_EXTRA_PATH` / `CODEX_EXTRA_PATH` | *(空)* | 注入到 Windows 沙箱子代理 `PATH` 中的额外 CLI 工具目录（分号分隔） |
+| `SUBAGENT_STORE_PROMPTS` | `true` | 设为 `false` 后不再把新调度提示词写到任务记录的 `prompt` 字段；不清除历史、上下文、结果或宿主日志 |
+| `SUBAGENT_HISTORY_MODE` | `full` | `metadata` 锁定调度台仅元数据视图；只影响展示和面板导出，不改变 MCP 存储策略 |
+| `ANTIGRAVITY_CONVERSATION_ID` | *(空)* | 宿主未传会话元数据时的备用标识；只适用于按对话独立启动的进程，切勿跨窗口写死同一个值 |
 | `CODEX_EXE_PATH` | 自动探测 | 显式指定 `codex` 可执行文件路径 |
 | `CODEX_DEFAULT_WAIT_MS` | `15000` | MCP 工具默认等待毫秒数，超时返回 `jobId` 与 `waitCommand` 避免 RPC 超时 |
+| `CODEX_DEFAULT_IDLE_TIMEOUT_SEC` | `300` | 委派任务无活动超时，`0` 禁用空闲超时，不取消任务总时限 |
 | `CODEX_WARM_IDLE_MS` | `180000` | 常驻热启动 worker 空闲保活时间（ms） |
 | `STRATA_BASE_URL` | `http://127.0.0.1:8080` | 本地 Strata OpenAI 兼容服务地址 |
 | `SUBAGENT_LOCAL_MODEL` | `qwen4-35b-a3b-compact` | 本地推理模型 ID |
-| `STRATA_START_SCRIPT` | *(空)* | 本地 Strata 启动脚本路径（启用 `STRATA_AUTO_START=true` 时需要） |
-| `STRATA_AUTO_START` | `false` | 显式本地任务触发时是否自动拉起 `STRATA_START_SCRIPT` |
+| `STRATA_START_SCRIPT` | *(空)* | 本地启动脚本，当前自动/手动拉起依赖 Windows `cmd.exe`；其他系统可自行启动 HTTP 服务 |
+| `STRATA_AUTO_START` | `false` | 显式本地任务是否按需拉起服务；不阻止面板手动启动，探活和翻译不会拉起模型 |
+| `STRATA_START_TIMEOUT_MS` | `90000` | 启动等待预算，最小有效值 `5000` |
 | `STRATA_IDLE_STOP_MS` | `600000` | 托管拉起的本地服务空闲自动停止时间（ms，用于释放显存） |
 | `MAGPIE_GATEWAY_URL` | `http://127.0.0.1:3425` | 可选本地 OpenAI 兼容网关探活/翻译地址 |
 | `CODEX_SUBSCRIPTION_ALLOWED_PLANS` | `plus` | 允许走官方订阅通道的 ChatGPT 计划列表（逗号分隔） |
 | `CODEX_QUOTA_RESERVE_5H_PCT` | `10` | 5 小时额度安全保留水位（%） |
 | `CODEX_QUOTA_RESERVE_WEEKLY_PCT` | `5` | 周额度安全保留水位（%） |
+| `CODEX_QUOTA_ESTIMATE_SCALE` | `1.0` | 调整任务预估权重，不改变服务端额度 |
+| `CODEX_QUOTA_PREFLIGHT_MAX_AGE_MS` | `30000` | 派单前允许复用的额度缓存时长 |
 | `CODEX_PRICE_MULTIPLIER` | `0.15` | Relay 通道估算费用倍率 |
-| `SUBAGENT_VIZ_TOKEN` | 随机生成 | 独立启动 `sidecars/subagent_viz/server.mjs` 时的访问认证 Token |
+| `PORT` | `3789` | 独立预览监听 `127.0.0.1`；`0` 由系统分配端口 |
+| `SUBAGENT_VIZ_TOKEN` | 随机生成 | 独立预览页面使用的 API 请求校验值，不用于把调度台开放到公网 |
+
+MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT_DATA_DIR` → `PLUGIN_DATA` → `~/.gemini/antigravity/plugin_data/subagent-hub` 选择。宿主清单默认传 `--data-dir "${PLUGIN_DATA}"`。**独立启动时**，`npm run mcp` 不自动加载插件清单，`npm run viz` 则会用清单补齐未设置的环境变量。两端要查看同一批任务，需指向同一个数据目录。
+
+## 第一次使用
+
+先在反重力调用 `subagent_sessions`，参数为 `{}`。它只查询任务、会话和队列，不发起模型推理。需要核对云端额度时再调用 `subagent_quota`；它是预估，不是预订额度。
+
+下面是一次本地 `subagent_direct` 的**工具参数**。需要已经就绪的 Strata，或者已配置并开启按需启动。返回内容仍须与输入逐字段核对。
+
+```json
+{
+  "prompt": "只返回 JSON 对象，字段为 part 和 quantity。原文：part=AX-7。缺失字段填 null，不推断。",
+  "responseFormat": "json_object",
+  "reasoningEffort": "none",
+  "waitMs": 0
+}
+```
+
+如果返回 `status:"running"`，保存 `jobId`，按下方的等待流程取回结果。`json_object` 检查顶层是否为对象，不会自动判断 `quantity` 是否应该为 `null`。
+
+### 独立预览与排查
+
+在项目根目录执行 `npm run viz`，按终端输出的回环地址打开面板。`npm run mcp` 是 stdio 服务，需要 MCP 客户端，不是网页。需要诊断环境时可运行 `node scripts/subagent-mcp-server.mjs --doctor`；它会探测运行环境，不能代替真实模型验收。更多说明见[命令行与运维](skills/subagent-hub/references/cli-and-ops.md)。
 
 ---
 
@@ -130,7 +175,7 @@ git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\c
 - `subagent_delegate`：单任务沙箱子代理（`local` / `sol` / `terra` / `astra`）
 - `subagent_batch`：多任务并行与 `dependsOn` DAG 编排器
 - `subagent_wait`：单任务/多任务等待、结果认领、引导（`steer`）或取消（`cancel`）
-- `subagent_worktree_integrate`：Detached Git Worktree 冲突预检与原子合入
+- `subagent_worktree_integrate`：Detached Git Worktree 冲突预检与合入
 - `subagent_worktree_cleanup`：安全清理托管 worktree（默认阻止丢失未合入提交）
 - `subagent_review`：非交互式 Git Diff 审查
 - `subagent_quota`：Plus 额度、可选本地网关与 Strata 实时状态查询及预检估算
@@ -138,6 +183,56 @@ git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\c
 - `subagent_sessions`：查看活跃/历史任务、持久会话与本地队列状态
 - `subagent_list_models`：查询可用模型列表与简写映射
 - `subagent_open_monitor`：打开伴侣状态卡并链接至 `sidecar://subagent-hub/subagent_viz/`
+
+另有 4 个 App 专用工具：`subagent_app_telemetry`、`subagent_app_health`、`subagent_app_quota` 和 `subagent_app_control`。Sidecar 脱离 MCP 时可查看历史及预检冲突，但不会自行合入、清理工作树或启停 Strata。
+
+### 任务和会话标识
+
+| 标识 | 用在哪里 |
+| :--- | :--- |
+| `id` / `dependsOn` | 仅在一次批次内给步骤命名并声明依赖，名称为 1–64 个英文字母、数字、下划线或连字符 |
+| `jobId` | 某次任务的等待、引导、取消、轨迹、工件引用与工作树操作 |
+| `sessionKey` | 同一角色的多轮委派。`subagent_delegate` 支持 `run`、`compact`、`fork`、`close`；`fork` 另需 `targetSessionKey`。同一会话被占用时等上一轮结束 |
+| 直连 `sessionKey` | `subagent_direct` 的独立消息历史，不是 Codex 线程。最多 20 个会话、空闲期限 30 分钟；`resetSession:true` 在新请求前重置历史 |
+
+完整调度规则见 [Skill](skills/subagent-hub/SKILL.md)。仅当用户明确要求联系已有的桌面会话时，才使用[桌面线程排队说明](skills/subagent-hub/references/desktop-session-queue.md)；该流程不产生 Hub 的 `jobId`。
+
+## 有代码依赖的批次
+
+在已有首个提交的项目中调用 `subagent_batch`。把 `cwd` 替换为目标仓库的绝对路径；省略时使用 MCP 进程的工作目录，不一定是编辑器当前项目。以下示例针对本项目，会启动模型任务，在独立工作树中改文档、补用例，再合成两份改动运行测试，最后只读审查合成结果。
+
+```json
+{
+  "cwd": "C:/work/agy-subagent-hub",
+  "maxConcurrency": 2,
+  "waitMs": 0,
+  "tasks": [
+    {"id":"docs","sandbox":"workspace-write","worktree":true,"allowedPaths":["README.md"],"onViolation":"fail","prompt":"只在 README.md 补充本项目运行测试的常见问题。"},
+    {"id":"tests","sandbox":"workspace-write","worktree":true,"allowedPaths":["scripts/test-local-subagent.mjs"],"onViolation":"fail","prompt":"只在 scripts/test-local-subagent.mjs 增加本地流终止条件的边界测试。"},
+    {"id":"build","sandbox":"workspace-write","dependsOn":["docs","tests"],"dependencyMode":"snapshot","strictVerification":true,"prompt":"确认两个上游文件的更改均存在，不修改源码，单独执行 npm test 并报告结果。"},
+    {"id":"review","kind":"review","dependsOn":["build"],"dependencyMode":"review","prompt":"核对合成后的文件和测试覆盖，列出仍未验证的情况。"}
+  ]
+}
+```
+
+批次容纳 1–12 个任务，`maxConcurrency` 为 1–8，默认 3；`failFast` 默认 `false`，依赖失败时跳过下游，独立节点可继续。设为 `true` 会请求中止其余节点，不会撤销已执行的写入。`dependsOn` 填批内步骤 `id`；`upstreamJobIds` 填已完成任务的 `jobId`，二者不能混用标识。
+
+- `context` 仅把上游输出、路径清单、差异统计及验证信号复制到提示词，不会同步代码。显式与依赖上游合计最多 12 个，序列化工件总计不超过 512 KiB。缺失、失败、截断、无法验证的工件不满足依赖。`direct` 的 `length`、损坏数据帧和缺少终止证据均为失败。
+- `snapshot` 仅用于隔离写者。来自同仓、同一提交的工作树在新工作树中合成；上游指纹变化、暂存歧义或补丁冲突即停止。`review` 要求一个有效上游工作树；多个独立写者先合成再审查。有代码父节点时写者和审查分别默认使用这两种模式，其他情形默认 `context`。手工 `upstreamJobIds` 本身不指定工作目录。
+- 原生 Git 范围审查使用未提交改动、`base` 或 `commit`。有自定义提示词或上游时切到包含明确范围的只读执行，不把原生范围参数与提示词混传。`base` 与 `commit` 互斥。
+### 等待、认领与续读
+
+1. `waitMs` 控制本次调用等待多久（默认 15,000 毫秒，最大 150,000 毫秒）；`timeoutSec` 控制任务执行预算（委派默认 900 秒，直连与审查默认 300 秒）。等待结束不等于任务超时。排队时间还可能拉长批次总耗时。
+2. `waitCommand` 等待完成信号，并在需要时只读查询 SQLite。退出码 `0` 表示满足等待条件，**不表示执行成功**；`2` 表示等待超时。它不领取正文，也不取消任务。
+3. 调用 `subagent_wait` 传 `jobId` 或 `jobIds`（最多 16 个）。`mode:"any"` 等至少一个结束，`"all"` 在等待预算内等全部结束。检查每个结果及 `hasErrors`；下一次只传 `runningJobs` 中的 `jobId`。同步调用已经返回的结果也算已认领。
+4. 结果回包以 512 KiB 为预算，与上游工件的大小限制相互独立。批量项标记 `paged:true` 时，把 `readWith` 直接作为 `subagent_wait` 参数；若单任务已返回第一页，则从 `nextOffset` 继续。逐页拼接 `output` 至 `nextOffset:null` 后再解析。偏移量是 UTF-16 位置，不是字节数。
+5. `steer` 限一个支持引导的活动任务，需在持有该任务的 MCP 实例发起。停止后台任务需显式 `cancel:true`。`cancelling` 表示尚在收尾，不能据此判定已停止或写入已撤销。
+
+### 验收与合入
+
+- `worktree:true` 等价于 `worktreePolicy:"required"`，无 Git 或无 HEAD 时不会降级。明确传 `preferred` 才允许缺少 Git 基线时回到原目录；`off` 不申请新工作树。单写者未要求隔离时仍直接写入。严格范围策略和严格验证要求可审计的 Git 基线。范围检查是事后审计，不是文件系统权限沙箱。
+- `strictVerification:true` 要求有效成功测试证据且无越界；`preset:"tdd-hardening"` 另要求同一目录同一命令先失败后通过。普通模式仅提供信号。**任务完成不等于通过验收**，应独立核对测试内容、输出和提交范围。
+- 验收后只对 `build` 的 `jobId` 做 `mode:"check"`，再 `mode:"apply", cleanupAfter:false`，不要把各个父节点重复合入。检查 `applied`、`receiptSaved`、`cleanupStatus` 和主仓实际差异。已经 `applied:true` 时不要因后续失败而重放。`cherry-pick` 仅用于干净的提交型工作树及干净的目标，不能代替合成快照的 `apply`。暂存与未暂存重叠时先人工整理；空补丁、忽略文件、源变化等情况不自动清理。另行清理时 `force:true` 会丢弃未交付的内容，必须先明确确认。
 
 ---
 
@@ -147,21 +242,26 @@ git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\c
 npm test
 ```
 
-或分别运行两套单元测试：
+也可以用 `npm run test:hub`、`npm run test:local` 分开运行，或直接调用以下脚本：
 
 ```bash
 node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
+3.2.0 在 Windows / Node.js 24.14.1 的验收记录：Hub 48 项、Local 与 Sidecar 37 项，共 **85 项通过**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证；不等于反重力宿主、真实云端推理、账单或本地显存释放已经过验收。后续用例数以测试输出为准。
+
 ---
 
 ## 隐私与安全设计 / Privacy & Security
 
-- 本仓库**不包含**任何 API Key、认证文件、用户目录路径或运行态 SQLite 数据库。
-- 所有运行态状态（任务记录、会话历史、额度缓存、工件）均保存在 `--data-dir` 指定的隔离目录（默认 `~/.gemini/antigravity/plugin_data/subagent-hub`）中。
+- 不要把本机配置、认证信息、翻译缓存、导出文件或运行态数据库提交到仓库。`mcp_config.json` 是已跟踪文件，升级、提交与打包前需检查本机差异。
+- 协调数据存放在 `--data-dir`（默认 `~/.gemini/antigravity/plugin_data/subagent-hub`）。`hub-state.sqlite` 包含任务提示词（默认最多 16,000 个字符）、结果、工件、执行轨迹及持久会话。保留最近 50 条普通终态、活工作树关联记录及运行任务；超出条数的未领取结果至少保留 24 小时、已领取结果至少保留 35 分钟（自完成计）。工件与任务关联保留，另保留近期及最近 80 条工件。这不是定时销毁承诺。请妥善保管本地目录及备份。
+- Sidecar 独立保存翻译缓存与偏好。完整视图会从宿主记录及本机线程元数据回填；仅元数据视图不加载这些正文，仍可见路径、任务标识、状态及统计等。当前会话无匹配时保持为空，可显式查看全部历史。
+- 交互流每页 60 组，按需读取所选组的回复，瀑布图最多展示 24 项。**“导出范围”按当前对话或全部历史导出，不限于当前页、项目筛选或仅有改动的任务。** 分享前检查范围和正文。面板导出不是数据库备份。
+- `auto` 路由要求两个额度窗口的有效值，按订阅任务统一预占；自动回退不会永久固定新会话的路由。旧会话如只存实际模型，显式指定 `model:"sol",route:"auto"` 恢复意图。账户窗口变化不等于单任务消耗，缺失的线程用量不摊入每轮，展示金额为估算而非账单。
 - 对 `~/.codex/` 目录下的配置文件与状态文件仅做只读读取，从不直接修改用户本地 Codex 配置。
-- 标记为本地路由（`route: "local"`）的任务及片段在 Sidecar 翻译中会严格阻断云端回退，确保离线数据不外流。
+- 本地任务及含本地任务的会话不会回退到云翻译。但主动把本地结果经 `dependsOn` / `upstreamJobIds` 交给云端任务，会把文本送入该云模型的上下文。仅限本机处理的材料不要这样交接。
 
 ---
 

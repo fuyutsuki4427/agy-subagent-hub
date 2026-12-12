@@ -183,9 +183,10 @@ async function startSidecarMode() {
   app.api(
     '/api/overview',
     async (data = {}) => {
-      const conversationId = data?.conversationId ?? app.config?.conversationId ?? '';
+      const conversationId = data?.conversationId || app.config?.conversationId || '';
       const scope = data?.scope === 'current' ? 'current' : 'all';
-      const payload = collector.collect({ conversationId, scope });
+      const payload = collector.overview({ conversationId, scope, selectedFlowId: data?.selectedFlowId, revision: data?.revision,
+        full: data?.full, page: data?.page, project: data?.project, changedOnly: data?.changedOnly });
       payload.meta.uiVersion = UI_VERSION;
       return payload;
     },
@@ -202,7 +203,7 @@ async function startSidecarMode() {
   app.api(
     '/api/translate',
     async (data = {}) => {
-      const conversationId = data?.conversationId ?? app.config?.conversationId ?? '';
+      const conversationId = data?.conversationId || app.config?.conversationId || '';
       const scope = data?.scope === 'current' ? 'current' : 'all';
       if (data?.mode === 'snippets') {
         return collector.translateSnippets({ conversationId, scope, limit: Number(data?.limit) || 20 });
@@ -346,7 +347,13 @@ function startStandaloneMode() {
     if (url.pathname === '/api/overview' && req.method === 'POST') {
       try {
         const parsed = await readJsonBody(req);
-        const result = collector.collect({
+        const result = collector.overview({
+          full: parsed.full,
+          page: parsed.page,
+          project: parsed.project,
+          changedOnly: parsed.changedOnly,
+          revision: parsed.revision,
+          selectedFlowId: parsed.selectedFlowId,
           conversationId: parsed.conversationId || '',
           scope: parsed.scope === 'current' ? 'current' : 'all',
         });

@@ -5,12 +5,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 export const MAX_HISTORY_JOBS = 50;
-export const MAX_WORKTREE_HISTORY_JOBS = 50;
 export const MAX_TRACE_EVENTS = 200;
-const MAX_RESULT_JSON_BYTES = 512 * 1024;
+const RESULT_RETENTION_MS = 24 * 60 * 60_000;
 const COMPLETION_SIGNAL_TTL_MS = 35 * 60_000;
 const SIGNAL_SWEEP_INTERVAL_MS = 60_000;
-const STALE_LOCK_MS = 15_000;
 const UNREADABLE_LEASE_GRACE_MS = 3_000;
 const STALE_CONTROL_CLAIM_MS = 45_000;
 const LOCK_WAIT_TIMEOUT_MS = 5_000;
@@ -163,9 +161,6 @@ function staleLockSignature(lockPath) {
     const ageMs = Date.now() - Number(stat.mtimeMs);
     const raw = fs.readFileSync(lockPath, "utf8");
     const rec = parseLockRecord(raw);
-    if (ageMs > STALE_LOCK_MS) {
-      return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:aged`;
-    }
     if (!rec && ageMs > UNREADABLE_LEASE_GRACE_MS) {
       return `${stat.dev}:${stat.ino}:${stat.mtimeNs}:corrupt`;
     }
@@ -244,6 +239,16 @@ function sanitizePersistedJob(raw) {
   return {
     jobId: raw.jobId,
     batchId: typeof raw.batchId === "string" && raw.batchId ? raw.batchId : null,
+    stepId: typeof raw.stepId === "string" ? raw.stepId : null,
+    queuedAt: typeof raw.queuedAt === "string" ? raw.queuedAt : null,
+    deadlineAt: Number.isFinite(raw.deadlineAt) ? raw.deadlineAt : null,
+    timings: raw.timings ?? null,
+    phase: typeof raw.phase === "string" ? raw.phase : null,
+    strictVerification: raw.strictVerification === true,
+    outputSnapshot: typeof raw.outputSnapshot === "string" ? raw.outputSnapshot : null,
+    snapshotSources: Array.isArray(raw.snapshotSources) ? raw.snapshotSources.slice(0, 12) : [],
+    seedTree: typeof raw.seedTree === "string" ? raw.seedTree : null,
+    scopeSource: raw.scopeSource || (raw.conversationId ? "host" : "unknown"),
     kind: typeof raw.kind === "string" ? raw.kind : "delegate",
     status: typeof raw.status === "string" ? raw.status : "failed",
     ok: Boolean(raw.ok),
@@ -302,6 +307,9 @@ function sanitizePersistedSession(raw) {
     cwd: typeof raw.cwd === "string" ? raw.cwd : "",
     model: typeof raw.model === "string" && raw.model ? raw.model : null,
     route: typeof raw.route === "string" && raw.route ? raw.route : null,
+    requestedModel: typeof raw.requestedModel === "string" ? raw.requestedModel : null,
+    requestedRoute: typeof raw.requestedRoute === "string" ? raw.requestedRoute : null,
+    routeReason: typeof raw.routeReason === "string" ? raw.routeReason : null,
     sandbox: typeof raw.sandbox === "string" ? raw.sandbox : "read-only",
     lastUsedAt: typeof raw.lastUsedAt === "string" ? raw.lastUsedAt : new Date().toISOString(),
     used: typeof raw.used === "number" && Number.isFinite(raw.used) ? raw.used : null,
@@ -429,7 +437,7 @@ const UPSERT_JOB_SQL = `
     worktree_path = excluded.worktree_path,
     updated_at_ms = excluded.updated_at_ms,
     data_json = excluded.data_json,
-    result_json = COALESCE(excluded.result_json, jobs.result_json)
+    result_json = COALESCE(jobs.result_json, excluded.result_json)
 `;
 
 export function createStateStore({ dataDir }) {
@@ -608,13 +616,12 @@ export function createStateStore({ dataDir }) {
     const now = Date.now();
     if (!force && now - lastPruneAt < 15_000) return;
     lastPruneAt = now;
-    const rows = db.prepare("SELECT job_id, data_json FROM jobs ORDER BY updated_at_ms DESC").all();
+    const rows = db.prepare("SELECT job_id, data_json, result_claimed, result_json IS NOT NULL AS has_result FROM jobs ORDER BY updated_at_ms DESC").all();
     if (rows.length <= MAX_HISTORY_JOBS) return;
     const stmtDelete = db.prepare("DELETE FROM jobs WHERE job_id = ?");
     const stmtRecordPruned = db.prepare("INSERT OR REPLACE INTO pruned_jobs(job_id, pruned_at_ms) VALUES (?, ?)");
     const stmtUpsert = db.prepare(UPSERT_JOB_SQL);
     let terminalKept = 0;
-    let worktreeKept = 0;
     for (const row of rows) {
       let item;
       try {
@@ -651,14 +658,13 @@ export function createStateStore({ dataDir }) {
           item.jobId
         );
       }
-      if (hasLiveWorktree && worktreeKept < MAX_WORKTREE_HISTORY_JOBS) {
-        worktreeKept += 1;
-        continue;
-      }
+      if (hasLiveWorktree) continue;
       if (terminalKept < MAX_HISTORY_JOBS) {
         terminalKept += 1;
         continue;
       }
+      const age = now - (Date.parse(item.finishedAt || item.updatedAt) || 0);
+      if (row.has_result && age < (row.result_claimed ? COMPLETION_SIGNAL_TTL_MS : RESULT_RETENTION_MS)) continue;
       stmtDelete.run(item.jobId);
       stmtRecordPruned.run(item.jobId, now);
     }
@@ -672,11 +678,11 @@ export function createStateStore({ dataDir }) {
     const prunedIds = new Set();
     if (fs.existsSync(dbPath)) {
       withCoordinatorDb(dbPath, (db) => {
-        const rows = db.prepare("SELECT job_id, data_json FROM jobs ORDER BY updated_at_ms DESC").all();
+        const rows = db.prepare("SELECT job_id, data_json, result_json IS NOT NULL AND result_claimed = 0 AS unclaimed FROM jobs ORDER BY updated_at_ms DESC").all();
         for (const row of rows) {
           try {
             const clean = sanitizePersistedJob(JSON.parse(row.data_json));
-            if (clean) byId.set(clean.jobId, clean);
+            if (clean) byId.set(clean.jobId, { ...clean, unclaimed: Boolean(row.unclaimed) });
           } catch {}
         }
         for (const pRow of db.prepare("SELECT job_id FROM pruned_jobs").all()) {
@@ -728,23 +734,15 @@ export function createStateStore({ dataDir }) {
     return null;
   };
 
+  const wasPruned = (jobId) => fs.existsSync(dbPath) && withCoordinatorDb(dbPath, (db) =>
+    Boolean(db.prepare("SELECT 1 FROM pruned_jobs WHERE job_id = ?").get(jobId))
+  );
+
   const upsertJob = (jobRecord, { emitSignal = false, resultPayload = undefined } = {}) => {
     const clean = sanitizePersistedJob(jobRecord);
     if (!clean) return null;
     const ts = Date.parse(clean.updatedAt || clean.startedAt) || Date.now();
-    let encodedResult = null;
-    if (resultPayload !== undefined && resultPayload !== null) {
-      const candidate = JSON.stringify(resultPayload);
-      if (Buffer.byteLength(candidate, "utf8") <= MAX_RESULT_JSON_BYTES) {
-        encodedResult = candidate;
-      } else {
-        const text = String(resultPayload?.content?.[0]?.text ?? "").slice(0, 200_000);
-        encodedResult = JSON.stringify({
-          isError: Boolean(resultPayload?.isError),
-          content: [{ type: "text", text: `${text}\n... [persisted result truncated]` }],
-        });
-      }
-    }
+    const encodedResult = resultPayload == null ? null : JSON.stringify(resultPayload);
     withCoordinatorDb(dbPath, (db, tx) => {
       const stmtUpsert = db.prepare(UPSERT_JOB_SQL);
       const stmtClearPruned = db.prepare("DELETE FROM pruned_jobs WHERE job_id = ?");
@@ -767,23 +765,20 @@ export function createStateStore({ dataDir }) {
       });
     });
     if (emitSignal) {
-      writeCompletionSignal(clean);
+      try {
+        writeCompletionSignal(clean);
+      } catch (error) {
+        process.stderr.write(`[subagent-hub] result saved but completion signal for ${clean.jobId} failed: ${error.message}\n`);
+      }
     }
     return clean;
   };
 
   const saveJobResult = (jobId, resultPayload, { claimed = false } = {}) => {
     if (!isSafeArtifactId(jobId) || !resultPayload) return false;
-    let encoded = JSON.stringify(resultPayload);
-    if (Buffer.byteLength(encoded, "utf8") > MAX_RESULT_JSON_BYTES) {
-      const text = String(resultPayload?.content?.[0]?.text ?? "").slice(0, 200_000);
-      encoded = JSON.stringify({
-        isError: Boolean(resultPayload?.isError),
-        content: [{ type: "text", text: `${text}\n... [persisted result truncated]` }],
-      });
-    }
+    const encoded = JSON.stringify(resultPayload);
     withCoordinatorDb(dbPath, (db) => {
-      db.prepare("UPDATE jobs SET result_json = ?, result_claimed = ? WHERE job_id = ?").run(encoded, claimed ? 1 : 0, jobId);
+      db.prepare("UPDATE jobs SET result_json = COALESCE(result_json, ?), result_claimed = MAX(result_claimed, ?) WHERE job_id = ?").run(encoded, claimed ? 1 : 0, jobId);
     });
     return true;
   };
@@ -812,10 +807,16 @@ export function createStateStore({ dataDir }) {
           job,
           result,
           alreadyClaimed,
+          paged: row.result_claimed === 2,
         };
       })
     );
   };
+
+  const markPaged = (jobId) => withCoordinatorDb(dbPath, (db) => {
+    const saved = db.prepare("UPDATE jobs SET result_claimed = 2 WHERE job_id = ? AND result_claimed > 0 AND result_json IS NOT NULL").run(jobId);
+    if (!saved.changes) throw new Error(`Cannot page ${jobId}: result was not durably claimed`);
+  });
 
   const patchJobsByPredicate = (predicate, mutator) => {
     if (!fs.existsSync(dbPath)) return [];
@@ -943,20 +944,18 @@ export function createStateStore({ dataDir }) {
     let activeJobs = 0;
     let estimated5hPct = 0;
     let estimatedWeeklyPct = 0;
-    try {
-      withCoordinatorDb(dbPath, (db) => {
-        const rows = db
-          .prepare("SELECT owner_pid, owner_instance_id, data_json FROM jobs WHERE status = 'running' AND route = 'subscription'")
-          .all();
-        for (const row of rows) {
-          if (row.owner_pid && !isOwnerAlive(row.owner_pid, row.owner_instance_id)) continue;
-          const parsed = JSON.parse(row.data_json);
-          activeJobs += 1;
-          estimated5hPct += Number(parsed?.routeEstimate?.estimated5hPct || 0);
-          estimatedWeeklyPct += Number(parsed?.routeEstimate?.estimatedWeeklyPct || 0);
-        }
-      });
-    } catch {}
+    withCoordinatorDb(dbPath, (db) => {
+      const rows = db.prepare(`SELECT owner_pid, owner_instance_id,
+        json_extract(data_json, '$.routeEstimate.estimated5hPct') AS five_hour,
+        json_extract(data_json, '$.routeEstimate.estimatedWeeklyPct') AS weekly
+        FROM jobs WHERE status = 'running' AND route = 'subscription'`).all();
+      for (const row of rows) {
+        if (row.owner_pid && !isOwnerAlive(row.owner_pid, row.owner_instance_id)) continue;
+        activeJobs += 1;
+        estimated5hPct += Number(row.five_hour || 0);
+        estimatedWeeklyPct += Number(row.weekly || 0);
+      }
+    });
     return {
       activeJobs,
       estimated5hPct: Math.round(estimated5hPct * 10) / 10,
@@ -1095,15 +1094,18 @@ export function createStateStore({ dataDir }) {
       cwd: artifact.cwd ?? null,
       worktreePath: artifact.worktreePath ?? null,
       worktreeBase: artifact.worktreeBase ?? null,
-      diffStat: typeof artifact.diffStat === "string" ? artifact.diffStat.slice(0, 4_000) : "",
-      changedFiles: Array.isArray(artifact.changedFiles) ? artifact.changedFiles.slice(0, 80) : [],
-      finalMessage: typeof artifact.finalMessage === "string" ? artifact.finalMessage.slice(0, 24_000) : "",
+      diffStat: typeof artifact.diffStat === "string" ? artifact.diffStat : "",
+      changedFiles: Array.isArray(artifact.changedFiles) ? artifact.changedFiles : [],
+      finalMessage: typeof artifact.finalMessage === "string" ? artifact.finalMessage : "",
+      complete: artifact.complete !== false,
+      usableAsInput: artifact.usableAsInput !== false,
+      outputChars: String(artifact.finalMessage ?? "").length,
+      changedFilesTotal: artifact.changedFilesTotal ?? artifact.changedFiles?.length ?? 0,
       sha256:
         artifact.sha256 ||
         createHash("sha256")
-          .update(String(artifact.finalMessage ?? "") + "\0" + String(artifact.diffStat ?? ""), "utf8")
-          .digest("hex")
-          .slice(0, 12),
+          .update(String(artifact.finalMessage ?? "") + "\0" + String(artifact.diffStat ?? "") + "\0" + JSON.stringify(artifact.changedFiles ?? []), "utf8")
+          .digest("hex"),
       verificationSignal: artifact.verificationSignal ?? null,
       scopeViolationsTotal: Number(artifact.scopeViolationsTotal || 0),
       createdAt: new Date(now).toISOString(),
@@ -1117,8 +1119,8 @@ export function createStateStore({ dataDir }) {
           JSON.stringify(payload)
         );
         db.prepare(
-          "DELETE FROM job_artifacts WHERE job_id NOT IN (SELECT job_id FROM job_artifacts ORDER BY created_at_ms DESC LIMIT 80)"
-        ).run();
+          "DELETE FROM job_artifacts WHERE created_at_ms < ? AND job_id NOT IN (SELECT job_id FROM jobs) AND job_id NOT IN (SELECT job_id FROM job_artifacts ORDER BY created_at_ms DESC LIMIT 80)"
+        ).run(now - RESULT_RETENTION_MS);
       });
     });
     return payload;
@@ -1137,11 +1139,13 @@ export function createStateStore({ dataDir }) {
     }
   };
 
-  const loadJobArtifacts = () => {
+  const loadJobArtifacts = (jobIds) => {
     const map = new Map();
-    if (!fs.existsSync(dbPath)) return map;
+    if (!fs.existsSync(dbPath) || jobIds?.length === 0) return map;
     withCoordinatorDb(dbPath, (db) => {
-      const rows = db.prepare("SELECT job_id, data_json FROM job_artifacts ORDER BY created_at_ms DESC").all();
+      const rows = jobIds
+        ? db.prepare("SELECT job_id, data_json FROM job_artifacts WHERE job_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(jobIds))
+        : db.prepare("SELECT job_id, data_json FROM job_artifacts").all();
       for (const row of rows) {
         try {
           const parsed = JSON.parse(row.data_json);
@@ -1152,11 +1156,13 @@ export function createStateStore({ dataDir }) {
     return map;
   };
 
-  const loadJobResults = () => {
+  const loadJobResults = (jobIds) => {
     const map = new Map();
-    if (!fs.existsSync(dbPath)) return map;
+    if (!fs.existsSync(dbPath) || jobIds?.length === 0) return map;
     withCoordinatorDb(dbPath, (db) => {
-      const rows = db.prepare("SELECT job_id, result_json FROM jobs WHERE result_json IS NOT NULL").all();
+      const rows = jobIds
+        ? db.prepare("SELECT job_id, result_json FROM jobs WHERE result_json IS NOT NULL AND job_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(jobIds))
+        : db.prepare("SELECT job_id, result_json FROM jobs WHERE result_json IS NOT NULL").all();
       for (const row of rows) {
         try {
           const parsed = JSON.parse(row.result_json);
@@ -1168,7 +1174,7 @@ export function createStateStore({ dataDir }) {
   };
 
   // Worktree integration receipts (protects unintegrated detached commits against accidental cleanup)
-  const recordWorktreeIntegration = ({ worktreeKey, worktreePath, jobId = null, sessionKey = null, targetRepoRoot, mode, headCommit }) => {
+  const recordWorktreeIntegration = ({ worktreeKey, worktreePath, jobId = null, sessionKey = null, targetRepoRoot, mode, headCommit, snapshot = null }) => {
     if (!worktreeKey) return null;
     const integratedAt = new Date().toISOString();
     const payload = {
@@ -1179,6 +1185,7 @@ export function createStateStore({ dataDir }) {
       targetRepoRoot: targetRepoRoot ?? null,
       mode: mode ?? "apply",
       headCommit: headCommit ?? null,
+      snapshot,
       integratedAt,
     };
     withCoordinatorDb(dbPath, (db) => {
@@ -1401,7 +1408,25 @@ export function createStateStore({ dataDir }) {
   const tryAcquireSessionLock = (sessionScopeKey, meta = {}) =>
     tryAcquireRepoWriteLock(`session:${sessionScopeKey}`, meta);
 
-  const withRoutingLock = (fn) => withFileLock(path.join(repoLocksDir, "plus-routing.lock"), fn);
+  const withRoutingLock = async (fn, signal) => {
+    const lockPath = path.join(repoLocksDir, "plus-routing.lock");
+    fs.mkdirSync(repoLocksDir, { recursive: true });
+    const until = Date.now() + LOCK_WAIT_TIMEOUT_MS;
+    for (;;) {
+      signal?.throwIfAborted();
+      const descriptor = tryOpenLock(lockPath);
+      if (descriptor !== undefined) {
+        try {
+          return fn();
+        } finally {
+          releaseLock(lockPath, descriptor);
+        }
+      }
+      reclaimStaleLock(lockPath);
+      if (Date.now() >= until) throw new Error("subagent-hub: timed out acquiring lock plus-routing.lock");
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  };
 
   const isRepoWriteLocked = (repoKey) => {
     const lockPath = repoLockPathFor(repoKey);
@@ -1430,6 +1455,7 @@ export function createStateStore({ dataDir }) {
     tryAcquireRepoWriteLock,
     tryAcquireSessionLock,
     withRoutingLock,
+    wasPruned,
     isRepoWriteLocked,
     loadSessions,
     saveSessions,
@@ -1439,6 +1465,7 @@ export function createStateStore({ dataDir }) {
     upsertJob,
     saveJobResult,
     getPersistedJobResult,
+    markPaged,
     patchJobsByPredicate,
     recoverOrphanedJobs,
     writeCompletionSignal,

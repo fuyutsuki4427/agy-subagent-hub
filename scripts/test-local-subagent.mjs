@@ -17,6 +17,8 @@ import {
   ensureLocalModelCatalog,
   loadDirectContextFiles,
   normalizeLocalReasoningEffort,
+  probeStrataHealth,
+  resolveStrataConfig,
   resolveLocalReasoningBudgetTokens,
   runLocalDirectTurn,
   stopStrataServer,
@@ -36,6 +38,8 @@ import { buildUiHtml } from "../sidecars/subagent_viz/ui.mjs";
 import vm from "node:vm";
 import { createStateStore } from "./state-store.mjs";
 import { createQuotaCache } from "./quota-cache.mjs";
+import { probeLocalGateway } from "./codex-app-client.mjs";
+import { buildMonitorAppHtml } from "./mcp-app-ui.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -365,6 +369,7 @@ await test("direct SSE ignores non-object frames and rejects empty streams and i
     assert.match(empty.errors.join(" "), /empty stream/i);
 
     const truncated = await turn("text");
+    assert.equal(truncated.ok, false);
     assert.equal(truncated.truncated, true);
     assert.equal(truncated.finishReason, "length");
     assert.equal(truncated.finalMessage, "partial answer");
@@ -486,7 +491,7 @@ await test("stdio MCP returns parse errors, negotiates versions, and strictly va
     const negotiated = await mcp.call("initialize", { protocolVersion: "2099-01-01" });
     assert.deepEqual(negotiated.serverInfo, {
       name: "subagent-hub",
-      version: "3.1.0",
+      version: JSON.parse(fs.readFileSync(path.join(pluginRoot, "plugin.json"), "utf8")).version,
     });
     assert.equal(negotiated.protocolVersion, "2025-11-25");
     assert.equal((await mcp.call("initialize", { protocolVersion: "2024-11-05" })).protocolVersion, "2024-11-05");
@@ -917,16 +922,17 @@ await test("git-worktree & routing-policy: missing drive root falls back without
   // Astra + route='local' must throw fail-closed instead of routing Astra to local Qwen4
   assert.throws(
     () => decideTaskRoute({ model: "astra", route: "local" }),
-    /Astra .* restricted to my-codex relay/i
+    /Astra .* cannot use route="local"/i
   );
   assert.throws(
-    () => decideTaskRoute({ model: "my-provider/gpt-6.2-astra", route: "subscription" }),
-    /Astra .* restricted to my-codex relay/i
+    () => decideTaskRoute({ model: "my-provider/gpt-6.3-astra", route: "subscription" }),
+    /custom provider model .* cannot run on Plus subscription/i
   );
   assert.throws(
-    () => parseModelRequest("local/gpt-6.2-astra"),
-    /Astra .* restricted to my-codex relay/i
+    () => parseModelRequest("local/gpt-6.3-astra"),
+    /Astra .* cannot use a local\/strata provider prefix/i
   );
+  assert.equal(isLocalModel("local/gpt-6.3-astra"), false);
   assert.equal(isLocalModel("local/gpt-6.2-astra"), false);
 
   // Third-party custom provider containing 'qwen4-' must NOT be hijacked to local 127.0.0.1:8080
@@ -1130,7 +1136,9 @@ await test("subagent_viz: local-only data boundary blocks cloud fallback for loc
       MAGPIE_GATEWAY_URL: serverUrl,
     });
 
-    // translateJob on local flow fails closed when Strata is unreachable
+    assert.equal(collector.loadSettings().allowCloudTranslation, false);
+    assert.equal(collector.loadSettings().autoTranslate, false);
+    collector.saveSettings({ allowCloudTranslation: true });
     await assert.rejects(
       () => collector.translateJob({ jobId: "local-secret-1", scope: "all" }),
       (err) => err?.code === "LOCAL_ONLY_BOUNDARY"
@@ -1217,6 +1225,256 @@ await test("subagent_viz: loadPluginEnvDefaults merges mcp_config.json env witho
   assert.equal(merged.STRATA_START_SCRIPT, "/custom/start-server.cmd");
   assert.equal(merged.STRATA_BASE_URL, "http://127.0.0.1:9999");
   assert.equal(merged.IGNORED_PLACEHOLDER, undefined);
+}));
+
+await test("DAG waits survive promotion, failures stop dependencies, incomplete streams are unusable", () => withTempDir(async (dir) => {
+  const received = [];
+  await withHttpServer((req, res) => {
+    if (req.method === "GET") return res.end('{"status":"ok"}');
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      const prompt = JSON.parse(body).messages.at(-1).content;
+      received.push(prompt);
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      if (prompt === "first") return setTimeout(() => res.end(sse("parent")), 180);
+      if (prompt === "cut") return res.end(sse("partial", "length"));
+      if (prompt === "unknown-stop") return res.end(sse("partial", "server_overloaded"));
+      if (prompt === "eof") return res.end('data: {"choices":[{"delta":{"content":"prefix"}}]}\n\n');
+      if (prompt === "malformed") return res.end("data: {not-json}\n\n" + sse("suffix"));
+      res.end(sse("child"));
+    });
+  }, (url) => withMcpServer(dir, url, async (mcp) => {
+    const launch = (prompt, waitMs) => mcp.tool("subagent_batch", {
+      waitMs, tasks: [{ id: "A", kind: "direct", prompt }, { id: "B", kind: "direct", prompt: "follow", dependsOn: ["A"] }],
+    });
+    const jobs = (await launch("first", 0)).structuredContent.jobIds;
+    const result = await mcp.tool("subagent_wait", { jobId: jobs[1], waitMs: 2200 });
+    assert.match(result.content[0].text, /child/);
+    assert.match(received[1], /parent/);
+    const cut = await launch("cut", 2000);
+    assert.equal(cut.isError, true);
+    assert.equal(cut.structuredContent.failedCount, 2);
+    assert.equal(received.length, 3);
+    const invalid = await mcp.tool("subagent_direct", { prompt: "ignored", upstreamJobIds: [cut.structuredContent.jobIds[0]] });
+    assert.equal(invalid.isError, true);
+    for (const prompt of ["eof", "malformed", "unknown-stop"]) {
+      const reply = await mcp.tool("subagent_direct", { prompt });
+      assert.equal(reply.isError, true);
+    }
+    const cancelled = (await launch("first", 0)).structuredContent;
+    const stop = await mcp.tool("subagent_wait", { jobId: cancelled.jobIds[1], cancel: true });
+    assert.equal(JSON.parse(stop.content[0].text).status, "cancelled");
+    await mcp.tool("subagent_wait", { jobId: cancelled.jobIds[0], waitMs: 2000 });
+  }));
+}));
+
+await test("Large batch replies page complete Unicode results without resetting claims", () => withTempDir(async (dir) => {
+  const long = "中文🙂".repeat(54000);
+  await withHttpServer((req, res) => {
+    req.resume();
+    res.end(req.method === "GET" ? '{"status":"ok"}' : sse(long));
+  }, (url) => withMcpServer(dir, url, async (mcp) => {
+    const batch = await mcp.tool("subagent_batch", { tasks: [{ id: "big", kind: "direct", prompt: "big" }], waitMs: 4000 });
+    assert.ok(Buffer.byteLength(JSON.stringify(batch)) < 512 * 1024);
+    const entry = batch.structuredContent.tasks[0];
+    assert.equal(entry.paged, true);
+    let offset = 0;
+    let output = "";
+    while (offset !== null) {
+      const reply = await mcp.tool("subagent_wait", { jobId: entry.jobId, resultOffset: offset });
+      const page = JSON.parse(reply.content[0].text);
+      assert.equal(page.offset, offset);
+      assert.doesNotMatch(page.output, /\uFFFD/);
+      output += page.output;
+      offset = page.nextOffset;
+    }
+    assert.ok(output.endsWith(long));
+    assert.equal((await mcp.tool("subagent_wait", { jobId: entry.jobId })).isError, true);
+  }));
+}));
+
+await test("Strata health rejects HTML, manual start works with auto-start off and transient failure retains ownership", async () => {
+  await withHttpServer((request, response) => {
+    if (request.url === "/v1/models") response.writeHead(503);
+    response.end('{"status":"ok","loaded":false}');
+  }, async (baseUrl) => {
+    const gateway = await probeLocalGateway(baseUrl);
+    assert.equal(gateway.responding, true);
+    assert.equal(gateway.reachable, false);
+    const loading = await probeStrataHealth({ baseUrl });
+    assert.equal(loading.responding, true);
+    assert.equal(loading.available, false);
+  });
+  await withHttpServer((_req, res) => res.end("<html>loading</html>"), async (baseUrl) => {
+    assert.equal((await probeStrataHealth({ baseUrl })).available, false);
+  });
+  const config = { ...resolveStrataConfig({}), idleStopMs: 0 };
+  assert.equal(config.autoStart, false);
+  let starts = 0;
+  const manager = createStrataLifecycleManager({
+    config, probeFn: async () => ({ available: false }),
+    startFn: async () => ({ available: true, started: Boolean(++starts), pid: process.pid }),
+    stopFn: async () => ({ ok: true, stopped: true }),
+  });
+  await assert.rejects(manager.ensureReady(), /disabled/);
+  assert.equal((await manager.ensureReady({ manual: true })).available, true);
+  await manager.reconcile();
+  assert.equal(manager.getStatus().managed, true);
+  assert.equal(starts, 1);
+  await manager.shutdown();
+});
+
+await test("Sidecar translation holds the Strata slot for the entire request", () => withTempDir(async (dir) => {
+  const store = createStateStore({ dataDir: dir });
+  const translator = createTranslator({
+    probeLocalStrata: () => ({ available: true }),
+    acquireLocalLease: () => store.tryAcquireRepoWriteLock("strata:slot"),
+    fetchImpl: async () => {
+      assert.equal(store.tryAcquireRepoWriteLock("strata:slot").acquired, false);
+      return Response.json({ choices: [{ message: { content: '["翻译完成"]' } }] });
+    },
+  });
+  const result = await translator.translateTexts(["Translate this sentence into Chinese."], { allowCloudFallback: false });
+  assert.equal(result.translatedCount, 1);
+  assert.equal(store.isRepoWriteLocked("strata:slot"), false);
+}));
+
+await test("Sidecar keeps empty conversations empty, summarizes parallel failures and avoids repeat bodies", () => withTempDir((dir) => {
+  const store = createStateStore({ dataDir: dir });
+  const stamp = (seconds) => new Date(1_700_000_000_000 + seconds * 1000).toISOString();
+  for (const [jobId, start, end, ok] of [["one", 0, 9, false], ["two", 1, 4, true]]) {
+    store.upsertJob({
+      jobId, status: ok ? "completed" : "failed", ok, model: "sol", route: "subscription", conversationId: "demo",
+      batchId: "dual", startedAt: stamp(start), finishedAt: stamp(end), updatedAt: stamp(end), durationMs: (end - start) * 1000,
+      quotaUsage: { measured: true, used5hPct: 1, usedWeeklyPct: 1 }, prompt: "synthetic task",
+    });
+  }
+  const collector = createCodexVizCollector({
+    SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
+  });
+  assert.equal(collector.collect({ scope: "current", conversationId: "missing" }).summary.totalJobs, 0);
+  const snapshot = collector.overview();
+  const flow = snapshot.threads[0];
+  assert.equal(flow.status, "partial_failure");
+  assert.equal(flow.ok, false);
+  assert.equal(flow.durationMs, 9000);
+  assert.equal(flow.computeMs, 12000);
+  assert.equal(flow.quotaUsage, null);
+  assert.equal(collector.overview({ revision: snapshot.meta.revision }).unchanged, true);
+  collector.saveSettings({ metadataOnly: true });
+  assert.equal(collector.collect().threads[0].prompt, null);
+}));
+
+await test("Sidecar projects isolate translation preferences, selections load details, exports include all jobs", () => withTempDir((dir) => {
+  const store = createStateStore({ dataDir: dir });
+  for (let index = 0; index < 27; index++) {
+    store.upsertJob({
+      jobId: `flow-${index}`, status: "completed", ok: true, prompt: `message-${index}`,
+      model: "sol", route: "subscription", cwd: path.join(dir, `project-${index % 2}`),
+      conversationId: `conversation-${index}`, startedAt: new Date(Date.now() - index * 1000).toISOString(),
+    });
+  }
+  const collector = createCodexVizCollector({
+    SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
+  });
+  const initial = collector.overview();
+  assert.equal(initial.jobs.length, 24);
+  assert.equal(initial.summary.totalJobs, 27);
+  const selected = initial.threads.find((flow) => flow.summaryOnly);
+  assert.ok(selected.projectKey);
+  const next = collector.overview({ revision: initial.meta.revision, selectedFlowId: selected.id });
+  assert.ok(next.threads.find((flow) => flow.id === selected.id).turns.length);
+  collector.saveSettings({ projectKey: selected.projectKey, autoTranslate: true, allowCloudTranslation: true });
+  const full = collector.overview({ full: true });
+  assert.equal(full.jobs.length, 27);
+  for (const flow of full.threads) {
+    assert.equal(flow.autoTranslate, flow.projectKey === selected.projectKey);
+    assert.equal(flow.allowCloudTranslation, flow.projectKey === selected.projectKey);
+    assert.ok(flow.turns.length);
+  }
+  collector.saveSettings({ metadataOnly: true });
+  const masked = collector.overview({ full: true });
+  assert.doesNotMatch(JSON.stringify(masked), /message-\d+/);
+  assert.ok(masked.threads.every((flow) => !flow.interactions.length));
+}));
+
+await test("Sidecar runtime reselects filtered details and ties mutation buttons to one job", () => withTempDir(async (dir) => {
+  const store = createStateStore({ dataDir: dir });
+  for (const [jobId, project, status] of [["live", "first", "running"], ["writer", "first", "failed"], ["other", "second", "completed"]]) {
+    store.upsertJob({
+      jobId, cwd: path.join(dir, project), model: "sol", route: "subscription", ownerPid: process.pid,
+      conversationId: project, status, ok: status === "completed", startedAt: new Date().toISOString(),
+      prompt: `detail for ${jobId}`, worktreePath: jobId === "writer" ? path.join(dir, "tree") : null,
+      worktreeBase: "fedcba987654321", changedFiles: jobId === "writer" ? [{ path: "app.txt", status: "M" }] : [],
+    });
+  }
+  const collector = createCodexVizCollector({
+    SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
+  });
+  const elements = new Map();
+  const element = (id) => {
+    if (!elements.has(id)) elements.set(id, {
+      id, classList: { toggle() {} }, querySelector: () => null, querySelectorAll: () => [],
+      addEventListener(type, callback) { this[type] = callback; },
+    });
+    return elements.get(id);
+  };
+  const requests = [];
+  const context = {
+    URLSearchParams, setTimeout, clearTimeout, setInterval() {},
+    window: { location: { search: "" }, scrollY: 0 },
+    document: { getElementById: element, querySelectorAll: () => [], addEventListener() {} },
+    fetch: async (url, { body }) => {
+      requests.push(url);
+      return { ok: true, json: async () => url === "/api/overview" ? collector.overview(JSON.parse(body)) : {} };
+    },
+  };
+  const script = (html) => html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  new vm.Script(script(buildMonitorAppHtml()));
+  vm.runInNewContext(script(buildUiHtml()), context);
+  await new Promise(setImmediate);
+  assert.match(element("main").innerHTML, /data-cancel-job="live"/);
+  assert.doesNotMatch(element("main").innerHTML, /data-integrate-wt-apply=/);
+  element("job-target").change({ target: { value: "writer" } });
+  assert.match(element("main").innerHTML, /data-integrate-wt-apply="writer"/);
+  assert.doesNotMatch(element("main").innerHTML, /data-cancel-job=/);
+  assert.match(element("main").innerHTML, /fedcba9876/);
+  element("project-filter-select").value = "second";
+  element("project-filter-select").change();
+  await new Promise(setImmediate);
+  assert.match(element("main").innerHTML, /任务详情 · other/);
+  assert.doesNotMatch(element("main").innerHTML, /data-integrate-wt-apply=/);
+  element("changed-only-toggle").click();
+  await new Promise(setImmediate);
+  assert.match(element("main").innerHTML, /清除筛选/);
+  assert.ok(requests.every((url) => ["/api/avatars", "/api/overview"].includes(url)));
+}));
+
+await test("Sidecar pages across projects and lazily backfills replies on selection", () => withTempDir((dir) => {
+  const records = Array.from({ length: 65 }, (_, index) => ({
+    jobId: `dispatch-${index}`, conversationId: `group-${index}`, status: "completed", ok: true,
+    model: "sol", cwd: path.join(dir, index === 64 ? "other" : "first"),
+    startedAt: new Date(1_700_000_000_000 - index * 1000).toISOString(),
+    updatedAt: new Date(1_700_000_000_500 - index * 1000).toISOString(),
+  }));
+  fs.writeFileSync(path.join(dir, "jobs.json"), JSON.stringify(records));
+  const store = createStateStore({ dataDir: dir });
+  store.saveJobArtifact({ jobId: "dispatch-64", finalMessage: "last-page-answer" });
+  const collector = createCodexVizCollector({
+    SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
+  });
+  const first = collector.overview();
+  assert.equal(first.threads.length, 60);
+  assert.equal(first.pageInfo.pages, 2);
+  const next = collector.overview({ revision: first.meta.revision, page: 1 });
+  assert.equal(next.threads.length, 5);
+  assert.doesNotMatch(JSON.stringify(next), /last-page-answer/);
+  const detail = collector.overview({ revision: next.meta.revision, page: 1, selectedFlowId: "conv:group-64" });
+  assert.match(JSON.stringify(detail.threads.at(-1).interactions), /last-page-answer/);
+  const filtered = collector.overview({ revision: detail.meta.revision, project: "other" });
+  assert.equal(filtered.pageInfo.matches, 1);
+  assert.equal(filtered.threads[0].jobId, "dispatch-64");
 }));
 
 assert.ok(passed, `No tests matched ${JSON.stringify(testFilter)}`);

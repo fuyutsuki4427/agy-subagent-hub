@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -19,9 +20,12 @@ import { assertUsableCwd, normalizeCwdKey } from "./local-path-guard.mjs";
 import { probeStrataHealth, resolveStrataConfig } from "./local-strata.mjs";
 import {
   ASTRA_RELAY_MODEL,
+  ASTRA_SUBSCRIPTION_MODEL,
+  DEFAULT_AUDIT_MODEL,
+  DEFAULT_AUDIT_REASONING_EFFORT,
+  DEFAULT_AUDIT_RELAY_MODEL,
   DEFAULT_RELAY_MODEL,
   DEFAULT_SUBSCRIPTION_MODEL,
-  enforceAstraRelayOnly,
   inferChannelFromModelId,
   resolveRoutingConfig,
 } from "./routing-policy.mjs";
@@ -34,6 +38,8 @@ import {
 } from "./subprocess-utils.mjs";
 
 export const ALLOWED_SANDBOXES = new Set(["read-only", "workspace-write"]);
+import { HUB_VERSION } from "./version.mjs";
+
 export const DEFAULT_WARM_IDLE_MS = 180_000;
 const SESSION_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -315,6 +321,9 @@ export function createSessionRegistry({ initialRecords = [], onChange } = {}) {
       cwd: typeof raw.cwd === "string" ? raw.cwd : "",
       model: raw.model ?? DEFAULT_MODEL,
       route: raw.route ?? inferChannelFromModelId(raw.model ?? DEFAULT_MODEL),
+      requestedModel: raw.requestedModel ?? null,
+      requestedRoute: raw.requestedRoute ?? null,
+      routeReason: raw.routeReason ?? null,
       sandbox: raw.sandbox ?? "read-only",
       lastUsedAt: raw.lastUsedAt ?? new Date().toISOString(),
       used: raw.used ?? null,
@@ -672,7 +681,7 @@ export async function startAppServerTurn({
 
   const canonicalCwd = assertUsableCwd(cwd, "cwd");
   const cwdKey = normalizeCwdKey(canonicalCwd);
-  const resolvedModel = enforceAstraRelayOnly(normalizeModel(model));
+  const resolvedModel = normalizeModel(model);
   const resolvedEffort = normalizeReasoningEffort(reasoningEffort);
   const resolvedSummary = providerChannel === "local" ? "none" : resolveReasoningSummary();
   const isResume = Boolean(resumeThreadId);
@@ -987,7 +996,7 @@ export async function startCompactTurn({
   const startedAt = Date.now();
   const deadline = resolveCodexDeadline(deadlineAt, timeoutMs, startedAt);
   const canonicalCwd = assertUsableCwd(cwd, "cwd");
-  const resolvedModel = enforceAstraRelayOnly(normalizeModel(model));
+  const resolvedModel = normalizeModel(model);
   const resolvedEffort = normalizeReasoningEffort(reasoningEffort);
   const codexExe = customArgv ? customArgv[0] : resolveCodexExecutable();
   const argv = buildAppServerArgv(codexExe, { customArgv });
@@ -1133,7 +1142,7 @@ export async function forkAppServerThread({
 }) {
   const rpcOptions = { signal, deadlineAt: resolveCodexDeadline(deadlineAt, timeoutMs) };
   const canonicalCwd = assertUsableCwd(cwd, "cwd");
-  const resolvedModel = enforceAstraRelayOnly(normalizeModel(model));
+  const resolvedModel = normalizeModel(model);
   const resolvedEffort = normalizeReasoningEffort(reasoningEffort);
   const codexExe = customArgv ? customArgv[0] : resolveCodexExecutable();
   const argv = buildAppServerArgv(codexExe, { customArgv });
@@ -1254,12 +1263,12 @@ const MAGPIE_SHORTHANDS = Object.freeze([
   },
   {
     alias: "astra",
-    model: ASTRA_RELAY_MODEL,
-    officialModel: null,
+    model: ASTRA_SUBSCRIPTION_MODEL,
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
     relayModel: ASTRA_RELAY_MODEL,
-    relayOnly: true,
-    role: "final_fallback_relay_only",
-    note: "Escalation fallback — STRICTLY my-codex relay only (never Plus subscription)",
+    relayOnly: false,
+    role: "audit_and_escalation",
+    note: "Dedicated audit default (subagent_review / preset='audit-strict', default effort='medium') & escalation: Plus subscription first (gpt-6.3-astra), auto-fallback to my-codex/gpt-6.3-astra",
   },
   {
     alias: "luna",
@@ -1349,14 +1358,16 @@ export function probeLocalGateway(gatewayUrl = process.env.MAGPIE_GATEWAY_URL ||
       return;
     }
     const safeOrigin = parsedUrl.origin;
-    if (!["127.0.0.1", "localhost", "::1"].includes(parsedUrl.hostname)) {
+    const hostname = parsedUrl.hostname.replace(/^\[|\]$/g, "");
+    if (!["127.0.0.1", "localhost", "::1"].includes(hostname) || !["https:", "http:"].includes(parsedUrl.protocol)) {
       resolve({ url: safeOrigin, reachable: null, latencyMs: null, note: "Skipped non-loopback probe" });
       return;
     }
     const t0 = Date.now();
-    const req = http.request(
+    const transport = parsedUrl.protocol === "https:" ? https : http;
+    const req = transport.request(
       {
-        hostname: parsedUrl.hostname,
+        hostname,
         port: parsedUrl.port || (parsedUrl.protocol === "https:" ? 443 : 80),
         path: "/v1/models",
         method: "GET",
@@ -1366,7 +1377,8 @@ export function probeLocalGateway(gatewayUrl = process.env.MAGPIE_GATEWAY_URL ||
         res.resume();
         resolve({
           url: safeOrigin,
-          reachable: true,
+          reachable: Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 300),
+          responding: true,
           statusCode: res.statusCode ?? null,
           latencyMs: Math.max(1, Date.now() - t0),
         });
@@ -1379,6 +1391,7 @@ export function probeLocalGateway(gatewayUrl = process.env.MAGPIE_GATEWAY_URL ||
       resolve({
         url: safeOrigin,
         reachable: false,
+        responding: false,
         latencyMs: Math.max(1, Date.now() - t0),
         error: err?.code || err?.message || "unreachable",
       });
@@ -1389,7 +1402,9 @@ export function probeLocalGateway(gatewayUrl = process.env.MAGPIE_GATEWAY_URL ||
 
 function formatRateLimitWindow(win) {
   if (!win || typeof win !== "object") return null;
-  const used = Math.max(0, Math.min(100, Math.round(Number(win.usedPercent ?? win.used_percent ?? 0) || 0)));
+  const raw = win.usedPercent ?? win.used_percent;
+  if ((typeof raw !== "number" && typeof raw !== "string") || String(raw).trim() === "" || !Number.isFinite(Number(raw))) return null;
+  const used = Math.max(0, Math.min(100, Number(raw)));
   return {
     usedPercent: used,
     remainingPercent: Math.max(0, Math.min(100, 100 - used)),
@@ -1541,6 +1556,9 @@ export async function probeAppServer({
       pluginDefaultModel: DEFAULT_MODEL,
       pluginDefaultFallbackModel: DEFAULT_RELAY_MODEL,
       pluginDefaultReasoningEffort: DEFAULT_REASONING_EFFORT,
+      pluginDefaultAuditModel: DEFAULT_AUDIT_MODEL,
+      pluginDefaultAuditFallbackModel: DEFAULT_AUDIT_RELAY_MODEL,
+      pluginDefaultAuditReasoningEffort: DEFAULT_AUDIT_REASONING_EFFORT,
       routingPolicy: resolveRoutingConfig(),
       shorthands: MAGPIE_SHORTHANDS,
       models,
@@ -1593,7 +1611,7 @@ export async function readAppServerRateLimits(options = {}) {
 export async function runDoctor({
   dataDir,
   pluginRoot,
-  serverVersion = "3.1.0",
+  serverVersion = HUB_VERSION,
   customArgv,
   spawnFn = spawnSubprocess,
   requestTimeoutMs = 15_000,
@@ -1705,6 +1723,9 @@ export async function runDoctor({
     pluginDefaultModel: DEFAULT_MODEL,
     pluginDefaultFallbackModel: DEFAULT_RELAY_MODEL,
     pluginDefaultReasoningEffort: DEFAULT_REASONING_EFFORT,
+    pluginDefaultAuditModel: DEFAULT_AUDIT_MODEL,
+    pluginDefaultAuditFallbackModel: DEFAULT_AUDIT_RELAY_MODEL,
+    pluginDefaultAuditReasoningEffort: DEFAULT_AUDIT_REASONING_EFFORT,
     routingPolicy: resolveRoutingConfig(),
     modelCount: probe?.models?.length ?? 0,
     shorthands: MAGPIE_SHORTHANDS,

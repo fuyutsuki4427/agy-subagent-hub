@@ -17,6 +17,7 @@ import {
   ALLOWED_REASONING_EFFORTS,
   normalizeModel,
   normalizeReasoningEffort,
+  planReview,
 } from "./codex-runner.mjs";
 import {
   captureGitSnapshot,
@@ -35,12 +36,15 @@ import {
 import { createQuotaCache } from "./quota-cache.mjs";
 import {
   ASTRA_RELAY_MODEL,
+  ASTRA_SUBSCRIPTION_MODEL,
+  DEFAULT_AUDIT_MODEL,
+  DEFAULT_AUDIT_REASONING_EFFORT,
   DEFAULT_RELAY_MODEL,
   DEFAULT_SUBSCRIPTION_MODEL,
   decideTaskRoute,
-  enforceAstraRelayOnly,
   estimateTaskQuotaCost,
   isAstraModel,
+  isAuditTask,
   resolveRoutingConfig,
 } from "./routing-policy.mjs";
 import { createStateStore } from "./state-store.mjs";
@@ -113,11 +117,11 @@ if (process.argv.includes("--mock-app-server")) {
               isDefault: true,
             },
             {
-              id: "my-codex/gpt-6.2-astra",
-              displayName: "GPT-6.2 Astra",
-              description: "Mock escalation fallback",
-              defaultReasoningEffort: "xhigh",
-              supportedReasoningEfforts: [{ effort: "high" }, { effort: "xhigh" }, { effort: "ultra" }],
+              id: "my-codex/gpt-6.3-astra",
+              displayName: "GPT-6.3 Astra",
+              description: "Mock audit & escalation model",
+              defaultReasoningEffort: "medium",
+              supportedReasoningEfforts: [{ effort: "medium" }, { effort: "high" }, { effort: "xhigh" }, { effort: "ultra" }],
               isDefault: false,
             },
           ],
@@ -469,7 +473,34 @@ if (process.argv.includes("--mock-app-server")) {
             },
           },
         });
+        if (textInput.endsWith("[SNAPSHOT_PRODUCER]")) fs.writeFileSync(path.join(t.cwd, "snapshot-only.txt"), "parent");
+        if (textInput.endsWith("[SNAPSHOT_OTHER]")) fs.writeFileSync(path.join(t.cwd, "second-only.txt"), "other");
+        if (textInput.endsWith("[SNAPSHOT_CONSUMER]")) {
+          const fromParents = ["snapshot-only.txt", "second-only.txt"].map((filename) =>
+            fs.readFileSync(path.join(t.cwd, filename), "utf8")).join("+");
+          fs.writeFileSync(path.join(t.cwd, "derived.txt"), fromParents);
+        }
+        if (textInput.endsWith("[DIAMOND_ROOT]")) fs.writeFileSync(path.join(t.cwd, "diamond-root.txt"), "A");
+        if (textInput.endsWith("[DIAMOND_LEFT]")) {
+          const rootVal = fs.readFileSync(path.join(t.cwd, "diamond-root.txt"), "utf8");
+          fs.writeFileSync(path.join(t.cwd, "diamond-left.txt"), `${rootVal}-B`);
+        }
+        if (textInput.endsWith("[DIAMOND_RIGHT]")) {
+          const rootVal = fs.readFileSync(path.join(t.cwd, "diamond-root.txt"), "utf8");
+          fs.writeFileSync(path.join(t.cwd, "diamond-right.txt"), `${rootVal}-C`);
+        }
+        if (textInput.endsWith("[DIAMOND_JOIN]")) {
+          const joined = ["diamond-root.txt", "diamond-left.txt", "diamond-right.txt"]
+            .map((filename) => fs.readFileSync(path.join(t.cwd, filename), "utf8"))
+            .join("|");
+          fs.writeFileSync(path.join(t.cwd, "diamond-join.txt"), joined);
+        }
         const reply = JSON.stringify({
+          reviewedFile: textInput.endsWith("[SNAPSHOT_REVIEW]")
+            ? fs.readFileSync(path.join(t.cwd, "derived.txt"), "utf8")
+            : textInput.endsWith("[DIAMOND_JOIN]")
+              ? fs.readFileSync(path.join(t.cwd, "diamond-join.txt"), "utf8")
+              : null,
           echo: textInput,
           steered: steeredText,
           images: imageCount,
@@ -1208,16 +1239,29 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(normalizeModel("luna", { targetRoute: "relay" }), "my-codex/gpt-6-luna");
     assert.equal(normalizeModel("terra"), "gpt-6.1-terra");
     assert.equal(normalizeModel("terra", { targetRoute: "relay" }), "my-codex/gpt-6.1-terra");
-    // Hard rule: Astra ALWAYS routes to my-codex relay even when targetRoute is subscription
-    assert.equal(normalizeModel("astra"), "my-codex/gpt-6.2-astra");
-    assert.equal(normalizeModel("gpt-6.2-astra"), "my-codex/gpt-6.2-astra");
-    assert.equal(normalizeModel("codex/gpt-6.2-astra"), "my-codex/gpt-6.2-astra");
-    assert.equal(normalizeModel("astra", { targetRoute: "subscription" }), "my-codex/gpt-6.2-astra");
+    // Astra is a dual-route 6.3-astra family (Plus subscription first, my-codex relay fallback); legacy 6.2/6 aliases upgrade to 6.3-astra
+    assert.equal(normalizeModel("astra"), "gpt-6.3-astra");
+    assert.equal(normalizeModel("gpt-6.3-astra"), "gpt-6.3-astra");
+    assert.equal(normalizeModel("gpt-6.2-astra"), "gpt-6.3-astra");
+    assert.equal(normalizeModel("codex/gpt-6.3-astra"), "gpt-6.3-astra");
+    assert.equal(normalizeModel("codex/gpt-6.2-astra"), "gpt-6.3-astra");
+    assert.equal(normalizeModel("astra", { targetRoute: "subscription" }), "gpt-6.3-astra");
+    assert.equal(normalizeModel("astra", { targetRoute: "relay" }), "my-codex/gpt-6.3-astra");
+    assert.equal(normalizeModel("my-codex/gpt-6.3-astra"), "my-codex/gpt-6.3-astra");
+    assert.equal(normalizeModel("my-codex/gpt-6.3-astra", { targetRoute: "subscription" }), "gpt-6.3-astra");
+    assert.equal(normalizeModel("my-codex/gpt-6.2-astra"), "my-codex/gpt-6.3-astra");
     assert.equal(normalizeModel("my-codex/gpt-6.2-sol"), "my-codex/gpt-6.2-sol");
     assert.equal(normalizeModel("my-codex/gpt-6.2-sol", { targetRoute: "subscription" }), "gpt-6.2-sol");
     assert.equal(normalizeModel("my-codex/gpt-6.2-sol", { targetRoute: "relay" }), "my-codex/gpt-6.2-sol");
     assert.equal(normalizeModel("custom/foo"), "custom/foo");
     assert.throws(() => normalizeModel("bad\nmodel"));
+
+    assert.equal(DEFAULT_AUDIT_MODEL, "gpt-6.3-astra");
+    assert.equal(DEFAULT_AUDIT_REASONING_EFFORT, "medium");
+    assert.equal(isAuditTask({ kind: "review" }), true);
+    assert.equal(isAuditTask({ kind: "delegate", preset: "audit-strict" }), true);
+    assert.equal(isAuditTask({ kind: "delegate", preset: "default" }), false);
+    assert.equal(normalizeReasoningEffort(undefined, DEFAULT_AUDIT_REASONING_EFFORT), "medium");
 
     for (const effort of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
       assert.equal(ALLOWED_REASONING_EFFORTS.has(effort), true);
@@ -1226,20 +1270,18 @@ if (process.argv.includes("--mock-app-server")) {
     assert.throws(() => normalizeReasoningEffort("bogus"));
   });
 
-  await test("v2.4 Routing Policy: Plus-first, 5h/weekly estimation, in-flight reservation, non-Plus relay-only, Astra hard block & cache downgrade", async () => {
+  await test("v2.4 Routing Policy: Plus-first, 5h/weekly estimation, in-flight reservation, non-Plus relay-only, 6.3-Astra dual-route & cache downgrade", async () => {
     const cfg = resolveRoutingConfig({
       CODEX_QUOTA_RESERVE_5H_PCT: "10",
       CODEX_QUOTA_RESERVE_WEEKLY_PCT: "5",
       CODEX_QUOTA_ESTIMATE_SCALE: "1.0",
     });
 
-    // 1. Astra hard enforcement
+    // 1. Astra dual-route (6.3-astra Plus-first + my-codex relay fallback, legacy 6.2/6 aliases upgraded)
     assert.equal(isAstraModel("astra"), true);
+    assert.equal(isAstraModel("gpt-6.3-astra"), true);
     assert.equal(isAstraModel("gpt-6.2-astra"), true);
     assert.equal(isAstraModel("codex/gpt-6-astra"), true);
-    assert.equal(enforceAstraRelayOnly("gpt-6.2-astra"), ASTRA_RELAY_MODEL);
-    assert.equal(enforceAstraRelayOnly("codex/gpt-6-astra"), ASTRA_RELAY_MODEL);
-    assert.equal(enforceAstraRelayOnly("gpt-6.2-sol"), "gpt-6.2-sol");
 
     const plusHealthyQuota = {
       available: true,
@@ -1251,14 +1293,38 @@ if (process.argv.includes("--mock-app-server")) {
       secondary: { usedPercent: 10, remainingPercent: 90, windowMinutes: 10080 },
     };
 
-    const astraAuto = decideTaskRoute({ model: "gpt-6.2-astra", quota: plusHealthyQuota, config: cfg });
-    assert.equal(astraAuto.channel, "relay");
-    assert.equal(astraAuto.model, ASTRA_RELAY_MODEL);
-    assert.equal(astraAuto.reason, "astra_relay_only");
-    assert.throws(
-      () => decideTaskRoute({ model: "astra", route: "subscription", quota: plusHealthyQuota, config: cfg }),
-      /restricted to my-codex relay/
-    );
+    const astraAuto = decideTaskRoute({ model: "gpt-6.2-astra", reasoningEffort: "medium", quota: plusHealthyQuota, config: cfg });
+    assert.equal(astraAuto.channel, "subscription");
+    assert.equal(astraAuto.model, ASTRA_SUBSCRIPTION_MODEL);
+    assert.equal(astraAuto.fallbackRelayModel, ASTRA_RELAY_MODEL);
+    assert.equal(astraAuto.reason, "plus_subscription_sufficient");
+    assert.equal(astraAuto.sufficientForSubscription, true);
+    assert.ok(astraAuto.estimate && astraAuto.estimate.estimated5hPct > 0);
+
+    const astraExplicitSub = decideTaskRoute({ model: "astra", route: "subscription", reasoningEffort: "medium", quota: plusHealthyQuota, config: cfg });
+    assert.equal(astraExplicitSub.channel, "subscription");
+    assert.equal(astraExplicitSub.model, ASTRA_SUBSCRIPTION_MODEL);
+    assert.equal(astraExplicitSub.reason, "explicit_route_subscription");
+
+    const astraExplicitRelay = decideTaskRoute({ model: "astra", route: "relay", reasoningEffort: "medium", quota: plusHealthyQuota, config: cfg });
+    assert.equal(astraExplicitRelay.channel, "relay");
+    assert.equal(astraExplicitRelay.model, ASTRA_RELAY_MODEL);
+    assert.equal(astraExplicitRelay.reason, "explicit_route_relay");
+
+    const astraPinnedRelay = decideTaskRoute({ model: "my-codex/gpt-6.3-astra", route: "auto", reasoningEffort: "medium", quota: plusHealthyQuota, config: cfg });
+    assert.equal(astraPinnedRelay.channel, "relay");
+    assert.equal(astraPinnedRelay.model, ASTRA_RELAY_MODEL);
+    assert.equal(astraPinnedRelay.reason, "explicit_relay_model");
+
+    const astraLowQuota = decideTaskRoute({
+      model: "astra",
+      reasoningEffort: "high",
+      quota: { ...plusHealthyQuota, primary: { usedPercent: 88, remainingPercent: 12, windowMinutes: 300 } },
+      config: cfg,
+    });
+    assert.equal(astraLowQuota.channel, "relay");
+    assert.equal(astraLowQuota.model, ASTRA_RELAY_MODEL);
+    assert.equal(astraLowQuota.reason, "insufficient_5h_quota");
 
     // 2. Plus healthy -> subscription-first
     const solHealthy = decideTaskRoute({
@@ -1675,6 +1741,14 @@ if (process.argv.includes("--mock-app-server")) {
     );
     assert.equal(solCost, 0.087);
     assert.equal(formatEstimatedCost(solCost), "~$0.0870");
+    // 6.3-astra at 0.15x: uncached 100k * $1.20/1M = $0.12, cached 500k * $0.06/1M = $0.03, out 10k * $6.00/1M = $0.06 => $0.21
+    const astraCost = estimateMagpieCostUsd(
+      "my-codex/gpt-6.3-astra",
+      { input_tokens: 600_000, cached_input_tokens: 500_000, output_tokens: 10_000 },
+      { multiplier: 0.15 }
+    );
+    assert.equal(astraCost, 0.21);
+    assert.equal(formatEstimatedCost(astraCost), "~$0.2100");
     assert.equal(estimateMagpieCostUsd("custom/unknown-model", { input_tokens: 1000, output_tokens: 100 }), null);
     // P2-2: Small positive cost displays as <$0.0001 instead of ~$0.0000
     const tinyLuna = estimateMagpieCostUsd("my-codex/gpt-6-luna", { input_tokens: 0, output_tokens: 100 }, { multiplier: 0.15 });
@@ -1742,6 +1816,81 @@ if (process.argv.includes("--mock-app-server")) {
   // --- Mock MCP Server Integration Tests ---
   console.log("\n[2/2] Mock MCP Server Integration Tests");
 
+  await test("Review plans separate native selectors from focused read-only review", () => {
+    for (const [options, target] of [[{}, "--uncommitted"], [{ base: "main" }, "--base"], [{ commit: "cafe123" }, "--commit"]]) {
+      const plain = planReview(options);
+      assert.equal(plain.focused, false);
+      assert.equal(plain.target[0], target);
+      const custom = planReview({ ...options, prompt: "extra focus" });
+      assert.equal(custom.focused, true);
+      assert.match(custom.instructions, /extra focus/);
+      assert.ok(custom.instructions.includes(options.base || options.commit || "untracked"));
+    }
+    assert.throws(() => planReview({ commit: "HEAD", base: "main" }), /both/);
+  });
+
+  await test("Only definite test exits count on absolute Windows shells and RTK wrappers", () => {
+    for (const command of [
+      String.raw`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -Command "npm test"`,
+      String.raw`"C:\Program Files\PowerShell\7\pwsh.exe" -Command "rtk npm test"`,
+      ["C:\\Program Files\\PowerShell\\7\\pwsh.exe", "-Command", "rtk proxy cargo test"],
+      "rtk proxy cargo test",
+    ]) {
+      assert.equal(classifyTestCommand(command).isTest, true);
+    }
+    assert.equal(classifyTestCommand("npm run check").isTest, false);
+    const tracker = createVerificationTracker({ preset: "tdd-hardening" });
+    for (const outcome of ["cancelled", "completed", "exit=130", "exit=0"]) tracker.recordCommandCompletion({ command: "npm test", outcome });
+    assert.equal(tracker.snapshot().redToGreenObserved, false);
+    assert.equal(tracker.snapshot().testCommandsRun, 1);
+    tracker.recordEdit();
+    assert.equal(tracker.snapshot().lastTestPassed, null);
+  });
+
+  await test("Quota auto route never interprets an unknown window as sufficient", () => {
+    const unknown = decideTaskRoute({ model: "sol", quota: null });
+    assert.equal(unknown.channel, "relay");
+    assert.equal(unknown.reason, "subscription_probe_unavailable");
+    for (const fields of [{ primary: { remainingPercent: 85 } }, { secondary: { remainingPercent: 85 } }, { primary: {}, secondary: {} }]) {
+      const decision = decideTaskRoute({ model: "sol", quota: { available: true, accountType: "chatgpt", planType: "plus", ...fields } });
+      assert.equal(decision.channel, "relay");
+      assert.equal(decision.reason, "quota_unavailable");
+    }
+  });
+
+  await test("Unclaimed results survive pruning; a late save cannot undo a claim; artifacts preserve the tail", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-prune-"));
+    try {
+      const store = createStateStore({ dataDir: dir });
+      const result = { content: [{ type: "text", text: "original" }] };
+      for (let index = 0; index < 55; index++) {
+        const stamp = new Date(Date.now() - (60 - index) * 1000).toISOString();
+        store.upsertJob({ jobId: `fresh-${index}`, status: "completed", ok: true, updatedAt: stamp, finishedAt: stamp }, { resultPayload: result });
+      }
+      const old = new Date(Date.now() - 48 * 3600_000).toISOString();
+      store.upsertJob({ jobId: "old", status: "completed", ok: true, updatedAt: old, finishedAt: old }, { resultPayload: result });
+      store.recoverOrphanedJobs();
+      assert.equal(store.wasPruned("old"), true);
+      assert.equal(store.getPersistedJobResult("fresh-0", { claim: true }).alreadyClaimed, false);
+      store.saveJobResult("fresh-0", { content: [] }, { claimed: false });
+      store.upsertJob(store.getJob("fresh-0"), { resultPayload: { content: [] } });
+      const saved = store.getPersistedJobResult("fresh-0");
+      assert.equal(saved.alreadyClaimed, true);
+      assert.deepEqual(saved.result, result);
+      store.saveJobArtifact({
+        jobId: "fresh-0", finalMessage: "a".repeat(24_000) + "TAIL", diffStat: "a".repeat(4000) + "END-STAT",
+        changedFiles: [...Array.from({ length: 80 }, (_, index) => ({ path: `file-${index}` })), { path: "proof.txt" }],
+      });
+      const composed = composeGuardedPrompt("review", { upstreamArtifacts: [store.getJobArtifact("fresh-0")] });
+      assert.match(composed, /TAIL/);
+      assert.match(composed, /END-STAT/);
+      assert.match(composed, /proof\.txt/);
+      assert.doesNotMatch(composed, /VERIFIED HANDOFF/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   const integrationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-hub-integration-"));
   const tmpImgDir = path.join(integrationRoot, "images");
   const tmpDataDir = path.join(integrationRoot, "data");
@@ -1775,6 +1924,7 @@ if (process.argv.includes("--mock-app-server")) {
 
     // Initialize temp git repo with 1 commit for frozen diff & worktree tests
     git(["init"]);
+    if (process.platform === "win32") git(["config", "core.longpaths", "true"]);
     git(["config", "user.email", "test@example.com"]);
     git(["config", "user.name", "Test User"]);
     fs.writeFileSync(path.join(tmpGitDir, "app.txt"), "initial-content\n", "utf8");
@@ -1791,7 +1941,7 @@ if (process.argv.includes("--mock-app-server")) {
       MAGPIE_GATEWAY_URL: offlineUrl,
       CODEX_APP_SERVER_ARGV_JSON: JSON.stringify([process.execPath, __filename, "--mock-app-server"]),
       CODEX_WARM_IDLE_MS: "60000",
-      CODEX_DEFAULT_WAIT_MS: "5000",
+      CODEX_DEFAULT_WAIT_MS: "20000",
     };
     client = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
 
@@ -1814,7 +1964,7 @@ if (process.argv.includes("--mock-app-server")) {
       const init = await client.call("initialize", { protocolVersion: "2024-11-05" });
       assert.equal(init.protocolVersion, "2024-11-05");
       assert.equal(init.serverInfo.name, "subagent-hub");
-      assert.equal(init.serverInfo.version, "3.1.0");
+      assert.equal(init.serverInfo.version, JSON.parse(fs.readFileSync(path.join(__dirname, "..", "plugin.json"), "utf8")).version);
       assert.ok(init.capabilities?.resources, "Server must advertise resources capability for MCP Apps");
       const fallback = await client.call("initialize", { protocolVersion: "2099-01-01" });
       assert.equal(fallback.protocolVersion, "2025-11-25");
@@ -2060,6 +2210,10 @@ if (process.argv.includes("--mock-app-server")) {
       assert.equal(parsedAll.mode, "all");
       assert.equal(parsedAll.completed.length, 2);
       assert.equal(parsedAll.pending.length, 0);
+      fs.rmSync(path.join(tmpDataDir, "signals", `${j1.jobId}.json`), { force: true });
+      const recovered = await runWaitScript(["--data-dir", tmpDataDir, "--job", j1.jobId, "--timeout", "1"]);
+      assert.equal(recovered.code, 0, recovered.stderr);
+      assert.equal(JSON.parse(recovered.stdout).source, "sqlite");
 
       // Claim finished outputs immediately with waitMs: 0
       const c1 = await client.callTool("subagent_wait", { jobId: j1.jobId, waitMs: 0 });
@@ -2803,7 +2957,7 @@ if (process.argv.includes("--mock-app-server")) {
       );
     });
 
-    await test("v2.4 Upgrades: Plus-first routing, subagent_quota preflight & in-flight reservation, 5h/weekly fallback, non-Plus relay-only, Astra hard block & smart failover", async () => {
+    await test("v2.4 Upgrades: Plus-first routing, subagent_quota preflight & in-flight reservation, 5h/weekly fallback, non-Plus relay-only, 6.3-Astra dual-route, audit defaults & smart failover", async () => {
       // 1. Default sol uses Plus subscription (gpt-6.2-sol) when Plus has 75% 5h / 60% weekly
       const subRes = await client.callTool("subagent_delegate", {
         prompt: "Audit module on Plus subscription",
@@ -2817,7 +2971,7 @@ if (process.argv.includes("--mock-app-server")) {
       assert.match(subRes.content[0].text, /\[Route: subscription \(plus\)/);
       assert.match(subRes.content[0].text, /Billing: Plus \(\$0\)/);
 
-      // 2. Astra is STRICTLY my-codex relay-only even when Plus is healthy
+      // 2. Astra 6.3 uses Plus subscription first (legacy 6.2-astra alias upgrades to 6.3-astra), supports explicit subscription & relay, and dedicated audits default to gpt-6.3-astra + medium
       const astraRes = await client.callTool("subagent_delegate", {
         prompt: "Deep escalation on Astra",
         cwd: tmpGitDir,
@@ -2826,18 +2980,57 @@ if (process.argv.includes("--mock-app-server")) {
         reasoningEffort: "high",
       });
       assert.equal(astraRes.isError, false, astraRes.content[0].text);
-      assert.match(astraRes.content[0].text, /Model: my-codex\/gpt-6\.2-astra/);
-      assert.match(astraRes.content[0].text, /\[Route: relay \(my-codex\) \| Reason: astra_relay_only/);
-      assert.match(astraRes.content[0].text, /Est: ~\$/);
+      assert.match(astraRes.content[0].text, /Model: gpt-6\.3-astra/);
+      assert.match(astraRes.content[0].text, /\[Route: subscription \(plus\)/);
+      assert.match(astraRes.content[0].text, /Billing: Plus \(\$0\)/);
 
-      const astraForcedSub = await client.callTool("subagent_delegate", {
-        prompt: "Should be blocked",
+      const astraRelayRes = await client.callTool("subagent_delegate", {
+        prompt: "Explicit relay Astra",
         cwd: tmpGitDir,
+        sandbox: "read-only",
         model: "astra",
-        route: "subscription",
+        route: "relay",
+        reasoningEffort: "medium",
       });
-      assert.equal(astraForcedSub.isError, true);
-      assert.match(astraForcedSub.content[0].text, /restricted to my-codex relay/);
+      assert.equal(astraRelayRes.isError, false, astraRelayRes.content[0].text);
+      assert.match(astraRelayRes.content[0].text, /Model: my-codex\/gpt-6\.3-astra/);
+      assert.match(astraRelayRes.content[0].text, /\[Route: relay \(my-codex\) \| Reason: explicit_route_relay/);
+      assert.match(astraRelayRes.content[0].text, /Est: ~\$/);
+
+      const auditStrictRes = await client.callTool("subagent_delegate", {
+        prompt: "Strict audit with default model and effort",
+        cwd: tmpGitDir,
+        sandbox: "read-only",
+        preset: "audit-strict",
+      });
+      assert.equal(auditStrictRes.isError, false, auditStrictRes.content[0].text);
+      assert.match(auditStrictRes.content[0].text, /Model: gpt-6\.3-astra \| Reasoning: medium/);
+      assert.match(auditStrictRes.content[0].text, /\[Route: subscription \(plus\)/);
+
+      const reviewDefaultRes = await client.callTool("subagent_review", {
+        cwd: tmpGitDir,
+        prompt: "Audit default model check",
+      });
+      assert.equal(reviewDefaultRes.isError, false, reviewDefaultRes.content[0].text);
+      assert.match(reviewDefaultRes.content[0].text, /Model: gpt-6\.3-astra \| Reasoning: medium/);
+      assert.match(reviewDefaultRes.content[0].text, /\[Route: subscription \(plus\)/);
+
+      const qReview = await client.callTool("subagent_quota", {
+        kind: "review",
+      });
+      assert.equal(qReview.isError ?? false, false);
+      assert.equal(qReview.structuredContent.channel, "subscription");
+      assert.equal(qReview.structuredContent.model, "gpt-6.3-astra");
+      assert.equal(qReview.structuredContent.estimate.factors.reasoningEffort, "medium");
+
+      const qAuditStrict = await client.callTool("subagent_quota", {
+        preset: "audit-strict",
+        sandbox: "read-only",
+      });
+      assert.equal(qAuditStrict.isError ?? false, false);
+      assert.equal(qAuditStrict.structuredContent.channel, "subscription");
+      assert.equal(qAuditStrict.structuredContent.model, "gpt-6.3-astra");
+      assert.equal(qAuditStrict.structuredContent.estimate.factors.reasoningEffort, "medium");
 
       // 3. subagent_quota preflight check (single task vs large batch + live in-flight reservation)
       const qSingle = await client.callTool("subagent_quota", {
@@ -2980,12 +3173,258 @@ if (process.argv.includes("--mock-app-server")) {
       }
     });
 
+    await test("Two MCP instances share live telemetry and cannot race a persistent session", async () => {
+      const second = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+      const common = { sessionKey: "same-key-across-mcp", cwd: tmpGitDir, model: "sol", waitMs: 0 };
+      try {
+        await second.call("ping", {});
+        const running = JSON.parse((await client.callTool("subagent_delegate", { ...common, prompt: "[SLOW] long" })).content[0].text);
+        const info = JSON.parse((await second.callTool("subagent_sessions")).content[0].text);
+        assert.ok(info.activeJobs.some((entry) => entry.jobId === running.jobId && entry.remote));
+        const blocked = await second.callTool("subagent_delegate", { ...common, prompt: "racing" });
+        assert.equal(blocked.isError, true);
+        assert.match(blocked.content[0].text, /active run/);
+        await new Promise((resolve) => setTimeout(resolve, 350));
+        const steered = await client.callTool("subagent_wait", { jobIds: [running.jobId], mode: "all", steer: "amend-job", waitMs: 5000 });
+        assert.match(steered.content[0].text, /amend-job/);
+        assert.equal((await second.callTool("subagent_wait", { jobId: running.jobId, resultOffset: 0 })).isError, true);
+        const created = await client.callTool("subagent_delegate", { cwd: tmpGitDir, prompt: "remote pickup", waitMs: 0 });
+        const { jobId } = JSON.parse(created.content[0].text);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const telemetry = JSON.parse((await second.callTool("subagent_sessions")).content[0].text);
+          if (telemetry.activeJobs.some((item) => item.jobId === jobId && item.status === "completed_unclaimed")) break;
+          assert.ok(attempt < 99, "unclaimed result should be visible in the other process");
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        assert.match((await second.callTool("subagent_wait", { jobId })).content[0].text, /remote pickup/);
+        const remaining = JSON.parse((await client.callTool("subagent_sessions")).content[0].text).activeJobs;
+        assert.ok(!remaining.some((item) => item.jobId === jobId));
+      } finally {
+        await second.close();
+      }
+    });
+
+    await test("Aborted quota reservation releases both writer and session leases", async () => {
+      const lockFile = path.join(tmpDataDir, "repo-locks", "plus-routing.lock");
+      fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { flag: "wx" });
+      const args = { prompt: "lease test", sessionKey: "lock-timeout", cwd: tmpGitDir, sandbox: "workspace-write", model: "sol" };
+      try {
+        const result = await client.callTool("subagent_delegate", { ...args, timeoutSec: 8 });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /timed out acquiring lock/);
+      } finally {
+        fs.unlinkSync(lockFile);
+      }
+      const retry = await client.callTool("subagent_delegate", args);
+      assert.equal(retry.isError, false, retry.content[0].text);
+    });
+
+    await test("One automatic relay retry is not a persistent model pin", async () => {
+      const args = { sessionKey: "auto-recovery", cwd: tmpGitDir, route: "auto" };
+      const retry = await client.callTool("subagent_delegate", { ...args, prompt: "[USAGE_LIMIT_ON_SUBSCRIPTION]" });
+      assert.match(retry.content[0].text, /Route: relay/);
+      const followup = await client.callTool("subagent_delegate", { ...args, prompt: "return to primary" });
+      assert.match(followup.content[0].text, /Route: subscription/);
+    });
+
+    await test("Snapshot DAG composes two isolated parents and reviews the exact downstream checkout", async () => {
+      const response = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir, maxConcurrency: 2, waitMs: 90000,
+        tasks: [
+          { id: "first", prompt: "[SNAPSHOT_PRODUCER]", sandbox: "workspace-write" },
+          { id: "other", prompt: "[SNAPSHOT_OTHER]", sandbox: "workspace-write" },
+          { id: "build", prompt: "[SNAPSHOT_CONSUMER]", sandbox: "workspace-write", dependsOn: ["first", "other"], dependencyMode: "snapshot" },
+          { id: "inspect", prompt: "[SNAPSHOT_REVIEW]", kind: "review", dependsOn: ["build"], dependencyMode: "review" },
+        ],
+      });
+      const tasks = response.structuredContent.tasks;
+      assert.equal(response.isError, false, JSON.stringify(tasks.map((task) => [task.id, task.status, task.ok ? "" : task.output])));
+      const reviewed = JSON.parse(tasks[3].output.split("\n").at(-1));
+      assert.match(tasks[3].output, /Model: gpt-6\.3-astra \| Reasoning: medium/);
+      assert.equal(reviewed.reviewedFile, "parent+other");
+      assert.equal(path.resolve(reviewed.cwd).toLowerCase(), path.resolve(tasks[2].worktreePath).toLowerCase());
+      assert.equal(fs.existsSync(path.join(tmpGitDir, "derived.txt")), false);
+      assert.equal(fs.existsSync(path.join(tasks[0].worktreePath, "derived.txt")), false);
+      for (const task of tasks.slice(0, 3)) {
+        const cleaned = await client.callTool("subagent_worktree_cleanup", { jobId: task.jobId, force: true });
+        assert.equal(cleaned.isError ?? false, false, cleaned.content[0].text);
+        assert.equal(JSON.parse(cleaned.content[0].text).removed, true);
+      }
+    });
+
+    await test("Audit hardening: diamond snapshot DAG, mixed-worktree/review preflight rejection & review schema default", async () => {
+      // 1. subagent_review schema omits unconditional model default so route='local' never collides with astra
+      const toolsList = await client.call("tools/list", {});
+      const reviewTool = toolsList.tools.find((t) => t.name === "subagent_review");
+      assert.equal(reviewTool.inputSchema.properties.model.default, undefined);
+
+      // 2. Mixed-worktree dependency topology fails during preflight before launching writers
+      const mixedBatch = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        tasks: [
+          { id: "iso", prompt: "[SNAPSHOT_PRODUCER]", sandbox: "workspace-write", worktree: true },
+          { id: "direct", prompt: "[SNAPSHOT_OTHER]", sandbox: "workspace-write", worktree: false, worktreePolicy: "off" },
+          { id: "merge", prompt: "[SNAPSHOT_CONSUMER]", sandbox: "workspace-write", dependsOn: ["iso", "direct"] },
+        ],
+      });
+      assert.equal(mixedBatch.isError, true);
+      assert.match(mixedBatch.content[0].text, /requires every upstream writer to use a detached worktree/);
+
+      // 3. Snapshot review with explicit base/commit fails during preflight
+      const badReviewScope = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        tasks: [
+          { id: "writer", prompt: "[SNAPSHOT_PRODUCER]", sandbox: "workspace-write", worktree: true },
+          { id: "rev", kind: "review", base: "HEAD", dependsOn: ["writer"], dependencyMode: "review" },
+        ],
+      });
+      assert.equal(badReviewScope.isError, true);
+      assert.match(badReviewScope.content[0].text, /cannot be combined with explicit base\/commit/);
+
+      // 4. Diamond DAG (root -> left, root -> right -> join) composes shared ancestor once without patch collision
+      const diamond = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir,
+        maxConcurrency: 2,
+        waitMs: 90000,
+        tasks: [
+          { id: "root", prompt: "[DIAMOND_ROOT]", sandbox: "workspace-write", worktree: true },
+          { id: "left", prompt: "[DIAMOND_LEFT]", sandbox: "workspace-write", dependsOn: ["root"], dependencyMode: "snapshot" },
+          { id: "right", prompt: "[DIAMOND_RIGHT]", sandbox: "workspace-write", dependsOn: ["root"], dependencyMode: "snapshot" },
+          { id: "join", prompt: "[DIAMOND_JOIN]", sandbox: "workspace-write", dependsOn: ["left", "right"], dependencyMode: "snapshot" },
+        ],
+      });
+      const dTasks = diamond.structuredContent.tasks;
+      assert.equal(diamond.isError, false, JSON.stringify(dTasks.map((t) => [t.id, t.status, t.ok ? "" : t.output])));
+      const joinedPayload = JSON.parse(dTasks[3].output.split("\n").at(-1));
+      assert.equal(joinedPayload.reviewedFile, "A|A-B|A-C");
+      for (const task of dTasks) {
+        const cleaned = await client.callTool("subagent_worktree_cleanup", { jobId: task.jobId, force: true });
+        assert.equal(cleaned.isError ?? false, false, cleaned.content[0].text);
+        assert.equal(JSON.parse(cleaned.content[0].text).removed, true);
+      }
+    });
+
+    await test("Strict verification rejects missing tests and post-verification edits", async () => {
+      for (const runTests of [false, true]) {
+        const result = await client.callTool("subagent_delegate", {
+          prompt: runTests ? "[RUN_RED_GREEN_TESTS]" : "skip tests", cwd: tmpGitDir, worktree: true,
+          strictVerification: true, preset: "tdd-hardening", sandbox: "workspace-write", model: "sol",
+        });
+        const text = result.content[0].text;
+        assert.equal(result.isError, !runTests, text);
+        const jobId = /Job: ([0-9a-f-]+)/.exec(text)?.[1];
+        if (runTests) {
+          const tree = /Worktree: ([^|\]]+)/.exec(text)?.[1].trim();
+          fs.writeFileSync(path.join(tree, "post-test.txt"), "after tests");
+        }
+        const apply = await client.callTool("subagent_worktree_integrate", { jobId, mode: "apply" });
+        assert.equal(apply.isError, true);
+        assert.match(apply.content[0].text, /verification/i);
+        await client.callTool("subagent_worktree_cleanup", { jobId, force: true });
+      }
+    });
+
+    await test("Required isolation and strict scope never degrade to unverified writes", async () => {
+      const empty = path.join(integrationRoot, "unborn");
+      const plain = path.join(integrationRoot, "plain");
+      fs.mkdirSync(empty);
+      fs.mkdirSync(plain);
+      git(["init", empty]);
+      for (const options of [
+        { cwd: empty, worktree: true },
+        { cwd: empty, strictVerification: true },
+        { cwd: empty, onViolation: "fail", allowedPaths: ["src/**"] },
+        { cwd: plain, worktree: true },
+        { cwd: plain, onViolation: "fail", allowedPaths: ["src/**"] },
+      ]) {
+        const result = await client.callTool("subagent_delegate", {
+          ...options, prompt: "[EDIT_FILE]", sandbox: "workspace-write", model: "sol",
+        });
+        assert.equal(result.isError, true, result.content[0].text);
+        assert.equal(fs.existsSync(path.join(options.cwd, "app.txt")), false);
+      }
+    });
+
+    await test("Integration preserves empty and ignored output; cherry-pick writes a receipt before cleanup", async () => {
+      const repo = path.join(integrationRoot, "integration-guard");
+      git(["init", repo]);
+      const runGit = (...args) => git(args, { cwd: repo });
+      runGit("config", "user.name", "Test User");
+      runGit("config", "user.email", "test@example.com");
+      runGit("config", "core.longpaths", "true");
+      fs.writeFileSync(path.join(repo, ".gitignore"), "local.cache\n");
+      runGit("add", ".gitignore");
+      runGit("commit", "-m", "seed");
+      const newTree = async () => {
+        const response = await client.callTool("subagent_delegate", {
+          prompt: "Inspect checkout", cwd: repo, sandbox: "workspace-write", worktree: true, model: "sol",
+        });
+        const text = response.content[0].text;
+        const jobId = /Job: ([0-9a-f-]+)/.exec(text)?.[1];
+        const tree = /Worktree: ([^|\]]+)/.exec(text)?.[1]?.trim();
+        assert.ok(jobId && tree, text);
+        return { tree, jobId };
+      };
+      const { tree, jobId } = await newTree();
+      const apply = () => client.callTool("subagent_worktree_integrate", { jobId, mode: "apply", cleanupAfter: true });
+      const noop = (await apply()).structuredContent;
+      assert.ok(noop.noop && !noop.applied && !noop.receiptSaved && !noop.cleanedUp);
+      assert.equal(noop.cleanupStatus, "retained");
+      fs.writeFileSync(path.join(tree, "local.cache"), "only copy");
+      assert.equal((await client.callTool("subagent_worktree_cleanup", { jobId })).isError, true);
+      fs.writeFileSync(path.join(tree, "deliver.txt"), "deliver\n");
+      const result = (await apply()).structuredContent;
+      assert.ok(result.applied && result.receiptSaved && !result.cleanedUp);
+      assert.equal(fs.readFileSync(path.join(tree, "local.cache"), "utf8"), "only copy");
+      assert.equal(fs.existsSync(path.join(repo, "local.cache")), false);
+      await client.callTool("subagent_worktree_cleanup", { jobId, force: true });
+      runGit("add", "deliver.txt");
+      runGit("commit", "-m", "delivered");
+      const committed = await newTree();
+      fs.writeFileSync(path.join(committed.tree, "picked.txt"), "picked\n");
+      git(["add", "picked.txt"], { cwd: committed.tree });
+      git(["commit", "-m", "pick this"], { cwd: committed.tree });
+      const picked = await client.callTool("subagent_worktree_integrate", {
+        jobId: committed.jobId, mode: "cherry-pick", cleanupAfter: true,
+      });
+      assert.equal(picked.isError, false, picked.content[0].text);
+      assert.ok(picked.structuredContent.receiptSaved && picked.structuredContent.cleanedUp);
+      assert.equal(fs.readFileSync(path.join(repo, "picked.txt"), "utf8").trim(), "picked");
+      assert.equal(fs.existsSync(committed.tree), false);
+    });
+
+    await test("Integration refuses to lose staged-only content even with cleanupAfter", async () => {
+      const result = await client.callTool("subagent_delegate", {
+        cwd: tmpGitDir, prompt: "Inspect detached state", worktree: true, sandbox: "workspace-write", model: "sol",
+      });
+      const text = result.content[0].text;
+      const worktree = /Worktree: ([^|\]]+)/.exec(text)?.[1].trim();
+      const jobId = /Job: ([0-9a-f-]+)/.exec(text)?.[1];
+      assert.ok(jobId && worktree, text);
+      const filename = path.join(worktree, "app.txt");
+      const original = fs.readFileSync(filename);
+      fs.writeFileSync(filename, "unique staged revision\n");
+      git(["add", "app.txt"], { cwd: worktree });
+      fs.writeFileSync(filename, original);
+      for (const mode of ["check", "apply"]) {
+        const response = await client.callTool("subagent_worktree_integrate", { jobId, mode, cleanupAfter: true });
+        assert.equal(response.isError, true, response.content[0].text);
+        assert.match(response.content[0].text, /staged/i);
+        assert.equal(git(["show", ":app.txt"], { cwd: worktree, stdio: "pipe", encoding: "utf8" }).trim(), "unique staged revision");
+      }
+      git(["rm", "--cached", "-f", "app.txt"], { cwd: worktree });
+      const duplicate = await client.callTool("subagent_worktree_integrate", { jobId, mode: "apply", cleanupAfter: true });
+      assert.equal(duplicate.isError, true);
+      assert.ok(fs.existsSync(filename));
+      await client.callTool("subagent_worktree_cleanup", { jobId, force: true });
+    });
+
     await test("v3.1 Multi-Agent Primitives: upstreamJobIds handoff, onViolation='fail' + allowUiPaths, multi-job subagent_wait, subagent_batch DAG, and subagent_worktree_integrate + unmerged-commit guard", async () => {
       // Reset tmpGitDir working tree cleanly before multi-agent integration tests
       git(["reset", "--hard", "HEAD"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
       git(["clean", "-fd"], { cwd: tmpGitDir, windowsHide: true, stdio: "ignore" });
 
-      // 1. upstreamJobIds zero-copy artifact handoff + cross-conversation isolation
       const up1 = await client.callTool(
         "subagent_delegate",
         {

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
+import { HUB_VERSION } from "./version.mjs";
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -451,8 +452,7 @@ export function createCodexWire({
         ? { error: { message: item.error.message.slice(0, 400) } }
         : {}),
     };
-    if (typeof item.command === "string") projected.command = item.command.slice(0, 1_000);
-    else if (Array.isArray(item.command)) projected.command = item.command.join(" ").slice(0, 1_000);
+    if (typeof item.command === "string" || Array.isArray(item.command)) projected.command = item.command;
     if (Array.isArray(item.changes)) projected.changes = item.changes.slice(0, 30);
     if (item.type === "reasoning") projected.summary = formatActivityDetail(item, "completed");
     if (typeof item.text === "string") {
@@ -840,6 +840,13 @@ export function createCodexWire({
           itemId: item.id,
           kind,
           phase: "completed",
+          ...(kind === "commandExecution" ? {
+            commandResult: {
+              command: item.command ?? "",
+              outcome: item.status && !["completed", "failed"].includes(item.status) ? item.status :
+                (item.exitCode ?? item.exit_code) != null ? `exit=${item.exitCode ?? item.exit_code}` : "unknown",
+            },
+          } : {}),
           ...(typeof item.cwd === "string" && item.cwd ? { itemCwd: item.cwd } : {}),
           ...(detail ? { detail } : {}),
         });
@@ -1252,7 +1259,7 @@ export function createCodexWire({
         clientInfo: {
           name: "subagent-hub",
           title: "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
-          version: "3.1.0",
+          version: HUB_VERSION,
         },
         capabilities: {
           experimentalApi: false,

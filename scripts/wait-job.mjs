@@ -1,8 +1,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
+import { DatabaseSync } from "node:sqlite";
 
-const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out", "interrupted"]);
+const TERMINAL_STATUSES = new Set(["completed", "failed", "cancelled", "timed_out", "interrupted", "expired"]);
 const TRANSIENT_FS_ERRORS = new Set(["ENOENT", "EBUSY", "EPERM", "EACCES"]);
 const SAFE_JOB_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_SIGNAL_BYTES = 256 * 1024;
@@ -101,6 +102,30 @@ async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
   const watchedNames = new Set(jobIds.map((id) => `${id}.json`));
   // Memoize validated completions so later signal pruning cannot erase already-observed completions
   const observed = new Map();
+  const readCoordinator = () => {
+    const dbPath = path.join(dataDir, "hub-state.sqlite");
+    if (!fs.existsSync(dbPath)) return;
+    let database;
+    try {
+      database = new DatabaseSync(dbPath, { readOnly: true });
+      const job = database.prepare("SELECT status, json_extract(data_json, '$.finishedAt') AS finished, json_extract(data_json, '$.ok') AS ok FROM jobs WHERE job_id=?");
+      const pruned = database.prepare("SELECT pruned_at_ms FROM pruned_jobs WHERE job_id=?");
+      for (const jobId of jobIds) {
+        if (observed.has(jobId)) continue;
+        const row = job.get(jobId);
+        if (row && row.status !== "running") {
+          const record = { jobId, status: row.status, finishedAt: row.finished, ok: Boolean(row.ok), source: "sqlite" };
+          if (isValidSignalPayload(record, jobId)) observed.set(jobId, record);
+        } else if (!row) {
+          const expired = pruned.get(jobId);
+          if (expired) observed.set(jobId, { jobId, status: "expired", ok: false, finishedAt: new Date(expired.pruned_at_ms).toISOString() });
+        }
+      }
+    } catch {
+    } finally {
+      database?.close();
+    }
+  };
 
   const evaluate = () => {
     const completed = [];
@@ -122,6 +147,9 @@ async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
 
   const immediate = evaluate();
   if (immediate) return immediate;
+  readCoordinator();
+  const persisted = evaluate();
+  if (persisted) return persisted;
 
   fs.mkdirSync(signalsDir, { recursive: true });
 
@@ -167,8 +195,14 @@ async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
       // Fallback interval handles environments where fs.watch is unavailable
     }
 
-    fallbackTimer = setInterval(() => check(false), 5_000);
-    deadlineTimer = setTimeout(() => check(true), timeoutMs);
+    fallbackTimer = setInterval(() => {
+      readCoordinator();
+      check(false);
+    }, 5_000);
+    deadlineTimer = setTimeout(() => {
+      readCoordinator();
+      check(true);
+    }, timeoutMs);
     check(false);
   });
 }
@@ -179,7 +213,7 @@ try {
   if (outcome) {
     console.log(JSON.stringify(outcome, null, 2));
   } else {
-    console.error(`Timed out waiting for job(s): ${opts.jobIds.join(", ")} after ${Math.round(opts.timeoutMs / 1000)}s.`);
+    console.error(`Timed out waiting for job(s): ${opts.jobIds.join(", ")} after ${Math.round(opts.timeoutMs / 1000)}s. This only ends the wait; work may still be running. Check subagent_wait before retrying.`);
     process.exitCode = 2;
   }
 } catch (err) {

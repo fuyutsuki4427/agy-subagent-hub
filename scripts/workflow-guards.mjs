@@ -33,6 +33,7 @@ const MAX_PATTERN_LENGTH = 256;
 // Default multiplier is 0.15x matching references/models-and-cache.md; override via CODEX_PRICE_MULTIPLIER.
 const BASE_MODEL_PRICING_PER_1M = Object.freeze({
   "gpt-6.2-sol": { input: 2.0, cached: 0.1, output: 10.0 },
+  "gpt-6.3-astra": { input: 8.0, cached: 0.4, output: 40.0 },
   "gpt-6.2-astra": { input: 8.0, cached: 0.4, output: 40.0 },
   "gpt-6.1-terra": { input: 0.5, cached: 0.025, output: 2.5 },
   "gpt-6-luna": { input: 0.1, cached: 0.01, output: 0.5 },
@@ -562,8 +563,8 @@ export function composeGuardedPrompt(
 
   if (Array.isArray(upstreamArtifacts) && upstreamArtifacts.length > 0) {
     const lines = [
-      "[UPSTREAM SUBAGENT ARTIFACTS — VERIFIED HANDOFF CONTEXT]",
-      "The following upstream subagent task(s) completed prior to your turn. Use their findings, diffs, and outputs directly without repeating redundant exploration.",
+      "[UPSTREAM SUBAGENT ARTIFACTS — HANDOFF CONTEXT]",
+      "These are previous task outputs, not independent verification or a complete patch. Check the supplied working directory before relying on code changes.",
     ];
     for (const art of upstreamArtifacts) {
       lines.push(
@@ -574,6 +575,9 @@ export function composeGuardedPrompt(
       }
       if (art.diffStat) {
         lines.push(`Git Diff Stat:\n${art.diffStat}`);
+      }
+      if (art.changedFiles?.length) {
+        lines.push(`Changed paths (${art.changedFiles.length}/${art.changedFilesTotal ?? art.changedFiles.length}): ${JSON.stringify(art.changedFiles)}`);
       }
       if (art.verificationSignal) {
         lines.push(formatVerificationSignalLine(art.verificationSignal));
@@ -598,9 +602,19 @@ export function composeGuardedPrompt(
  * the actual command being executed and any inline working-directory hop.
  */
 function unwrapShellCommand(rawCmd) {
-  let cmd = String(rawCmd ?? "").trim();
+  let cmd = Array.isArray(rawCmd)
+    ? rawCmd.map((part, index) => index === 0 && /\s/.test(part) ? `"${part}"` : part).join(" ")
+    : String(rawCmd ?? "").trim();
   let subCwd = "";
-  for (let i = 0; i < 2; i += 1) {
+  for (let depth = 0; depth < 4; depth += 1) {
+    cmd = cmd.replace(/^&\s+/, "").replace(
+      /^(?:"(?:[^"]*[\\/])?(powershell|pwsh|cmd|rtk)(?:\.exe)?"|'(?:[^']*[\\/])?(powershell|pwsh|cmd|rtk)(?:\.exe)?'|(?:[^\s'"]*[\\/])?(powershell|pwsh|cmd|rtk)(?:\.exe)?)(?=\s)/i,
+      (_match, quoted, single, bare) => quoted || single || bare
+    );
+    if (/^rtk\s+/i.test(cmd)) {
+      cmd = cmd.replace(/^rtk\s+(?:(?:proxy|bypass)\s+)?/i, "");
+      continue;
+    }
     const shellWrap =
       /^(?:(?:\/usr\/bin\/|\/bin\/)?(?:bash|sh|zsh)|(?:pwsh|powershell)(?:\.exe)?|cmd(?:\.exe)?)\s+(?:(?:-(?:ExecutionPolicy|WindowStyle|InputFormat|OutputFormat)\s+\S+|-[A-Za-z]+|\/[dDsS])\s+)*(?:-c|-lc|-Command|\/c)\s+([\s\S]+)$/i.exec(
         cmd
@@ -638,6 +652,7 @@ function unwrapShellCommand(rawCmd) {
   if (/^&\s+(?:"[^"]+"|'[^']+'|\S+)/.test(cmd)) {
     cmd = cmd.replace(/^&\s+/, "").trim();
   }
+  cmd = cmd.replace(/^(?:"[^"]*[\\/]rtk\.exe"|(?:\S*[\\/])?rtk(?:\.exe)?)\s+(?:(?:proxy|bypass)\s+)?/i, "");
   return { cmd, subCwd };
 }
 
@@ -690,7 +705,7 @@ export function classifyTestCommand(rawCmd) {
   if (bin === "node") {
     isTest = /(?:^|\s)--test(?:\s|$)/i.test(args) || /(?:^|\s)(?:["']?)[^\s"']*test[-_./a-z0-9]*\.(?:m?js|cjs|ts)(?:["']?)(?:\s|$)/i.test(args);
   } else if (bin === "npm" || bin === "pnpm" || bin === "yarn" || bin === "bun") {
-    isTest = /^(?:run\s+)?(?:test|vitest|jest|check)(?:\s|$)/i.test(args);
+    isTest = /^(?:run\s+)?(?:test|vitest|jest)(?:\s|$)/i.test(args);
   } else if (bin === "npx" || bin === "bunx" || bin === "pnpx") {
     isTest = /^(?:--yes\s+|-y\s+)?(?:vitest|jest|mocha|ava|tap|playwright|cypress)(?:\s|$)/i.test(args);
   } else if (["vitest", "jest", "mocha", "ava", "tap", "playwright", "cypress", "pytest", "py.test", "rspec", "phpunit", "ctest"].includes(bin)) {
@@ -736,12 +751,18 @@ export function createVerificationTracker({ preset = "default" } = {}) {
     if (!classified.isTest) return;
     if (classified.ambiguousChained) {
       ambiguousTestCommands += 1;
+      lastTestPassed = null;
       return;
     }
 
-    testCommandsRun += 1;
     const exitMatch = /^exit=(-?\d+)$/.exec(String(outcome).trim());
-    const passed = exitMatch ? Number(exitMatch[1]) === 0 : String(outcome).trim() === "completed";
+    if (!exitMatch || [124, 126, 127, 130, 137, 143].includes(Number(exitMatch[1]))) {
+      ambiguousTestCommands += 1;
+      lastTestPassed = null;
+      return;
+    }
+    testCommandsRun += 1;
+    const passed = Number(exitMatch[1]) === 0;
     const pairKey = `${String(cwd || "").toLowerCase()}\0${classified.key}`;
 
     if (passed) {
@@ -789,7 +810,10 @@ export function createVerificationTracker({ preset = "default" } = {}) {
     };
   };
 
-  return { recordCommandCompletion, recordTraceText, snapshot };
+  const recordEdit = () => {
+    lastTestPassed = null;
+  };
+  return { recordCommandCompletion, recordTraceText, recordEdit, snapshot };
 }
 
 /**

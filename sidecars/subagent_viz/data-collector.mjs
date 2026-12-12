@@ -5,17 +5,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { readAppServerRateLimits, runDoctor } from '../../scripts/codex-app-client.mjs';
-import {
-  inspectWorktreeChanges,
-  integrateDetachedWorktree,
-  removeDetachedWorktree,
-} from '../../scripts/git-worktree.mjs';
+import { integrateDetachedWorktree } from '../../scripts/git-worktree.mjs';
 import { normalizeCwdKey } from '../../scripts/local-path-guard.mjs';
 import {
   probeStrataHealth,
   resolveStrataConfig,
-  startStrataServer,
-  stopStrataServer,
 } from '../../scripts/local-strata.mjs';
 import { createQuotaCache } from '../../scripts/quota-cache.mjs';
 import {
@@ -23,9 +17,10 @@ import {
   inferChannelFromModelId,
   resolveRoutingConfig,
 } from '../../scripts/routing-policy.mjs';
-import { MAX_TRACE_EVENTS, createStateStore, isOwnerAlive } from '../../scripts/state-store.mjs';
+import { createStateStore, isOwnerAlive, writeJsonAtomic } from '../../scripts/state-store.mjs';
 import { resolvePriceMultiplier } from '../../scripts/workflow-guards.mjs';
 import { createTranslator } from './translator.mjs';
+import { HUB_VERSION } from '../../scripts/version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -84,6 +79,7 @@ function readJsonSafe(filePath, fallback) {
 const OPENAI_PRICING_PER_1M = {
   'gpt-6.2-sol': { input: 2.0, cached: 0.1, output: 10.0 },
   'gpt-6.1-sol': { input: 2.0, cached: 0.1, output: 10.0 },
+  'gpt-6.3-astra': { input: 8.0, cached: 0.4, output: 40.0 },
   'gpt-6.2-astra': { input: 8.0, cached: 0.4, output: 40.0 },
   'gpt-6-astra': { input: 10.0, cached: 1.0, output: 50.0 },
   'gpt-6.1-terra': { input: 0.5, cached: 0.025, output: 2.5 },
@@ -101,7 +97,8 @@ const OPENAI_PRICING_PER_1M = {
 const MODEL_ALIASES = {
   sol: 'gpt-6.2-sol',
   '6.2-sol': 'gpt-6.2-sol',
-  astra: 'gpt-6.2-astra',
+  astra: 'gpt-6.3-astra',
+  '6.3-astra': 'gpt-6.3-astra',
   '6.2-astra': 'gpt-6.2-astra',
   terra: 'gpt-6.1-terra',
   '6.1-terra': 'gpt-6.1-terra',
@@ -1261,7 +1258,7 @@ function createTranscriptScanner(brainDir) {
     return { interactions, jobsById };
   }
 
-  function scanAll() {
+  function scanAll(onlyConversation = null) {
     const allJobs = new Map();
     const convIds = new Set();
 
@@ -1277,6 +1274,7 @@ function createTranscriptScanner(brainDir) {
     for (const dirent of dirs) {
       if (!dirent.isDirectory()) continue;
       const convId = dirent.name;
+      if (onlyConversation !== null && convId !== onlyConversation) continue;
       const logPath = path.join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
       if (!fs.existsSync(logPath)) continue;
 
@@ -1478,6 +1476,7 @@ export function createCodexVizCollector(env = process.env) {
     cacheFile: paths.translationCacheFile,
     gatewayUrl: env.MAGPIE_GATEWAY_URL || 'http://127.0.0.1:3425',
     apiKey: env.MAGPIE_API_KEY || 'magpie',
+    acquireLocalLease: () => stateStore.tryAcquireRepoWriteLock('strata:slot', { jobId: 'viz:translation' }),
     // Passively probe if Local Qwen4 is ALREADY running & idle in the background; NEVER auto-start Qwen4 or contend with an active 1-slot local job!
     probeLocalStrata: async () => {
       if (stateStore.isRepoWriteLocked('strata:slot')) {
@@ -1493,11 +1492,12 @@ export function createCodexVizCollector(env = process.env) {
     },
     shouldPreferPlus() {
       const q = quotaCache.getCached();
-      if (!q || q.available !== true) return true;
+      if (!q || q.available !== true || q.stale) return false;
       const subStatus = evaluateSubscriptionStatus(q, routingConfig);
-      if (!subStatus.isPlusActive) return false;
-      if (typeof q.primary?.remainingPercent === 'number' && q.primary.remainingPercent <= 5) return false;
-      if (typeof q.secondary?.remainingPercent === 'number' && q.secondary.remainingPercent <= 3) return false;
+      if (!subStatus.isPlusActive || !subStatus.ordinaryUsageAllowed || !subStatus.hasRateLimitData) return false;
+      const reserved = stateStore.getCrossProcessSubscriptionReservation();
+      if (q.primary.remainingPercent - reserved.estimated5hPct <= routingConfig.reserve5hPct) return false;
+      if (q.secondary.remainingPercent - reserved.estimatedWeeklyPct <= routingConfig.reserveWeeklyPct) return false;
       return true;
     },
   });
@@ -1516,34 +1516,64 @@ export function createCodexVizCollector(env = process.env) {
     const raw = readJsonSafe(paths.settingsFile, {});
     return {
       multiplier: sanitizeMultiplier(raw?.multiplier ?? defaultMultiplier),
-      autoTranslate: raw?.autoTranslate === undefined ? true : Boolean(raw.autoTranslate),
+      autoTranslate: raw?.autoTranslate === true,
+      allowCloudTranslation: raw?.allowCloudTranslation === true,
+      metadataOnly: raw?.metadataOnly === true || env.SUBAGENT_HISTORY_MODE === 'metadata',
+      metadataLocked: env.SUBAGENT_HISTORY_MODE === 'metadata',
+      projects: raw?.projects && typeof raw.projects === 'object' ? raw.projects : {},
       translationView: sanitizeTranslationView(raw?.translationView),
     };
   }
 
   function saveSettings(patch = {}) {
     const current = loadSettings();
+    const projectKey = patch.projectKey;
+    if (projectKey && !/^[0-9a-f]{24}$/.test(projectKey)) throw new Error('Invalid translation project');
+    const preferences = {
+      ...(patch.autoTranslate !== undefined ? { autoTranslate: patch.autoTranslate === true } : {}),
+      ...(patch.allowCloudTranslation !== undefined ? { allowCloudTranslation: patch.allowCloudTranslation === true } : {}),
+    };
     const next = {
       ...current,
       ...(patch.multiplier !== undefined ? { multiplier: sanitizeMultiplier(patch.multiplier) } : {}),
-      ...(patch.autoTranslate !== undefined ? { autoTranslate: Boolean(patch.autoTranslate) } : {}),
+      ...(projectKey ? { projects: {
+        ...current.projects,
+        [projectKey]: { ...current.projects[projectKey], ...preferences },
+      } } : preferences),
+      ...(patch.metadataOnly !== undefined ? { metadataOnly: patch.metadataOnly === true } : {}),
       ...(patch.translationView !== undefined
         ? { translationView: sanitizeTranslationView(patch.translationView) }
         : {}),
     };
+    delete next.metadataLocked;
+    if (current.metadataLocked) next.metadataOnly = readJsonSafe(paths.settingsFile, {}).metadataOnly === true;
     fs.mkdirSync(path.dirname(paths.settingsFile), { recursive: true });
-    fs.writeFileSync(paths.settingsFile, JSON.stringify(next, null, 2), 'utf8');
-    return next;
+    writeJsonAtomic(paths.settingsFile, next);
+    lastOverview = null;
+    return loadSettings();
   }
 
-  function collect({ conversationId = '', scope = 'all' } = {}) {
-    const settings = loadSettings();
+  function loadReplies(jobIds) {
+    const artifacts = stateStore.loadJobArtifacts(jobIds);
+    const results = stateStore.loadJobResults(jobIds.filter((jobId) => !artifacts.get(jobId)?.finalMessage?.trim()));
+    return new Map(jobIds.map((jobId) => {
+      const message = artifacts.get(jobId)?.finalMessage?.trim();
+      return [jobId, message ? boundInteractionText(message) : extractTextFromMcpResult(results.get(jobId))];
+    }));
+  }
+
+  function collect({ conversationId = '', scope = 'all', deferReplies = false } = {}) {
+    const { projects, ...settings } = loadSettings();
     const multiplier = settings.multiplier;
-    const persistedJobs = stateStore.loadJobs();
+    const { transcriptJobs, convIds } = settings.metadataOnly ? { transcriptJobs: new Map(), convIds: [] }
+      : transcriptScanner.scanAll(scope === 'current' ? conversationId : null);
+    const persistedJobs = stateStore.loadJobs().filter((record) => scope !== 'current' ||
+      (conversationId && (record.conversationId || transcriptJobs.get(record.jobId)?.conversationId) === conversationId));
     const persistedSessions = stateStore.loadSessions();
-    const persistedArtifacts = stateStore.loadJobArtifacts();
-    const persistedResults = stateStore.loadJobResults();
-    const { transcriptJobs, convIds } = transcriptScanner.scanAll();
+    const missingReplies = settings.metadataOnly || deferReplies ? [] : persistedJobs.filter((record) =>
+      !transcriptJobs.get(record.jobId)?.interactions?.some((item) => item.role === 'codex' && item.terminalStatus && item.text && !item.meta?.placeholder)
+    ).map((record) => record.jobId);
+    const replies = loadReplies(missingReplies);
 
     const mergedById = new Map();
 
@@ -1565,7 +1595,7 @@ export function createCodexVizCollector(env = process.env) {
       for (const pJob of persistedJobs) {
         if (!pJob || !pJob.jobId) continue;
         const existing = mergedById.get(pJob.jobId);
-        const trace = Array.isArray(pJob.trace)
+        const trace = !settings.metadataOnly && Array.isArray(pJob.trace)
           ? pJob.trace.map((t) => ({
               ts: t.ts,
               type: t.type,
@@ -1589,6 +1619,13 @@ export function createCodexVizCollector(env = process.env) {
 
         const merged = {
           jobId: pJob.jobId,
+          batchId: pJob.batchId,
+          stepId: pJob.stepId,
+          phase: pJob.phase,
+          queuedAt: pJob.queuedAt,
+          timings: pJob.timings,
+          scopeSource: pJob.conversationId ? pJob.scopeSource : existing?.conversationId ? 'transcript' : 'unknown',
+          worktreeBase: pJob.worktreeBase,
           kind: pJob.kind || existing?.kind || 'delegate',
           status: resolvedStatus,
           ok: resolvedOk,
@@ -1606,7 +1643,7 @@ export function createCodexVizCollector(env = process.env) {
           sandbox: pJob.sandbox || existing?.sandbox || 'read-only',
           cwd: pJob.cwd || existing?.cwd || null,
           project: extractProjectName(pJob.cwd || existing?.cwd, pJob.originRepoRoot),
-          worktreePath: pJob.worktreePath || existing?.worktreePath || null,
+          worktreePath: pJob.worktreePath || null,
           originRepoRoot: pJob.originRepoRoot || null,
           startedAt: pJob.startedAt || existing?.startedAt || pJob.updatedAt,
           updatedAt: pJob.updatedAt || pJob.finishedAt || pJob.startedAt,
@@ -1618,26 +1655,22 @@ export function createCodexVizCollector(env = process.env) {
                 (pJob.status === 'running' && pJob.startedAt
                   ? Math.max(0, Date.now() - Date.parse(pJob.startedAt))
                   : null),
-          diffStat: pJob.diffStat || existing?.diffStat || '',
+          diffStat: settings.metadataOnly ? '' : pJob.diffStat || existing?.diffStat || '',
           changedFiles:
             Array.isArray(pJob.changedFiles) && pJob.changedFiles.length > 0
               ? pJob.changedFiles
               : existing?.changedFiles || [],
-          error: resolvedError,
+          error: settings.metadataOnly ? null : resolvedError,
           scopeViolationsCount: Number(pJob.scopeViolationsTotal ?? pJob.scopeViolationsCount ?? 0),
-          prompt: existing?.prompt || (pJob.prompt ? boundInteractionText(pJob.prompt) : null),
+          prompt: settings.metadataOnly ? null : existing?.prompt || (pJob.prompt ? boundInteractionText(pJob.prompt) : null),
           interactions: Array.isArray(existing?.interactions) ? existing.interactions.map((it) => ({ ...it })) : [],
           tokenUsage: pJob.tokenUsage || existing?.tokenUsage || null,
-          liveThinkingSummary: pJob.liveThinkingSummary || null,
+          liveThinkingSummary: settings.metadataOnly ? null : pJob.liveThinkingSummary || null,
           trace,
-          source: existing ? 'merged' : 'jobs.json',
+          source: existing ? 'merged' : 'coordinator',
         };
 
-        const artifact = persistedArtifacts.get(pJob.jobId) || null;
-        const persistedReplyText =
-          (typeof artifact?.finalMessage === 'string' && artifact.finalMessage.trim()
-            ? boundInteractionText(artifact.finalMessage.trim())
-            : '') || extractTextFromMcpResult(persistedResults.get(pJob.jobId));
+        const persistedReplyText = replies.get(pJob.jobId);
 
         // Backfill lifecycle interactions missing from the transcript.
         if (merged.interactions.length === 0) {
@@ -1676,7 +1709,7 @@ export function createCodexVizCollector(env = process.env) {
           const terminalStatus = merged.status;
           const action = classifyTerminalAction(terminalStatus, merged.ok, merged.error);
           const resolvedReply = persistedReplyText || merged.error || merged.diffStat || '';
-          const isPlaceholder = !resolvedReply;
+          const isPlaceholder = deferReplies || !resolvedReply;
           merged.interactions.push({
             ts: merged.finishedAt || merged.updatedAt,
             role: 'codex',
@@ -1693,17 +1726,22 @@ export function createCodexVizCollector(env = process.env) {
           }
         }
 
+        if (settings.metadataOnly) merged.interactions = [];
         mergedById.set(pJob.jobId, merged);
       }
     }
 
     // Enrich missing tokenUsage / prompt from Codex sqlite + rollout jsonl
     const allMerged = Array.from(mergedById.values());
-    const threadIds = [...new Set(allMerged.map((j) => j.threadId).filter(Boolean))];
+    const threadCounts = new Map();
+    for (const job of allMerged) {
+      if (job.threadId) threadCounts.set(job.threadId, (threadCounts.get(job.threadId) ?? 0) + 1);
+    }
+    const threadIds = settings.metadataOnly ? [] : [...threadCounts.keys()];
     const sqliteThreads = codexStoreReader.lookupThreads(threadIds);
 
     for (const job of allMerged) {
-      if (!job.threadId) continue;
+      if (!job.threadId || threadCounts.get(job.threadId) !== 1) continue;
       const tRow = sqliteThreads.get(job.threadId);
       if (tRow) {
         if (!job.prompt && tRow.first_user_message) {
@@ -1711,14 +1749,12 @@ export function createCodexVizCollector(env = process.env) {
         }
         const rollout = codexStoreReader.readRolloutSummary(tRow.rollout_path);
         if (rollout) {
-          if (!job.tokenUsage && rollout.tokenUsage) {
-            job.tokenUsage = rollout.tokenUsage;
-          }
+          if (!job.tokenUsage && rollout.tokenUsage) job.threadUsage = rollout.tokenUsage;
           if (!job.prompt && rollout.firstPrompt) {
             job.prompt = boundInteractionText(String(rollout.firstPrompt));
           }
         } else if (!job.tokenUsage && typeof tRow.tokens_used === 'number' && tRow.tokens_used > 0) {
-          job.tokenUsage = normalizeUsage({ input_tokens: tRow.tokens_used });
+          job.threadTotalTokens = tRow.tokens_used;
         }
         if (job.prompt && Array.isArray(job.interactions)) {
           const dispatchItem = job.interactions.find(
@@ -1738,7 +1774,7 @@ export function createCodexVizCollector(env = process.env) {
           );
           if (terminalItem) {
             terminalItem.text = boundInteractionText(String(rollout.finalAnswer));
-            if (terminalItem.meta?.placeholder) terminalItem.meta = { ...terminalItem.meta, placeholder: false };
+            if (terminalItem.meta?.placeholder) terminalItem.meta = { ...terminalItem.meta, placeholder: deferReplies };
           }
         }
       }
@@ -1748,7 +1784,7 @@ export function createCodexVizCollector(env = process.env) {
     const hasCurrentConvJobs = Boolean(
       conversationId && allMerged.some((j) => j.conversationId === conversationId)
     );
-    const effectiveScope = scope === 'current' && hasCurrentConvJobs ? 'current' : 'all';
+    const effectiveScope = scope === 'current' ? 'current' : 'all';
 
     let visibleJobs =
       effectiveScope === 'current'
@@ -1872,7 +1908,7 @@ export function createCodexVizCollector(env = process.env) {
     const sessions = (Array.isArray(persistedSessions) ? persistedSessions : []).filter((s) =>
       effectiveScope === 'current' ? s.conversationId === conversationId : true
     );
-    const uncleanedWorktrees = visibleJobs.filter((j) => Boolean(j.worktreePath)).length;
+    const uncleanedWorktrees = new Set(visibleJobs.filter((job) => job.worktreePath).map((job) => normalizeCwdKey(job.worktreePath))).size;
 
     // Synchronously attach persisted Chinese translations (0 token overhead)
     translator.attachCachedTranslations(visibleJobs);
@@ -1924,7 +1960,9 @@ export function createCodexVizCollector(env = process.env) {
         job.threadId ||
         (job.sessionKey ? sessionToThread.get(`${job.conversationId || 'global'}:${job.sessionKey}`) : null);
       // Group all subagent dispatches inside the same Antigravity conversation into one unified multi-agent group chat
-      const flowId = job.conversationId
+      const flowId = job.batchId
+        ? `batch:${job.conversationId || 'unknown'}:${job.batchId}`
+        : job.conversationId
         ? `conv:${job.conversationId}`
         : resolvedThread
         ? `thread:${resolvedThread}`
@@ -1944,6 +1982,13 @@ export function createCodexVizCollector(env = process.env) {
       const first = turns[0];
       const latest = turns[turns.length - 1];
       const anyRunning = turns.some((t) => t.status === 'running');
+      const failures = turns.filter((turn) => turn.status !== 'running' && !turn.ok);
+      const completedCount = turns.filter((turn) => turn.ok && turn.status !== 'running').length;
+      const finalTurn = turns.reduce((last, turn) => Date.parse(turn.finishedAt || turn.updatedAt) >
+        Date.parse(last.finishedAt || last.updatedAt) ? turn : last);
+      const finishedAt = anyRunning ? null : finalTurn.finishedAt || finalTurn.updatedAt || null;
+      const wallMs = (anyRunning ? Date.now() : Date.parse(finishedAt)) - Date.parse(first.startedAt);
+      const activeTurn = turns.findLast((turn) => turn.status === 'running') || finalTurn;
 
       let durSum = 0;
       let hasDur = false;
@@ -1975,22 +2020,23 @@ export function createCodexVizCollector(env = process.env) {
       let measuredSubTurns = 0;
       let quota5hSum = 0;
       let quotaWkSum = 0;
-      let hasQuotaUsage = false;
+      let knownFiveHour = 0;
+      let knownWeekly = 0;
 
       const resolveTurnQuota = (turn) => {
         if (turn.route !== 'subscription') return null;
-        const measured = turn.quotaUsage?.measured === true;
-        const est5h = Number(turn.routeEstimate?.estimated5hPct);
-        const estWk = Number(turn.routeEstimate?.estimatedWeeklyPct);
-        const m5h = typeof turn.quotaUsage?.used5hPct === 'number' ? turn.quotaUsage.used5hPct : null;
-        const mWk = typeof turn.quotaUsage?.usedWeeklyPct === 'number' ? turn.quotaUsage.usedWeeklyPct : null;
+        const measured = turn.quotaUsage?.basis === 'per_job' && turn.quotaUsage?.measured === true;
+        const est5h = turn.routeEstimate?.estimated5hPct;
+        const estWk = turn.routeEstimate?.estimatedWeeklyPct;
+        const m5h = measured && typeof turn.quotaUsage?.used5hPct === 'number' ? turn.quotaUsage.used5hPct : null;
+        const mWk = measured && typeof turn.quotaUsage?.usedWeeklyPct === 'number' ? turn.quotaUsage.usedWeeklyPct : null;
         const used5hPct = m5h !== null ? m5h : (Number.isFinite(est5h) ? est5h : null);
         const usedWeeklyPct = mWk !== null ? mWk : (Number.isFinite(estWk) ? estWk : null);
         if (used5hPct === null && usedWeeklyPct === null) return null;
         return {
           measured: measured && m5h !== null && mWk !== null,
-          used5hPct: used5hPct !== null ? Number(used5hPct.toFixed(1)) : 0,
-          usedWeeklyPct: usedWeeklyPct !== null ? Number(usedWeeklyPct.toFixed(1)) : 0,
+          used5hPct: used5hPct !== null ? Number(used5hPct.toFixed(1)) : null,
+          usedWeeklyPct: usedWeeklyPct !== null ? Number(usedWeeklyPct.toFixed(1)) : null,
         };
       };
 
@@ -2001,7 +2047,8 @@ export function createCodexVizCollector(env = process.env) {
         if (turn.route === 'subscription') {
           subTurns += 1;
           if (turnQuota) {
-            hasQuotaUsage = true;
+            if (turnQuota.used5hPct !== null) knownFiveHour++;
+            if (turnQuota.usedWeeklyPct !== null) knownWeekly++;
             quota5hSum += turnQuota.used5hPct || 0;
             quotaWkSum += turnQuota.usedWeeklyPct || 0;
             if (turnQuota.measured) measuredSubTurns += 1;
@@ -2040,6 +2087,14 @@ export function createCodexVizCollector(env = process.env) {
         turnSummaries.push({
           turnIndex,
           jobId: turn.jobId,
+          stepId: turn.stepId,
+          phase: turn.phase,
+          timings: turn.timings,
+          queuedAt: turn.queuedAt,
+          scopeSource: turn.scopeSource,
+          cwd: turn.cwd,
+          worktreePath: turn.kind === 'review' ? null : turn.worktreePath,
+          worktreeBase: turn.worktreeBase,
           status: turn.status,
           ok: turn.ok,
           durationMs: turn.durationMs,
@@ -2047,6 +2102,7 @@ export function createCodexVizCollector(env = process.env) {
           route: turn.route || null,
           routeReason: turn.routeReason || null,
           quotaUsage: turnQuota,
+          accountWindow: turn.quotaUsage?.basis === 'account_window' ? turn.quotaUsage : null,
           reasoningEffort: turn.reasoningEffort,
           cacheHitRatio: turn.tokenUsage?.cacheHitRatio ?? null,
           actualUsd: turn.cost?.actualUsd ?? null,
@@ -2090,11 +2146,11 @@ export function createCodexVizCollector(env = process.env) {
           }
         : null;
 
-      const mergedQuotaUsage = hasQuotaUsage
+      const mergedQuotaUsage = knownFiveHour || knownWeekly
         ? {
             measured: subTurns > 0 && measuredSubTurns === subTurns,
-            used5hPct: Number(quota5hSum.toFixed(1)),
-            usedWeeklyPct: Number(quotaWkSum.toFixed(1)),
+            used5hPct: knownFiveHour === subTurns ? Number(quota5hSum.toFixed(1)) : null,
+            usedWeeklyPct: knownWeekly === subTurns ? Number(quotaWkSum.toFixed(1)) : null,
           }
         : null;
 
@@ -2111,7 +2167,7 @@ export function createCodexVizCollector(env = process.env) {
         : null;
 
       const firstWithPrompt = turns.find((t) => t.prompt) || first;
-      const latestWithWorktree = [...turns].reverse().find((t) => t.worktreePath) || null;
+      const latestWithWorktree = turns.findLast((turn) => turn.worktreePath && turn.kind !== 'review') || null;
 
       let liveActivity = null;
       if (anyRunning) {
@@ -2132,7 +2188,7 @@ export function createCodexVizCollector(env = process.env) {
           type: activity?.type || 'running',
           text: activity ? activity.text ?? '' : '正在思考并执行任务…',
           ts: activity?.ts || latest.updatedAt || latest.startedAt,
-          elapsedMs: Math.max(0, Date.now() - Date.parse(latest.startedAt)) || 0,
+          elapsedMs: Math.max(0, Date.now() - Date.parse(activeTurn.startedAt)) || 0,
         };
       }
 
@@ -2159,9 +2215,15 @@ export function createCodexVizCollector(env = process.env) {
       const runningJobIds = runningTurns.map((t) => t.jobId);
       const activeCancelJobId = runningJobIds.at(-1) || null;
       const activeWorktreeJobId = latestWithWorktree?.jobId || null;
+      const roots = new Set(turns.map((turn) => turn.originRepoRoot || turn.cwd).filter(Boolean).map((root) => normalizeCwdKey(root)));
+      const projectKey = roots.size === 1 ? createHash('sha256').update([...roots][0]).digest('hex').slice(0, 24) : null;
+      const preferences = projectKey && projects[projectKey] || {};
 
       threads.push({
         id: flowId,
+        projectKey,
+        autoTranslate: roots.size <= 1 && (preferences.autoTranslate ?? settings.autoTranslate) === true,
+        allowCloudTranslation: !hasLocal && roots.size <= 1 && (preferences.allowCloudTranslation ?? settings.allowCloudTranslation) === true,
         jobId: latest.jobId,
         jobIds: turns.map((t) => t.jobId),
         runningJobIds,
@@ -2176,8 +2238,11 @@ export function createCodexVizCollector(env = process.env) {
         isMultiAgent: participants.length > 1,
         kind: latest.kind,
         mode: latest.mode || (latest.kind === 'direct' ? 'direct' : 'agent'),
-        status: anyRunning ? 'running' : latest.status,
-        ok: anyRunning ? false : latest.ok,
+        status: anyRunning ? 'running' : failures.length && completedCount ? 'partial_failure' : failures[0]?.status || latest.status,
+        ok: !anyRunning && failures.length === 0,
+        completedCount,
+        failedCount: failures.length,
+        batchId: first.batchId,
         conversationId: latest.conversationId || first.conversationId || null,
         sessionKey: turns.find((t) => t.sessionKey)?.sessionKey || null,
         threadId: turns.find((t) => t.threadId)?.threadId || null,
@@ -2192,14 +2257,15 @@ export function createCodexVizCollector(env = process.env) {
         project: extractProjectName(latest.cwd || first.cwd, latest.originRepoRoot || first.originRepoRoot),
         worktreePath: latestWithWorktree?.worktreePath || null,
         startedAt: first.startedAt,
-        updatedAt: latest.updatedAt || latest.finishedAt || latest.startedAt,
-        finishedAt: anyRunning ? null : latest.finishedAt || latest.updatedAt || null,
-        durationMs: hasDur ? durSum : latest.durationMs,
-        error: latest.error || null,
+        updatedAt: finalTurn.updatedAt || finalTurn.finishedAt || finalTurn.startedAt,
+        finishedAt,
+        durationMs: Number.isFinite(wallMs) && wallMs >= 0 ? wallMs : latest.durationMs,
+        computeMs: hasDur ? durSum : null,
+        error: failures.find((turn) => turn.error)?.error || null,
         scopeViolationsCount,
         liveActivity,
-        liveThinkingSummary: anyRunning ? latest.liveThinkingSummary || null : null,
-        liveProcessSteps: anyRunning ? latest.processSteps.slice(-12) : [],
+        liveThinkingSummary: anyRunning ? activeTurn.liveThinkingSummary || null : null,
+        liveProcessSteps: anyRunning ? activeTurn.processSteps.slice(-12) : [],
         prompt: firstWithPrompt.prompt || null,
         promptZh: firstWithPrompt.promptZh || null,
         snippetZh: firstWithPrompt.snippetZh || null,
@@ -2280,6 +2346,70 @@ export function createCodexVizCollector(env = process.env) {
     };
   }
 
+  function fillSelectedReplies(flow) {
+    const missing = flow.interactions.filter((item) => item.role === 'codex' && item.terminalStatus && (!item.text || item.meta?.placeholder));
+    const replies = loadReplies([...new Set(missing.map((item) => item.turnJobId))]);
+    for (const item of missing) {
+      const text = replies.get(item.turnJobId);
+      if (!text) continue;
+      item.text = text;
+      item.meta = { ...item.meta, placeholder: false };
+      item.textZh = translator.getCached(text) || null;
+      if (!item.textZh && translator.needsTranslation(text)) flow.hasUntranslated = true;
+    }
+  }
+
+  let lastOverview;
+  function overview({ conversationId = '', scope = 'all', selectedFlowId = null, revision = null, full = false,
+    page = 0, project = 'ALL', changedOnly = false } = {}) {
+    if (full === true) return collect({ conversationId, scope });
+    const stamps = [stateStore.dbPath, stateStore.dbPath + '-wal', paths.settingsFile, paths.translationCacheFile,
+      path.join(paths.codexDataDir, 'jobs.json'), path.join(paths.codexDataDir, 'quota-cache.json')].map((filename) => {
+      const stat = fs.statSync(filename, { throwIfNoEntry: false });
+      return stat ? `${stat.mtimeMs}/${stat.size}` : '';
+    });
+    const key = JSON.stringify([conversationId, scope, stamps]);
+    const maxAge = lastOverview?.data.summary.runningJobs ? 2_000 : 15_000;
+    if (!lastOverview || lastOverview.key !== key || Date.now() - lastOverview.at >= maxAge || !revision) {
+      const data = collect({ conversationId, scope, deferReplies: true });
+      lastOverview = { key, data, at: Date.now(), loaded: new Set(), revision: createHash('sha256').update(key + data.meta.updatedAt).digest('hex').slice(0, 20) };
+    }
+    const { data } = lastOverview;
+    const projects = [...new Set(data.threads.map((flow) => flow.project).filter(Boolean))].sort();
+    const matching = data.threads.filter((flow) => (project === 'ALL' || flow.project === project) &&
+      (!changedOnly || flow.changedFiles.length || flow.diffStat));
+    const pageSize = 60;
+    const pages = Math.max(1, Math.ceil(matching.length / pageSize));
+    const pageIndex = Number.isSafeInteger(page) ? Math.max(0, Math.min(page, pages - 1)) : 0;
+    const visible = matching.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize);
+    const detail = visible.find((flow) => flow.id === selectedFlowId) || visible[0];
+    const currentRevision = `${lastOverview.revision}:${JSON.stringify([detail?.id, pageIndex, project, changedOnly])}`;
+    if (revision === currentRevision) return { unchanged: true, meta: { revision } };
+    if (detail && !data.meta.settings.metadataOnly && !lastOverview.loaded.has(detail.id)) {
+      fillSelectedReplies(detail);
+      lastOverview.loaded.add(detail.id);
+    }
+    return {
+      ...data,
+      meta: { ...data.meta, revision: currentRevision },
+      pageInfo: { projects, page: pageIndex, pages, pageSize, matches: matching.length },
+      jobs: data.jobs.slice(0, 24).map((job) => ({
+        jobId: job.jobId, flowId: job.flowId, conversationId: job.conversationId,
+        kind: job.kind, status: job.status, ok: job.ok, reasoningEffort: job.reasoningEffort, modelShort: job.modelShort,
+        startedAt: job.startedAt, finishedAt: job.finishedAt, durationMs: job.durationMs,
+      })),
+      threads: visible.map((flow) => {
+        if (flow === detail) return flow;
+        const { turns, trace, processSteps, interactions, liveProcessSteps, mergedTrace, jobIds, runningJobIds, liveActivity, liveThinkingSummary, error, ...summary } = flow;
+        return {
+          ...summary, summaryOnly: true, prompt: flow.prompt?.slice(0, 120), promptZh: flow.promptZh?.slice(0, 120),
+          changedFiles: flow.changedFiles.slice(0, 1), diffStat: flow.diffStat?.slice(0, 100),
+          trace: [], turns: [], interactions: [], processSteps: [], liveProcessSteps: [],
+        };
+      }),
+    };
+  }
+
   async function translateJob({ flowId, jobId, conversationId = '', scope = 'all' } = {}) {
     if (!flowId && !jobId) throw new Error('flowId or jobId is required');
     const overview = collect({ conversationId, scope });
@@ -2288,6 +2418,7 @@ export function createCodexVizCollector(env = process.env) {
       (jobId && overview.threads.find((t) => t.jobIds.includes(jobId))) ||
       null;
     if (!targetFlow) throw new Error('Job or thread not found');
+    if (overview.meta.settings.metadataOnly) throw new Error('仅元数据视图不提供翻译');
 
     const texts = [];
     if (targetFlow.prompt && !targetFlow.promptZh) texts.push(targetFlow.prompt);
@@ -2313,19 +2444,20 @@ export function createCodexVizCollector(env = process.env) {
     }
     texts.push(...stepTexts);
 
-    const allowCloudFallback = !Boolean(targetFlow.hasLocal || targetFlow.route === 'local');
+    const allowCloudFallback = targetFlow.allowCloudTranslation === true;
     const res = await translator.translateTexts(texts, { allowCloudFallback });
     return { ok: true, flowId: targetFlow.id, jobId: targetFlow.jobId, localOnlyBoundary: !allowCloudFallback, ...res };
   }
 
   async function translateSnippets({ conversationId = '', scope = 'all', limit = 20 } = {}) {
     const overview = collect({ conversationId, scope });
+    if (overview.meta.settings.metadataOnly) throw new Error('仅元数据视图不提供翻译');
     const cloudTexts = [];
     const localTexts = [];
     for (const thread of overview.threads.slice(0, limit)) {
       if (!thread.prompt || thread.promptZh || thread.snippetZh) continue;
       const snippet = thread.prompt.replace(/\s+/g, ' ').slice(0, 120);
-      if (thread.hasLocal || thread.route === 'local') {
+      if (!thread.allowCloudTranslation) {
         localTexts.push(snippet);
       } else {
         cloudTexts.push(snippet);
@@ -2396,7 +2528,7 @@ export function createCodexVizCollector(env = process.env) {
       runDoctor({
         dataDir: paths.codexDataDir,
         pluginRoot: PLUGIN_ROOT,
-        serverVersion: '3.1.0',
+        serverVersion: HUB_VERSION,
         requestTimeoutMs: 12_000,
       }),
       probeStrataHealth({ baseUrl: strataConfig.baseUrl, timeoutMs: 800 }),
@@ -2456,38 +2588,7 @@ export function createCodexVizCollector(env = process.env) {
       if (!withdrawn) {
         return { ok: false, error: 'MCP 服务正在后台处理本地 Qwen4 启停请求，请稍后刷新查看状态' };
       }
-      const cfg = resolveStrataConfig(env);
-      if (action === 'start_strata') {
-        const already = await probeStrataHealth({ baseUrl: cfg.baseUrl, timeoutMs: 800 });
-        if (already.available) {
-          return { ok: true, action, started: false, alreadyRunning: true, model: already.model || cfg.model };
-        }
-        const res = await startStrataServer({
-          baseUrl: cfg.baseUrl,
-          startScript: cfg.startScript,
-          startTimeoutMs: cfg.startTimeoutMs,
-        });
-        if (res.started) {
-          stateStore.setStrataRuntime({
-            managed: true,
-            managedPid: res.pid ?? null,
-            startedAt: Date.now(),
-            lastActiveAt: Date.now(),
-            idleStopMs: cfg.idleStopMs,
-          });
-        }
-        return { ok: Boolean(res.available), action, started: Boolean(res.started), bootMs: res.bootMs ?? null, model: res.model };
-      }
-      const res = await stopStrataServer({ baseUrl: cfg.baseUrl, startScript: cfg.startScript, force: true });
-      if (res.stopped) {
-        stateStore.setStrataRuntime({
-          managed: false,
-          managedPid: null,
-          startedAt: null,
-          lastActiveAt: null,
-        });
-      }
-      return { ...res, action };
+      return { ok: false, error: 'MCP 未在线，未执行启停。请先恢复 MCP 服务。' };
     }
 
     const persistedJobs = stateStore.loadJobs();
@@ -2534,14 +2635,13 @@ export function createCodexVizCollector(env = process.env) {
         return { ok: false, error: '未找到关联的托管 Worktree 记录' };
       }
       const targetKey = normalizeCwdKey(wtPath);
-      const wtLease = stateStore.tryAcquireRepoWriteLock(`worktree:${targetKey}`, {
+      const wtLease = stateStore.tryAcquireRepoWriteLock(targetKey, {
         jobId: `viz-wt-integrate:${jobId || sessionKey || 'manual'}`,
         cwd: wtPath,
       });
       if (!wtLease.acquired) {
         return { ok: false, error: '该 Worktree 正被另一个操作占用，请稍后重试' };
       }
-      let originRepoLock = null;
       try {
         const stillLive = stateStore.loadJobs().some(
           (j) =>
@@ -2553,36 +2653,15 @@ export function createCodexVizCollector(env = process.env) {
         if (stillLive) {
           return { ok: false, error: 'Worktree 正被运行中的任务占用，请先等待完成' };
         }
-        if (targetMode !== 'check') {
-          originRepoLock = stateStore.tryAcquireRepoWriteLock(normalizeCwdKey(originRoot), {
-            jobId: `viz-integrate:${jobId || sessionKey || 'manual'}`,
-            cwd: originRoot,
-          });
-          if (!originRepoLock.acquired) {
-            return { ok: false, error: '主仓当前正被另一个写任务占用，请稍后重试合入' };
-          }
-        }
-        const res = await integrateDetachedWorktree({
+        if (targetMode !== 'check') return { ok: false, error: 'MCP 未在线，仅允许预检，未执行合入。' };
+        return await integrateDetachedWorktree({
           worktreePath: wtPath,
           originRepoRoot: originRoot,
           worktreeBase: wtBase,
           dataDir: paths.codexDataDir,
-          mode: targetMode,
+          mode: 'check',
         });
-        if (res.ok && (targetMode === 'apply' || targetMode === 'cherry-pick')) {
-          stateStore.recordWorktreeIntegration({
-            worktreeKey: targetKey,
-            worktreePath: wtPath,
-            jobId: jobId || null,
-            sessionKey: sessionKey || null,
-            targetRepoRoot: originRoot,
-            mode: targetMode,
-            headCommit: res.headCommit,
-          });
-        }
-        return res;
       } finally {
-        originRepoLock?.release();
         wtLease.release();
       }
     }
@@ -2602,82 +2681,7 @@ export function createCodexVizCollector(env = process.env) {
         return { ok: false, error: 'MCP 服务正在后台清理该 Worktree，请稍后刷新查看结果' };
       }
 
-      // Fallback when no live MCP server claimed the request: re-read fresh jobs/sessions under worktree lock
-      const freshJobs = stateStore.loadJobs();
-      const freshTarget = jobId ? freshJobs.find((j) => j.jobId === jobId) : null;
-      const sessions = stateStore.loadSessions();
-      const matchedSess = sessionKey ? sessions.find((s) => s.sessionKey === sessionKey) : null;
-      const wtPath = freshTarget?.worktreePath || matchedSess?.worktreePath || null;
-      const originRoot = freshTarget?.originRepoRoot || matchedSess?.originRepoRoot || null;
-      const wtBase = freshTarget?.worktreeBase || matchedSess?.worktreeBase || null;
-      if (!wtPath || !originRoot) {
-        return { ok: false, error: '未找到关联的托管 Worktree 记录' };
-      }
-      const targetKey = normalizeCwdKey(wtPath);
-      const wtLease = stateStore.tryAcquireRepoWriteLock(`worktree:${targetKey}`, {
-        jobId: `viz-wt-cleanup:${jobId || sessionKey || 'manual'}`,
-        cwd: wtPath,
-      });
-      if (!wtLease.acquired) {
-        return { ok: false, error: '该 Worktree 正被另一个操作占用，请稍后重试' };
-      }
-      try {
-        const stillLive = stateStore.loadJobs().some(
-          (j) =>
-            j.status === 'running' &&
-            j.worktreePath &&
-            normalizeCwdKey(j.worktreePath) === targetKey &&
-            isOwnerAlive(j.ownerPid, j.ownerInstanceId)
-        );
-        if (stillLive) {
-          return { ok: false, error: 'Worktree 正被运行中的任务占用，请先中断任务' };
-        }
-        if (!strictForce && fs.existsSync(wtPath)) {
-          const inspection = await inspectWorktreeChanges({ worktreePath: wtPath, worktreeBase: wtBase });
-          if (inspection.inspectionFailed) {
-            return {
-              ok: false,
-              error: `无法安全检查 Worktree 状态（${inspection.inspectionError || 'git error'}），如需强制删除请再次点击确认强删`,
-            };
-          }
-          if (inspection.hasUnmergedCommits) {
-            const receipt = stateStore.getWorktreeIntegration(targetKey);
-            if (!receipt || (inspection.headCommit && receipt.headCommit !== inspection.headCommit)) {
-              return {
-                ok: false,
-                error: `Worktree 内含有 ${inspection.unmergedCommitCount} 个未合入提交，请先点击“合入主仓”或确认强删`,
-              };
-            }
-          }
-        }
-        const res = await removeDetachedWorktree({
-          originRepoRoot: originRoot,
-          worktreePath: wtPath,
-          dataDir: paths.codexDataDir,
-          force: strictForce,
-        });
-        const nowIso = new Date().toISOString();
-        stateStore.mutateSessions((cur) =>
-          cur.map((s) =>
-            s.worktreePath && normalizeCwdKey(s.worktreePath) === targetKey
-              ? { ...s, worktreePath: null, worktreeCleaned: true }
-              : s
-          )
-        );
-        stateStore.patchJobsByPredicate(
-          (item) => item.worktreePath && normalizeCwdKey(item.worktreePath) === targetKey,
-          (item) => {
-            item.worktreePath = null;
-            item.trace.push({ ts: nowIso, type: 'worktree', text: `removed detached worktree ${wtPath} (via subagent_viz)` });
-            if (item.trace.length > MAX_TRACE_EVENTS) item.trace.shift();
-          }
-        );
-        return { ok: true, removed: res.removed, worktreePath: res.worktreePath };
-      } catch (err) {
-        return { ok: false, error: err?.message || String(err) };
-      } finally {
-        wtLease.release();
-      }
+      return { ok: false, error: 'MCP 未在线，未清理工作树。请先恢复 MCP 服务。' };
     }
 
     // close_session
@@ -2692,6 +2696,7 @@ export function createCodexVizCollector(env = process.env) {
 
   return {
     collect,
+    overview,
     loadSettings,
     saveSettings,
     translateJob,

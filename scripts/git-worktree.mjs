@@ -30,7 +30,7 @@ export function sanitizedGitEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
-function runGitCapture(cwd, args, { timeoutMs = 5_000, optionalLocks = true } = {}) {
+function runGitCapture(cwd, args, { timeoutMs = 5_000, optionalLocks = true, extraEnv = {} } = {}) {
   return new Promise((resolve) => {
     execFile(
       "git",
@@ -40,7 +40,7 @@ function runGitCapture(cwd, args, { timeoutMs = 5_000, optionalLocks = true } = 
         timeout: timeoutMs,
         maxBuffer: 2 * 1024 * 1024,
         windowsHide: true,
-        env: sanitizedGitEnv(optionalLocks ? { GIT_OPTIONAL_LOCKS: "0" } : {}),
+        env: sanitizedGitEnv({ ...(optionalLocks ? { GIT_OPTIONAL_LOCKS: "0" } : {}), ...extraEnv }),
       },
       (err, stdout, stderr) => {
         resolve({
@@ -411,6 +411,7 @@ export async function collectFrozenGitDiff(cwd, base, { beforeSnapshot } = {}) {
 
     const headBefore = beforeSnapshot.head;
     const headAfter = afterSnapshot.head;
+    if ((headBefore && !headAfter) || normalizeCwdKey(beforeSnapshot.repoRoot) !== normalizeCwdKey(afterSnapshot.repoRoot)) return null;
     if (headAfter && headBefore !== headAfter) {
       const diffFrom = headBefore || EMPTY_TREE_SHA;
       const committedRes = await runGitCapture(afterSnapshot.repoRoot, [
@@ -421,28 +422,28 @@ export async function collectFrozenGitDiff(cwd, base, { beforeSnapshot } = {}) {
         "-z",
         diffFrom,
         headAfter,
+        "--",
       ]);
-      if (committedRes.ok) {
-        for (const item of parseRawDiffZ(committedRes.stdout)) {
-          const committed = {
-            path: item.path,
-            ...(item.oldPath ? { oldPath: item.oldPath } : {}),
-            status: "committed",
-            originalStatus: item.status,
-            mode: item.mode === "000000" ? item.oldMode : item.mode,
-            committedInTurn: true,
-          };
-          const existing = seenPaths.get(committed.path);
-          if (!existing) {
-            seenPaths.set(committed.path, committed);
+      if (!committedRes.ok) return null;
+      for (const item of parseRawDiffZ(committedRes.stdout)) {
+        const committed = {
+          path: item.path,
+          ...(item.oldPath ? { oldPath: item.oldPath } : {}),
+          status: "committed",
+          originalStatus: item.status,
+          mode: item.mode === "000000" ? item.oldMode : item.mode,
+          committedInTurn: true,
+        };
+        const existing = seenPaths.get(committed.path);
+        if (!existing) {
+          seenPaths.set(committed.path, committed);
+          allTurnChanged.push(committed);
+        } else {
+          existing.committedInTurn = true;
+          existing.originalStatus = committed.originalStatus;
+          existing.mode ??= committed.mode;
+          if (committed.oldPath && existing.oldPath !== committed.oldPath) {
             allTurnChanged.push(committed);
-          } else {
-            existing.committedInTurn = true;
-            existing.originalStatus = committed.originalStatus;
-            existing.mode ??= committed.mode;
-            if (committed.oldPath && existing.oldPath !== committed.oldPath) {
-              allTurnChanged.push(committed);
-            }
           }
         }
       }
@@ -737,6 +738,9 @@ export async function removeDetachedWorktree({ originRepoRoot, worktreePath, dat
   if (!isDirectChildOfWorktreesDir(worktreePath, dataDir)) {
     throw new Error(`codex-subagent: refusing to remove worktree outside managed directory: ${worktreePath}`);
   }
+  if (!force && fs.existsSync(worktreePath) && (await worktreeCheckpoint(worktreePath)).hasIgnored) {
+    throw new Error("Worktree contains ignored files not covered by Git integration. Inspect them before using force.");
+  }
   const disabledHooksDir = path.resolve(dataDir, ".disabled-hooks");
   fs.mkdirSync(disabledHooksDir, { recursive: true });
 
@@ -812,7 +816,7 @@ export async function inspectWorktreeChanges({ worktreePath, worktreeBase = null
   const unmergedCommits = [];
   let unmergedCommitCount = 0;
   if (worktreeBase && head.hasHead && head.commit && head.commit !== worktreeBase) {
-    const countRes = await runGitCapture(wtRoot, ["rev-list", "--count", `${worktreeBase}..${head.commit}`]);
+    const countRes = await runGitCapture(wtRoot, ["rev-list", "--count", `${worktreeBase}..${head.commit}`, "--"]);
     if (!countRes.ok) {
       inspectionFailed = true;
       inspectionError = inspectionError || (countRes.stderr || "git rev-list --count failed").trim();
@@ -825,8 +829,9 @@ export async function inspectWorktreeChanges({ worktreePath, worktreeBase = null
         "-n",
         "25",
         "--reverse",
-        "--format=%H%x1f%.120s",
+        "--format=%H%x1f%s",
         `${worktreeBase}..${head.commit}`,
+        "--",
       ]);
       if (logRes.ok && logRes.stdout.trim()) {
         for (const line of logRes.stdout.split(/\r?\n/)) {
@@ -836,7 +841,7 @@ export async function inspectWorktreeChanges({ worktreePath, worktreeBase = null
           if (sepIdx > 0) {
             unmergedCommits.push({
               sha: trimmed.slice(0, sepIdx),
-              subject: trimmed.slice(sepIdx + 1),
+              subject: trimmed.slice(sepIdx + 1, sepIdx + 121),
             });
           } else {
             unmergedCommits.push({ sha: trimmed, subject: "" });
@@ -867,19 +872,137 @@ export async function inspectWorktreeChanges({ worktreePath, worktreeBase = null
   };
 }
 
-/**
- * Check or integrate changes (tracked edits, new untracked files, deletions, and/or commits since `worktreeBase`)
- * from a managed detached worktree back into `originRepoRoot` without mutating the worktree's own index
- * and without writing conflict markers into `originRepoRoot` on failure.
- */
-export async function integrateDetachedWorktree({
+export async function worktreeCheckpoint(worktreePath) {
+  const [head, status, index] = await Promise.all([
+    probeHeadCommit(worktreePath),
+    runGitCapture(worktreePath, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all", "--ignored=matching"]),
+    runGitBuffer(worktreePath, ["ls-files", "--stage", "-z"]),
+  ]);
+  if (!head.commit || !status.ok || !index.ok) throw new Error("Could not verify worktree HEAD, index and file state");
+  const digest = createHash("sha256").update(head.commit).update(index.stdout).update(status.stdout);
+  const staged = new Set();
+  const unstaged = new Set();
+  let hasIgnored = false;
+  for (const entry of status.stdout.split("\0").filter(Boolean)) {
+    const name = entry.slice(3);
+    const flags = entry.slice(0, 2);
+    if (flags === "!!") {
+      hasIgnored = true;
+      continue;
+    }
+    if (flags.includes("U") || flags === "AA" || flags === "DD") throw new Error("Resolve unmerged index entries first");
+    if (flags[0] !== " " && flags[0] !== "?") staged.add(name);
+    if (flags[1] !== " ") unstaged.add(name);
+    if (flags.includes("D")) continue;
+    const fullPath = path.join(worktreePath, name);
+    const stat = fs.lstatSync(fullPath);
+    if (!stat.isFile()) throw new Error(`Cannot snapshot non-regular worktree entry: ${name}`);
+    digest.update(JSON.stringify([name, stat.size, stat.mode]));
+    for await (const chunk of fs.createReadStream(fullPath)) digest.update(chunk);
+  }
+  const overlap = [...staged].filter((name) => unstaged.has(name));
+  return { fingerprint: digest.digest("hex"), headCommit: head.commit, overlap, hasIgnored, dirty: staged.size + unstaged.size > 0 };
+}
+
+export async function integrateDetachedWorktree(options) {
+  const canonical = await assertManagedWorktreeValid(options);
+  const checkpoint = await worktreeCheckpoint(canonical);
+  const mode = options.mode ?? "check";
+  if (checkpoint.overlap.length) {
+    return { ok: false, clean: false, mode, error: `Staged and unstaged versions overlap; preserve and reconcile them first: ${checkpoint.overlap.slice(0, 10).join(", ")}` };
+  }
+  if (options.expectedSnapshot && checkpoint.fingerprint !== options.expectedSnapshot) {
+    return { ok: false, clean: false, mode, error: "Worktree changed since verification; re-run verification before integration." };
+  }
+  const result = await runIntegration({ ...options, worktreePath: canonical, checkpoint });
+  if (!result.ok) return result;
+  const after = await worktreeCheckpoint(canonical).catch(() => null);
+  const sourceStable = after?.fingerprint === checkpoint.fingerprint;
+  return {
+    ...result,
+    snapshot: checkpoint.fingerprint,
+    sourceStable,
+    applied: mode !== "check" && !result.noop,
+    cleanupEligible: mode !== "check" && sourceStable && !result.noop && !checkpoint.hasIgnored &&
+      !(checkpoint.dirty && result.unmergedCommits?.length),
+    ...(!sourceStable ? { warning: "Source changed during integration; retained worktree for inspection." } : {}),
+  };
+}
+
+async function captureWorktreeTree(worktreePath, dataDir) {
+  const canonicalWorktree = path.resolve(worktreePath);
+  const gitIndexProbe = await runGitCapture(canonicalWorktree, ["rev-parse", "--git-path", "index"]);
+  const rawIndexPath = gitIndexProbe.ok ? gitIndexProbe.stdout.trim() : "";
+  const resolvedIndexPath = rawIndexPath ? path.resolve(canonicalWorktree, rawIndexPath) : "";
+  if (!resolvedIndexPath) throw new Error("Cannot locate the worktree index while capturing seed tree");
+  const tempIndexPath = path.join(path.resolve(dataDir), `.tmp-seed-idx-${process.pid}-${randomUUID().slice(0, 8)}`);
+  try {
+    fs.copyFileSync(resolvedIndexPath, tempIndexPath);
+    const disabledHooksDir = path.resolve(dataDir, ".disabled-hooks");
+    fs.mkdirSync(disabledHooksDir, { recursive: true });
+    const wtFilterFlags = await collectFilterDisableFlags(canonicalWorktree);
+    const wtSafetyFlags = ["-c", `core.hooksPath=${disabledHooksDir}`, ...wtFilterFlags];
+    const addRes = await runGitBuffer(canonicalWorktree, [...wtSafetyFlags, "add", "-A"], {
+      extraEnv: { GIT_INDEX_FILE: tempIndexPath },
+    });
+    if (!addRes.ok) {
+      throw new Error(`Failed to stage seeded worktree tree: ${addRes.stderr.trim().slice(0, 500)}`);
+    }
+    const treeRes = await runGitCapture(canonicalWorktree, ["write-tree"], {
+      extraEnv: { GIT_INDEX_FILE: tempIndexPath },
+    });
+    if (!treeRes.ok || !treeRes.stdout.trim()) {
+      throw new Error(`Failed to capture seeded worktree tree: ${(treeRes.stderr || "").trim().slice(0, 500)}`);
+    }
+    return treeRes.stdout.trim();
+  } finally {
+    try {
+      fs.rmSync(tempIndexPath, { force: true });
+    } catch {}
+  }
+}
+
+export async function seedWorktree({ target, sources, steps = null, dataDir }) {
+  const planSteps = Array.isArray(steps)
+    ? steps
+    : (Array.isArray(sources) ? sources : []).map((source) => ({ source, incremental: false }));
+  const seen = new Set();
+  for (const step of planSteps) {
+    const source = step.source;
+    const key = normalizeCwdKey(source.worktreePath);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!source.originRepoRoot || normalizeCwdKey(source.originRepoRoot) !== normalizeCwdKey(target.originRepoRoot) ||
+        !source.worktreeBase || source.worktreeBase !== target.worktreeBase) {
+      throw new Error("Snapshot dependencies require the same repository and base commit");
+    }
+    await assertManagedWorktreeValid({ ...source, dataDir });
+    const before = await worktreeCheckpoint(source.worktreePath);
+    if (!source.outputSnapshot || before.fingerprint !== source.outputSnapshot || before.overlap.length) {
+      throw new Error(`Upstream snapshot ${source.jobId} changed, is ambiguous, or has no recorded fingerprint`);
+    }
+    const diffBase = step.incremental && source.seedTree ? source.seedTree : null;
+    const snapshot = await runIntegration({ ...source, mode: "snapshot", dataDir, checkpoint: before, diffBase });
+    const after = await worktreeCheckpoint(source.worktreePath);
+    if (!snapshot.ok || after.fingerprint !== before.fingerprint) throw new Error(snapshot.error || "Upstream changed during snapshot");
+    if (snapshot.noop) continue;
+    const applied = await runGitBuffer(target.worktreePath, ["apply", "--binary", "-"], { inputBuffer: snapshot.patchBuffer });
+    if (!applied.ok) throw new Error(`Conflicting upstream snapshot ${source.jobId}: ${applied.stderr.slice(0, 500)}`);
+  }
+  const seedTree = await captureWorktreeTree(target.worktreePath, dataDir);
+  return { seedTree };
+}
+
+async function runIntegration({
   worktreePath,
   originRepoRoot,
   worktreeBase = null,
   dataDir,
   mode = "check",
+  checkpoint,
+  diffBase = null,
 }) {
-  if (!["check", "apply", "cherry-pick"].includes(mode)) {
+  if (!["check", "apply", "cherry-pick", "snapshot"].includes(mode)) {
     throw new Error(`subagent-hub: unsupported worktree integration mode "${String(mode)}" (expected check, apply, or cherry-pick)`);
   }
   if (!dataDir) {
@@ -897,7 +1020,7 @@ export async function integrateDetachedWorktree({
       error: `Worktree state inspection failed: ${inspection.inspectionError || "unknown git error"}`,
     };
   }
-  if (!inspection.hasChanges) {
+  if (!diffBase && !inspection.hasChanges) {
     return {
       ok: true,
       mode,
@@ -948,17 +1071,19 @@ export async function integrateDetachedWorktree({
     }
     // Refuse to run cherry-pick if target repo already has an active sequencer/merge/rebase state,
     // so failure handling never aborts a pre-existing user operation.
-    const [cpHead, mergeHead, revertHead, rebaseMergePath, rebaseApplyPath] = await Promise.all([
+    const [cpHead, mergeHead, revertHead, rebaseMergePath, rebaseApplyPath, sequencer] = await Promise.all([
       runGitCapture(canonicalOrigin, ["rev-parse", "--verify", "-q", "CHERRY_PICK_HEAD"]),
       runGitCapture(canonicalOrigin, ["rev-parse", "--verify", "-q", "MERGE_HEAD"]),
       runGitCapture(canonicalOrigin, ["rev-parse", "--verify", "-q", "REVERT_HEAD"]),
       runGitCapture(canonicalOrigin, ["rev-parse", "--git-path", "rebase-merge"]),
       runGitCapture(canonicalOrigin, ["rev-parse", "--git-path", "rebase-apply"]),
+      runGitCapture(canonicalOrigin, ["rev-parse", "--git-path", "sequencer"]),
     ]);
     const hasActiveRebase =
       (rebaseMergePath.ok && rebaseMergePath.stdout.trim() && fs.existsSync(path.resolve(canonicalOrigin, rebaseMergePath.stdout.trim()))) ||
       (rebaseApplyPath.ok && rebaseApplyPath.stdout.trim() && fs.existsSync(path.resolve(canonicalOrigin, rebaseApplyPath.stdout.trim())));
-    if (cpHead.ok || mergeHead.ok || revertHead.ok || hasActiveRebase) {
+    if (cpHead.ok || mergeHead.ok || revertHead.ok || hasActiveRebase || !sequencer.ok ||
+        fs.existsSync(path.resolve(canonicalOrigin, sequencer.stdout.trim()))) {
       return {
         ok: false,
         mode,
@@ -972,18 +1097,26 @@ export async function integrateDetachedWorktree({
         error: "Target repository already has an in-progress cherry-pick, merge, revert, or rebase; resolve or abort it first.",
       };
     }
+    const originStatus = await runGitCapture(canonicalOrigin, ["status", "--porcelain", "-z"]);
+    if (!originStatus.ok || originStatus.stdout) {
+      return { ok: false, mode, clean: false, error: "Cherry-pick requires a clean target worktree and index." };
+    }
+    if ((await worktreeCheckpoint(canonicalWorktree)).fingerprint !== checkpoint.fingerprint) {
+      throw new Error("Worktree changed during cherry-pick preparation");
+    }
     const cpRes = await runGitCapture(
       canonicalOrigin,
-      [...originSafetyFlags, "cherry-pick", `${worktreeBase}..${inspection.headCommit}`],
+      [...originSafetyFlags, "cherry-pick", `${worktreeBase}..${inspection.headCommit}`, "--"],
       { timeoutMs: 30_000, optionalLocks: false }
     );
     if (!cpRes.ok) {
-      await runGitCapture(canonicalOrigin, [...originSafetyFlags, "cherry-pick", "--abort"], { optionalLocks: false });
+      const rollback = await runGitCapture(canonicalOrigin, [...originSafetyFlags, "cherry-pick", "--abort"], { optionalLocks: false });
       return {
         ok: false,
         mode,
         noop: false,
         clean: false,
+        rollbackConfirmed: rollback.ok,
         headCommit: inspection.headCommit,
         baseCommit: worktreeBase,
         changedFiles: inspection.changedFiles,
@@ -1006,7 +1139,7 @@ export async function integrateDetachedWorktree({
   }
 
   // Snapshot the full worktree state (commits + staged + unstaged + untracked) using an isolated temporary GIT_INDEX_FILE
-  const baseRef = worktreeBase || inspection.headCommit || EMPTY_TREE_SHA;
+  const baseRef = diffBase || worktreeBase || inspection.headCommit || EMPTY_TREE_SHA;
   const gitIndexProbe = await runGitCapture(canonicalWorktree, ["rev-parse", "--git-path", "index"]);
   const rawIndexPath = gitIndexProbe.ok ? gitIndexProbe.stdout.trim() : "";
   const resolvedIndexPath = rawIndexPath ? path.resolve(canonicalWorktree, rawIndexPath) : "";
@@ -1014,9 +1147,8 @@ export async function integrateDetachedWorktree({
 
   let patchBuffer;
   try {
-    if (resolvedIndexPath && fs.existsSync(resolvedIndexPath)) {
-      fs.copyFileSync(resolvedIndexPath, tempIndexPath);
-    }
+    if (!resolvedIndexPath) throw new Error("Cannot locate the worktree index");
+    fs.copyFileSync(resolvedIndexPath, tempIndexPath);
     const wtFilterFlags = await collectFilterDisableFlags(canonicalWorktree);
     const wtSafetyFlags = ["-c", `core.hooksPath=${disabledHooksDir}`, ...wtFilterFlags];
     const addRes = await runGitBuffer(canonicalWorktree, [...wtSafetyFlags, "add", "-A"], {
@@ -1034,7 +1166,7 @@ export async function integrateDetachedWorktree({
 
     const rawDiffRes = await runGitBuffer(
       canonicalWorktree,
-      ["diff", "--cached", "--raw", "--no-ext-diff", "--no-textconv", "-z", baseRef],
+      ["diff", "--cached", "--raw", "--no-ext-diff", "--no-textconv", "-z", baseRef, "--"],
       { extraEnv: { GIT_INDEX_FILE: tempIndexPath } }
     );
     if (!rawDiffRes.ok) {
@@ -1069,7 +1201,7 @@ export async function integrateDetachedWorktree({
 
     const diffRes = await runGitBuffer(
       canonicalWorktree,
-      ["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", baseRef],
+      ["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", baseRef, "--"],
       { extraEnv: { GIT_INDEX_FILE: tempIndexPath } }
     );
     if (!diffRes.ok) {
@@ -1088,6 +1220,9 @@ export async function integrateDetachedWorktree({
     } catch {}
   }
 
+  if ((await worktreeCheckpoint(canonicalWorktree)).fingerprint !== checkpoint.fingerprint) {
+    throw new Error("Worktree changed while preparing the patch; retry after edits have stopped.");
+  }
   if (!patchBuffer || patchBuffer.length === 0) {
     return {
       ok: true,
@@ -1103,6 +1238,7 @@ export async function integrateDetachedWorktree({
     };
   }
 
+  if (mode === "snapshot") return { ok: true, patchBuffer };
   const directCheck = await runGitBuffer(
     canonicalOrigin,
     [...originSafetyFlags, "apply", "--check", "--binary", "-"],
@@ -1139,7 +1275,7 @@ export async function integrateDetachedWorktree({
           if (cached3Way.ok && unmergedCheck.ok && !unmergedCheck.stdout.trim()) {
             const rebasedDiff = await runGitBuffer(
               canonicalOrigin,
-              ["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", originHead.commit],
+              ["diff", "--cached", "--binary", "--full-index", "--no-ext-diff", "--no-textconv", originHead.commit, "--"],
               { extraEnv: { GIT_INDEX_FILE: tempOriginIdx } }
             );
             if (rebasedDiff.ok) {
@@ -1219,6 +1355,9 @@ export async function integrateDetachedWorktree({
     };
   }
 
+  if ((await worktreeCheckpoint(canonicalWorktree)).fingerprint !== checkpoint.fingerprint) {
+    throw new Error("Worktree changed after conflict checks; refusing to apply.");
+  }
   const applyRes = await runGitBuffer(
     canonicalOrigin,
     [...originSafetyFlags, "apply", "--binary", "-"],
@@ -1239,6 +1378,12 @@ export async function integrateDetachedWorktree({
     };
   }
 
+  const verified = await runGitBuffer(canonicalOrigin, [...originSafetyFlags, "apply", "--reverse", "--check", "--binary", "-"], {
+    inputBuffer: effectiveApplyBuffer,
+  });
+  if (!verified.ok) {
+    return { ok: false, applied: true, clean: false, mode, error: "Patch applied but target verification failed; retained worktree. Inspect before retrying." };
+  }
   return {
     ok: true,
     mode,

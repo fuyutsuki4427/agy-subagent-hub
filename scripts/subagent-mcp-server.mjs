@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
+import { HUB_VERSION as SERVER_VERSION } from "./version.mjs";
 import { fileURLToPath } from "node:url";
 import {
   DEFAULT_WARM_IDLE_MS,
@@ -19,11 +20,15 @@ import {
   validateThreadId,
 } from "./codex-app-client.mjs";
 import {
+  DEFAULT_AUDIT_MODEL,
+  DEFAULT_AUDIT_REASONING_EFFORT,
+  DEFAULT_AUDIT_RELAY_MODEL,
   DEFAULT_MODEL,
   DEFAULT_REASONING_EFFORT,
   buildLaunchFlags,
   normalizeModel,
   normalizeReasoningEffort,
+  planReview,
   resolveCodexExecutable,
   runCodexReview,
 } from "./codex-runner.mjs";
@@ -39,7 +44,10 @@ import {
   resolveSubdirInWorktree,
   resolveWorktreesRoot,
   revertScopedViolations,
+  seedWorktree,
+  worktreeCheckpoint,
 } from "./git-worktree.mjs";
+import { acquireSession, batchResult, initializeJob, pagedResult, planSnapshotComposition, selectSnapshotSources, singleResult, waitBudgetSec } from "./job-protocol.mjs";
 import { assertUsableCwd, normalizeCwdKey, validateLocalImages, validateOutputSchema } from "./local-path-guard.mjs";
 import {
   DEFAULT_DIRECT_MAX_TOKENS,
@@ -60,12 +68,15 @@ import {
 import { MIME_MCP_APP, MONITOR_URI, buildMonitorAppHtml } from "./mcp-app-ui.mjs";
 import { createQuotaCache } from "./quota-cache.mjs";
 import {
+  ASTRA_RELAY_MODEL,
+  ASTRA_SUBSCRIPTION_MODEL,
   DEFAULT_RELAY_MODEL,
   DEFAULT_SUBSCRIPTION_MODEL,
   decideTaskRoute,
   evaluateSubscriptionStatus,
   formatRouteHeaderLine,
   inferChannelFromModelId,
+  isAuditTask,
   isUsageLimitFailure,
   normalizeRoute,
   parseModelRequest,
@@ -101,7 +112,6 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const WAIT_SCRIPT_PATH = path.resolve(__dirname, "wait-job.mjs");
 
 const SERVER_NAME = "subagent-hub";
-const SERVER_VERSION = "3.1.0";
 const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_WAIT_MS = 15_000;
 const MIN_WAIT_MS = 0;
@@ -131,7 +141,13 @@ const MODEL_PROPERTY = {
   type: "string",
   default: "sol",
   description:
-    `Optional model shorthand or full ID. Shorthands: 'sol' (default cloud: Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback), 'terra' (low-weight cloud scout & batch tier: Plus 'gpt-6.1-terra' first with auto 'my-codex/gpt-6.1-terra' fallback), 'astra' (my-codex relay escalation), 'local' / 'qwen4' (offline $0 Strata '${process.env.SUBAGENT_LOCAL_MODEL || "qwen4-35b-a3b-compact"}', serialized 1-slot — opt-in narrow offline tasks only, not for security audits or autonomous multi-file coding).`,
+    `Optional model shorthand or full ID. Shorthands: 'sol' (default cloud: Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback), 'astra' (dedicated audit default for subagent_review & preset='audit-strict', plus deep escalation: Plus subscription '${ASTRA_SUBSCRIPTION_MODEL}' first with auto '${ASTRA_RELAY_MODEL}' fallback), 'terra' (low-weight cloud scout & batch tier: Plus 'gpt-6.1-terra' first with auto 'my-codex/gpt-6.1-terra' fallback), 'local' / 'qwen4' (offline $0 Strata '${process.env.SUBAGENT_LOCAL_MODEL || "qwen4-35b-a3b-compact"}', serialized 1-slot — opt-in narrow offline tasks only, not for security audits or autonomous multi-file coding).`,
+};
+
+const REVIEW_MODEL_PROPERTY = {
+  type: "string",
+  description:
+    `Optional model shorthand or full ID for code review/audit (omitted defaults to 'astra' on cloud routes -> Plus subscription '${DEFAULT_AUDIT_MODEL}' first with auto '${DEFAULT_AUDIT_RELAY_MODEL}' fallback; omitted with route='local' routes to local Strata). Also accepts 'sol', 'terra', 'local'/'qwen4', or explicit model IDs.`,
 };
 
 const ROUTE_PROPERTY = {
@@ -139,7 +155,7 @@ const ROUTE_PROPERTY = {
   enum: ["auto", "local", "subscription", "relay"],
   default: "auto",
   description:
-    "Channel routing policy: 'auto' (default: local models -> Strata; cloud models -> Plus subscription first when quota suffices else my-codex relay), 'local' (force local Strata Qwen4 $0 offline), 'subscription' (require eligible Plus account), or 'relay' (force my-codex relay).",
+    "Channel routing policy: 'auto' (default: local models -> Strata; cloud models including sol/astra/terra -> Plus subscription first when quota suffices else my-codex relay), 'local' (force local Strata Qwen4 $0 offline), 'subscription' (require eligible Plus account), or 'relay' (force my-codex relay).",
 };
 
 const REASONING_EFFORT_PROPERTY = {
@@ -147,7 +163,15 @@ const REASONING_EFFORT_PROPERTY = {
   enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
   default: DEFAULT_REASONING_EFFORT,
   description:
-    "Reasoning effort (default: high for standard/single-file sol audits & tricky logic; use low for terra read-only recon or SPEC-locked routine CRUD/glue modules on sol, medium for deeper terra scouting/mechanical batches or standard scoped sol implementation, xhigh for cross-file concurrency/security/hard bugs). gpt-6.2-sol/astra and gpt-6.1-terra support up to ultra (terra also supports none on relay).",
+    `Reasoning effort (default: '${DEFAULT_REASONING_EFFORT}' for general tasks; '${DEFAULT_AUDIT_REASONING_EFFORT}' for preset='audit-strict' & subagent_review on ${DEFAULT_AUDIT_MODEL}; use low for terra read-only recon or SPEC-locked routine CRUD/glue modules on sol, medium for audits on astra or scoped sol implementation, xhigh for cross-file concurrency/security/hard bugs). gpt-6.3-astra, gpt-6.2-sol, and gpt-6.1-terra support up to ultra (terra also supports none on relay).`,
+};
+
+const REVIEW_REASONING_EFFORT_PROPERTY = {
+  type: "string",
+  enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+  default: DEFAULT_AUDIT_REASONING_EFFORT,
+  description:
+    `Reasoning effort for code review/audit (default: '${DEFAULT_AUDIT_REASONING_EFFORT}' on ${DEFAULT_AUDIT_MODEL}; raise to 'high' or 'xhigh' for deep cross-file security/concurrency audits).`,
 };
 
 const WAIT_MS_PROPERTY = {
@@ -160,7 +184,7 @@ const WAIT_MS_PROPERTY = {
 const TOOLS = [
   {
     name: "subagent_delegate",
-    description: `Delegate a coding, scouting, analysis, or review task to Cloud OpenAI Codex (default 'sol': Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback; 'terra' for low-weight read-only codebase scouting and mechanical cloud batches; 'astra' for relay escalation) or opt-in Local Strata Qwen4 (model='local'/'qwen4' or route='local': $0 offline 1-slot — strictly for offline-only exploration or tightly scoped mechanical edits paired with executable tests; never use local Qwen4 for security audits, policy/spec adjudication, or routine coding). Supports UI/path write-scope guards (protectUi/allowedPaths/forbiddenPaths/onViolation), SPEC contract prefix locking, Fail-to-Pass TDD hardening, audit-strict & read-only scout presets, E-drive detached Git worktrees, frozen diffs, live telemetry + event-driven wait (subagent_wait), trace inspection (subagent_trace), compaction, branching, and cleanup.`,
+    description: `Delegate a coding, scouting, analysis, or review task to Cloud OpenAI Codex (default 'sol': Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback; 'astra' for dedicated preset='audit-strict' audits with default effort='${DEFAULT_AUDIT_REASONING_EFFORT}' and deep escalation via Plus '${ASTRA_SUBSCRIPTION_MODEL}' first with auto '${ASTRA_RELAY_MODEL}' fallback; 'terra' for low-weight read-only codebase scouting and mechanical cloud batches) or opt-in Local Strata Qwen4 (model='local'/'qwen4' or route='local': $0 offline 1-slot — strictly for offline-only exploration or tightly scoped mechanical edits paired with executable tests; never use local Qwen4 for security audits, policy/spec adjudication, or routine coding). Supports UI/path write-scope guards (protectUi/allowedPaths/forbiddenPaths/onViolation), SPEC contract prefix locking, Fail-to-Pass TDD hardening, audit-strict & read-only scout presets, E-drive detached Git worktrees, frozen diffs, live telemetry + event-driven wait (subagent_wait), trace inspection (subagent_trace), compaction, branching, and cleanup.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -183,8 +207,10 @@ const TOOLS = [
           type: "boolean",
           default: false,
           description:
-            "When true for a workspace-write Git task, creates an isolated detached Git worktree from HEAD under plugin data so parallel writers never collide. Skipped safely for read-only or non-Git directories. Clean up with subagent_worktree_cleanup after integrating changes.",
+            "For workspace writes, true requires a detached Git checkout at HEAD. Failure never falls back to a direct write.",
         },
+        worktreePolicy: { type: "string", enum: ["required", "preferred", "off"], description: "Only preferred permits an explicit direct-write fallback when no Git HEAD exists." },
+        strictVerification: { type: "boolean", description: "Require successful test evidence, including a red-to-green pair for tdd-hardening, before integration." },
         protectUi: {
           type: "boolean",
           default: false,
@@ -220,7 +246,7 @@ const TOOLS = [
           type: "array",
           items: { type: "string" },
           description:
-            "Optional list of up to 12 completed jobIds whose outputs, frozen Git diff stats, and verification signals are injected zero-copy as upstream handoff context.",
+            "Optional list of up to 12 successful jobIds whose outputs, changed paths, diff stats and verification signals are copied into context.",
         },
         contractFiles: {
           type: "array",
@@ -233,7 +259,7 @@ const TOOLS = [
           enum: ["default", "tdd-hardening", "audit-strict", "scout"],
           default: "default",
           description:
-            "Optional workflow preset: 'tdd-hardening' (with workspace-write for reproducing tests and Red-to-Green evidence), 'audit-strict' (concrete findings with file:line evidence and triggers), or 'scout' (strictly read-only codebase recon returning file:line anchors, call chains, tests, and explicit unknowns; pairs well with model='terra').",
+            `Optional workflow preset: 'tdd-hardening' (with workspace-write for reproducing tests and Red-to-Green evidence), 'audit-strict' (concrete findings with file:line evidence and triggers; defaults to model='astra' [${DEFAULT_AUDIT_MODEL} Plus-first / ${DEFAULT_AUDIT_RELAY_MODEL} fallback] and reasoningEffort='${DEFAULT_AUDIT_REASONING_EFFORT}'), or 'scout' (strictly read-only codebase recon returning file:line anchors, call chains, tests, and explicit unknowns; pairs well with model='terra').`,
         },
         model: MODEL_PROPERTY,
         route: ROUTE_PROPERTY,
@@ -366,7 +392,7 @@ const TOOLS = [
         upstreamJobIds: {
           type: "array",
           items: { type: "string" },
-          description: "Optional list of up to 8 completed jobIds whose outputs/diffs are injected zero-copy into context.",
+          description: "Optional list of up to 12 successful jobIds whose outputs/diffs are copied into context.",
         },
         waitMs: WAIT_MS_PROPERTY,
         timeoutSec: {
@@ -395,6 +421,7 @@ const TOOLS = [
           type: "string",
           description: "Single jobId returned by subagent_delegate, subagent_direct, subagent_review, or subagent_batch.",
         },
+        resultOffset: { type: "number", description: "Read an already claimed large result by UTF-16 offset. Start at 0 and follow nextOffset until null." },
         jobIds: {
           type: "array",
           items: { type: "string" },
@@ -433,7 +460,7 @@ const TOOLS = [
   {
     name: "subagent_batch",
     description:
-      "Orchestrate 1..12 subagent tasks in parallel or as a multi-stage DAG (dependsOn) across Local Strata Qwen4 (auto-serialized 1-slot) and Cloud Codex (Plus-first with auto relay fallback). Downstream tasks automatically receive upstream outputs & frozen Git diff artifacts zero-copy, and multi-writer tasks default to isolated detached Git worktrees.",
+      "Orchestrate 1..12 tasks. dependsOn passes successful outputs. Use dependencyMode snapshot for isolated code composition, review for a single immutable upstream worktree, or context for text only. Multi-writer tasks require isolated checkouts by default.",
     inputSchema: {
       type: "object",
       properties: {
@@ -461,6 +488,9 @@ const TOOLS = [
               reasoningEffort: REASONING_EFFORT_PROPERTY,
               sandbox: { type: "string", enum: ["read-only", "workspace-write"], default: "read-only" },
               worktree: { type: "boolean" },
+              worktreePolicy: { type: "string", enum: ["required", "preferred", "off"] },
+              strictVerification: { type: "boolean" },
+              dependencyMode: { type: "string", enum: ["context", "snapshot", "review"] },
               protectUi: { type: "boolean", default: false },
               allowedPaths: { type: "array", items: { type: "string" } },
               forbiddenPaths: { type: "array", items: { type: "string" } },
@@ -601,7 +631,7 @@ const TOOLS = [
         cleanupAfter: {
           type: "boolean",
           default: false,
-          description: "When true and mode='apply'|'cherry-pick' succeeds cleanly, automatically removes the detached worktree.",
+          description: "Default false. Request cleanup only after a non-empty verified integration, saved receipt and a stable source without ignored files. Inspect applied, receiptSaved and cleanupStatus separately.",
         },
       },
       additionalProperties: false,
@@ -643,7 +673,7 @@ const TOOLS = [
   },
   {
     name: "subagent_review",
-    description: `Run a non-interactive Git repository code review using Cloud Codex (default: ${DEFAULT_MODEL}, reasoning_effort=${DEFAULT_REASONING_EFFORT}). Local Strata Qwen4 (model='local') is opt-in offline-only for rough candidate pointers and must NOT replace Cloud 'sol' for security or final release reviews. Supports waitMs background polling via subagent_wait.`,
+    description: `Run a non-interactive Git repository code review using Cloud Codex (dedicated audit default: ${DEFAULT_AUDIT_MODEL} Plus-first with auto ${DEFAULT_AUDIT_RELAY_MODEL} fallback, reasoning_effort=${DEFAULT_AUDIT_REASONING_EFFORT}). Local Strata Qwen4 (model='local') is opt-in offline-only for rough candidate pointers and must NOT replace Cloud 'astra'/'sol' for security or final release reviews. Supports waitMs background polling via subagent_wait.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -671,11 +701,11 @@ const TOOLS = [
         upstreamJobIds: {
           type: "array",
           items: { type: "string" },
-          description: "Optional list of up to 8 completed jobIds whose outputs/diffs are injected as review context.",
+          description: "Optional list of up to 12 successful jobIds whose outputs/diffs are copied into read-only review context.",
         },
-        model: MODEL_PROPERTY,
+        model: REVIEW_MODEL_PROPERTY,
         route: ROUTE_PROPERTY,
-        reasoningEffort: REASONING_EFFORT_PROPERTY,
+        reasoningEffort: REVIEW_REASONING_EFFORT_PROPERTY,
         waitMs: WAIT_MS_PROPERTY,
         timeoutSec: {
           type: "number",
@@ -943,24 +973,24 @@ function quoteCliArg(value) {
     : `'${str.replaceAll("'", "'\\''")}'`;
 }
 
-function buildWaitCommand(dataDir, jobId) {
-  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --job ${quoteCliArg(jobId)}`;
+function buildWaitCommand(dataDir, jobId, timeoutSec = 930) {
+  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --job ${quoteCliArg(jobId)} --timeout ${timeoutSec}`;
 }
 
-function buildMultiWaitCommand(dataDir, jobIds, mode = "all") {
+function buildMultiWaitCommand(dataDir, jobIds, mode = "all", timeoutSec = 930) {
   if (!Array.isArray(jobIds) || jobIds.length <= 1) {
-    return buildWaitCommand(dataDir, jobIds?.[0] || "");
+    return buildWaitCommand(dataDir, jobIds?.[0] || "", timeoutSec);
   }
-  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --jobs ${quoteCliArg(jobIds.join(","))} --mode ${quoteCliArg(mode)}`;
+  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --jobs ${quoteCliArg(jobIds.join(","))} --mode ${quoteCliArg(mode)} --timeout ${timeoutSec}`;
 }
 
-function extractConversationId(meta) {
-  if (!meta || typeof meta !== "object") return null;
-  const candidate =
-    meta["com.google.antigravity/conversationId"] ??
-    meta.conversationId ??
-    meta.sessionId;
-  return typeof candidate === "string" && candidate.trim() ? candidate.trim() : null;
+function resolveConversationScope(meta) {
+  for (const field of ["com.google.antigravity/conversationId", "com.google.antigravity/conversation-id", "conversationId", "sessionId"]) {
+    const candidate = meta?.[field];
+    if (typeof candidate === "string" && candidate.trim()) return { conversationId: candidate.trim(), scopeSource: field };
+  }
+  const configured = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
+  return { conversationId: configured || null, scopeSource: configured ? "environment" : "unknown" };
 }
 
 function delay(ms, signal) {
@@ -1227,16 +1257,15 @@ function createServer() {
     } catch {
       return data;
     }
-    if (data && typeof data === "object" && Array.isArray(data.recentJobs)) {
-      return {
-        ...data,
-        recentJobs: data.recentJobs.slice(0, 30).map((j) => ({
-          ...j,
-          diffStat: typeof j.diffStat === "string" ? j.diffStat.slice(0, 1000) : "",
-        })),
-      };
+    const bounded = { ...data, omittedRows: {} };
+    for (const key of ["recentJobs", "sessions", "directSessions", "models", "activeJobs"]) {
+      if (!Array.isArray(data[key])) continue;
+      while (bounded[key].length && Buffer.byteLength(JSON.stringify(bounded)) > MAX_STRUCTURED_BYTES) {
+        bounded[key] = bounded[key].slice(0, Math.floor(bounded[key].length / 2));
+        bounded.omittedRows[key] = data[key].length - bounded[key].length;
+      }
     }
-    return data;
+    return Buffer.byteLength(JSON.stringify(bounded)) <= MAX_STRUCTURED_BYTES ? bounded : { omitted: true, reason: "Metadata exceeds 512 KiB" };
   };
 
   const warmPool = createWarmPool({ idleMs: config.warmIdleMs });
@@ -1276,14 +1305,16 @@ function createServer() {
         },
       };
     } catch (error) {
+      lock?.release?.();
       local.release();
       throw error;
     }
   };
 
-  const ensureStrataReady = async (signal, progress) => {
+  const ensureStrataReady = async (signal, progress, manual = false) => {
     const health = await strataLifecycle.ensureReady({
       signal,
+      manual,
       onProgress: ({ elapsedSec }) => progress?.(`Auto-starting local Strata Qwen4 (${elapsedSec}s)...`),
     });
     signal?.throwIfAborted();
@@ -1351,7 +1382,7 @@ function createServer() {
   };
 
   const isConversationVisible = (record, conversationId) =>
-    conversationId === TRUSTED_APP_CONTROL || !record?.conversationId || record.conversationId === conversationId;
+    !record || conversationId === TRUSTED_APP_CONTROL || (record.conversationId ?? null) === (conversationId ?? null);
 
   const assertSessionConversationScope = (record, conversationId, label) => {
     if (!isConversationVisible(record, conversationId)) {
@@ -1385,6 +1416,9 @@ function createServer() {
         cwd: payload.cwd ?? existing?.cwd ?? "",
         model: payload.model ?? existing?.model ?? DEFAULT_MODEL,
         route: payload.route ?? existing?.route ?? inferChannelFromModelId(payload.model ?? existing?.model ?? DEFAULT_MODEL),
+        requestedModel: payload.requestedModel ?? existing?.requestedModel ?? null,
+        requestedRoute: payload.requestedRoute ?? existing?.requestedRoute ?? null,
+        routeReason: payload.routeReason ?? existing?.routeReason ?? null,
         sandbox: payload.sandbox ?? existing?.sandbox ?? "read-only",
         lastUsedAt: new Date().toISOString(),
         used: payload.used ?? existing?.used ?? null,
@@ -1446,6 +1480,22 @@ function createServer() {
     return lock;
   };
 
+  const acquireWorktreeLockWithWait = async (worktreePath, jobId, { signal, deadlineAt, maxWaitMs = 15_000 } = {}) => {
+    const waitUntil = Math.min(deadlineAt ?? Date.now() + maxWaitMs, Date.now() + maxWaitMs);
+    while (true) {
+      signal?.throwIfAborted();
+      const lock = stateStore.tryAcquireRepoWriteLock(normalizeCwdKey(worktreePath), { jobId, cwd: worktreePath });
+      if (lock.acquired) return lock;
+      if (Date.now() >= waitUntil) {
+        throw new Error(`Detached worktree "${worktreePath}" is already in use (${lock.holder?.jobId ?? "unknown operation"})`);
+      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, Math.min(50, Math.max(1, waitUntil - Date.now())));
+        timer.unref?.();
+      });
+    }
+  };
+
   const assertWorktreeIdle = (worktreePath) => {
     const key = normalizeCwdKey(worktreePath);
     const usesWorktree = (record) => record.worktreePath && normalizeCwdKey(record.worktreePath) === key;
@@ -1502,39 +1552,12 @@ function createServer() {
     maybePersistRunningJob(job);
   };
 
-  const getInFlightSubscriptionReservation = () => {
-    let activeJobs = 0;
-    let estimated5hPct = 0;
-    let estimatedWeeklyPct = 0;
-    const localIds = new Set();
-    for (const j of jobs.values()) {
-      if (j.settled || j.route !== "subscription") continue;
-      localIds.add(j.id);
-      activeJobs += 1;
-      estimated5hPct += Number(j.routeEstimate?.estimated5hPct || 0);
-      estimatedWeeklyPct += Number(j.routeEstimate?.estimatedWeeklyPct || 0);
-    }
-    try {
-      for (const rec of stateStore.loadJobs()) {
-        if (rec.status !== "running" || rec.route !== "subscription") continue;
-        if (localIds.has(rec.jobId) || rec.ownerInstanceId === SERVER_INSTANCE_ID) continue;
-        if (!isOwnerAlive(rec.ownerPid, rec.ownerInstanceId)) continue;
-        activeJobs += 1;
-        estimated5hPct += Number(rec.routeEstimate?.estimated5hPct || 0);
-        estimatedWeeklyPct += Number(rec.routeEstimate?.estimatedWeeklyPct || 0);
-      }
-    } catch {}
-    return {
-      activeJobs,
-      estimated5hPct: Math.round(estimated5hPct * 10) / 10,
-      estimatedWeeklyPct: Math.round(estimatedWeeklyPct * 10) / 10,
-    };
-  };
+  const getInFlightSubscriptionReservation = () => stateStore.getCrossProcessSubscriptionReservation();
 
   const resolveTaskRouting = async ({
     requestedModel,
     explicitModelPassed = false,
-    route = "auto",
+    route,
     reasoningEffort = DEFAULT_REASONING_EFFORT,
     sandbox = "read-only",
     preset = "default",
@@ -1550,10 +1573,12 @@ function createServer() {
     deadlineAt,
   } = {}) => {
     const signal = signalUntilDeadline(requestSignal, deadlineAt);
-    const normalizedRoute = normalizeRoute(route);
+    const normalizedRoute = normalizeRoute(!explicitModelPassed && route == null ? existingSession?.requestedRoute ?? "auto" : route);
     let effectiveModelInput = explicitModelPassed ? requestedModel : undefined;
     if (!explicitModelPassed && existingSession?.model) {
-      effectiveModelInput = existingSession.model;
+      effectiveModelInput = existingSession.requestedModel ?? existingSession.model;
+    } else if (!explicitModelPassed && normalizedRoute !== "local" && isAuditTask({ kind, preset })) {
+      effectiveModelInput = "astra";
     }
 
     const spec = parseModelRequest(effectiveModelInput);
@@ -1562,7 +1587,6 @@ function createServer() {
       alwaysFetchQuota ||
       forceRefresh ||
       (!isLocalRoute &&
-        !spec.isAstra &&
         spec.explicitChannel !== "custom" &&
         normalizedRoute !== "relay" &&
         !(normalizedRoute === "auto" && spec.explicitChannel === "relay"));
@@ -1604,6 +1628,16 @@ function createServer() {
   const toPersistedJobRecord = (job) => ({
     jobId: job.id,
     batchId: job.batchId ?? null,
+    stepId: job.stepId ?? null,
+    queuedAt: job.queuedAt ?? null,
+    deadlineAt: job.deadlineAt ?? null,
+    timings: job.timings ?? null,
+    phase: job.phase,
+    strictVerification: job.strictVerification,
+    outputSnapshot: job.outputSnapshot,
+    snapshotSources: job.snapshotSources,
+    seedTree: job.seedTree ?? null,
+    scopeSource: job.scopeSource,
     kind: job.kind,
     status: job.status,
     ok: job.ok,
@@ -1639,7 +1673,7 @@ function createServer() {
     scopeViolations: job.scopeViolations ?? [],
     scopeViolationsTotal: job.scopeViolations?.length ?? 0,
     verificationSignal: job.verificationSignal ?? null,
-    prompt: typeof job.prompt === "string" && job.prompt ? job.prompt.slice(0, 16_000) : null,
+    prompt: process.env.SUBAGENT_STORE_PROMPTS !== "false" && job.prompt ? job.prompt.slice(0, 16_000) : null,
     error: job.error ?? null,
     liveThinkingSummary: job.liveThinkingSummary ?? null,
     trace: job.trace.slice(-MAX_TRACE_EVENTS),
@@ -1666,7 +1700,8 @@ function createServer() {
           sameWkWindow && typeof beforeWk === "number" && typeof afterWk === "number" && beforeWk >= afterWk;
         if (!valid5h && !validWk) return;
         job.quotaUsage = {
-          measured: true,
+          measured: false,
+          basis: "account_window",
           used5hPct: valid5h ? Number(Math.max(0, before5h - after5h).toFixed(1)) : null,
           usedWeeklyPct: validWk ? Number(Math.max(0, beforeWk - afterWk).toFixed(1)) : null,
           before5hPct: typeof before5h === "number" ? before5h : null,
@@ -1700,23 +1735,19 @@ function createServer() {
     for (const [k, v] of next) jobHistory.set(k, v);
   };
 
-  const persistJobState = (job, { emitSignal = false, resultPayload = undefined } = {}) => {
+  const persistJobState = (job, { emitSignal = false, resultPayload = undefined, required = false } = {}) => {
     const snapshot = toPersistedJobRecord(job);
     jobHistory.set(snapshot.jobId, snapshot);
     pruneHistoryCache();
     try {
       stateStore.upsertJob(snapshot, { emitSignal, resultPayload });
     } catch (err) {
-      process.stderr.write(`[codex-subagent] persistJobState failed for ${snapshot.jobId}: ${err?.message || err}\n`);
-      if (emitSignal) {
-        try {
-          stateStore.writeCompletionSignal(snapshot);
-        } catch (sigErr) {
-          process.stderr.write(
-            `[codex-subagent] fallback completion signal failed for ${snapshot.jobId}: ${sigErr?.message || sigErr}\n`
-          );
-        }
+      if (required) {
+        jobHistory.delete(snapshot.jobId);
+        throw err;
       }
+      process.stderr.write(`[codex-subagent] persistJobState failed for ${snapshot.jobId}: ${err?.message || err}\n`);
+      if (emitSignal) job.persistenceError = "Result could not be saved. Retrieve it in this process before exit.";
     }
     return snapshot;
   };
@@ -1841,7 +1872,10 @@ function createServer() {
       job.recentActivities.push(entry);
       if (job.recentActivities.length > MAX_RECENT_ACTIVITIES) job.recentActivities.shift();
       const traceType = traceTypeFromActivityKind(evt.kind);
-      if (evt.kind === "fileChange") job.hasFileChanges = true;
+      if (evt.kind === "fileChange") {
+        job.hasFileChanges = true;
+        job.verificationTracker?.recordEdit();
+      }
       let traceText = evt.detail ? `${evt.phase}: ${evt.detail}` : `${evt.kind}:${evt.phase}`;
       if (evt.phase === "completed" && evt.detail && (evt.kind === "reasoning" || evt.kind === "commentary")) {
         traceText = evt.detail;
@@ -1851,7 +1885,11 @@ function createServer() {
       }
       appendTrace(job, traceType, traceText, nowIso);
       if (evt.kind === "commandExecution" && evt.phase === "completed" && job.verificationTracker) {
-        job.verificationTracker.recordTraceText(traceText, evt.itemCwd || job.cwd || "");
+        if (evt.commandResult) {
+          job.verificationTracker.recordCommandCompletion({ ...evt.commandResult, cwd: evt.itemCwd || job.cwd || "" });
+        } else {
+          job.verificationTracker.recordTraceText(traceText, evt.itemCwd || job.cwd || "");
+        }
       }
       touch(`${evt.kind}:${evt.phase}`);
     } else if (evt.type === "tokenUsage" && evt.usage) {
@@ -1901,6 +1939,8 @@ function createServer() {
   const createJob = ({
     id = null,
     batchId = null,
+    deadlineAt = null,
+    scopeSource = "unknown",
     kind,
     cwd,
     conversationId = null,
@@ -1921,9 +1961,11 @@ function createServer() {
     controller = null,
   }) => {
     const nowMs = Date.now();
-    return {
+    return initializeJob(jobs, {
       id: id || randomUUID(),
       batchId,
+      deadlineAt,
+      scopeSource,
       kind,
       status: "running",
       ok: false,
@@ -1984,7 +2026,16 @@ function createServer() {
       result: null,
       expiryTimer: undefined,
       done: null,
-    };
+    });
+  };
+
+  const saveHandoff = (job, artifact) => {
+    try {
+      if (!stateStore.saveJobArtifact(artifact)) throw new Error("Invalid artifact");
+    } catch (error) {
+      job.handoffError = "Could not save the handoff artifact. This output is unavailable to downstream tasks.";
+      appendTrace(job, "error", `${job.handoffError} ${error.message}`);
+    }
   };
 
   const settleJobOutcome = (job, { status, ok, error = null, resultPayload = undefined }) => {
@@ -1997,7 +2048,12 @@ function createServer() {
     job.finishedAt = new Date().toISOString();
     job.durationMs = Math.max(0, Date.now() - job.startedAt);
     appendTrace(job, "lifecycle", `job ${status}${job.error ? `: ${job.error}` : ""}`, job.finishedAt);
-    persistJobState(job, { emitSignal: true, resultPayload });
+    if (resultPayload !== undefined) {
+      if (job.handoffError) resultPayload.content[0].text += `\n[Warning] ${job.handoffError}`;
+      persistJobState(job, { emitSignal: true, resultPayload });
+      if (job.persistenceError) resultPayload.content[0].text += `\n[Warning] ${job.persistenceError}`;
+      job.terminalPublished = true;
+    }
   };
 
   const finalizeJob = (job, runPromise) => {
@@ -2017,10 +2073,8 @@ function createServer() {
           error: mcpResult?.isError ? mcpResult?.content?.[0]?.text : null,
           resultPayload: mcpResult,
         });
-      } else {
-        try {
-          stateStore.saveJobResult(job.id, mcpResult, { claimed: Boolean(job.claimed) });
-        } catch {}
+      } else if (!job.terminalPublished) {
+        persistJobState(job, { emitSignal: true, resultPayload: mcpResult });
       }
       if (jobs.has(job.id) && !job.claimed && job.expiryTimer === undefined) {
         job.expiryTimer = setTimeout(() => jobs.delete(job.id), JOB_TTL_MS);
@@ -2036,10 +2090,7 @@ function createServer() {
 
   const claimJob = (job) => {
     if (job.claimed) return null;
-    let dbClaim = null;
-    try {
-      dbClaim = stateStore.getPersistedJobResult(job.id, { claim: true });
-    } catch {}
+    const dbClaim = stateStore.getPersistedJobResult(job.id, { claim: true });
     job.claimed = true;
     if (job.expiryTimer !== undefined) {
       clearTimeout(job.expiryTimer);
@@ -2082,8 +2133,8 @@ function createServer() {
             telemetry: snapshotTelemetry(job),
             dataDir: config.dataDir,
             waitScript: WAIT_SCRIPT_PATH,
-            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--job", job.id],
-            waitCommand: buildWaitCommand(config.dataDir, job.id),
+            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--job", job.id, "--timeout", String(waitBudgetSec([job]))],
+            waitCommand: buildWaitCommand(config.dataDir, job.id, waitBudgetSec([job])),
             waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
             message:
               "The subagent job is still running in the background. For zero-token wakeup run waitCommand in background (PowerShell/POSIX quoting; or spawn node with waitArgs / combine multiple jobIds with --jobs id1,id2 --mode any|all), then call subagent_wait(jobId, waitMs: 0). Or call subagent_wait directly to poll live telemetry, steer mid-turn (steer), or cancel (cancel: true).",
@@ -2152,34 +2203,27 @@ function createServer() {
       const persistedJob = stateStore.getJob(id);
       if (persistedJob) {
         assertJobConversationScope(persistedJob, conversationId);
-        if (persistedJob.status === "running" && isOwnerAlive(persistedJob.ownerPid, persistedJob.ownerInstanceId)) {
-          throw new Error(`${toolName}: upstream job ${id} is still running; wait for it to finish first`);
+        if (persistedJob.status !== "completed" || !persistedJob.ok) {
+          throw new Error(`${toolName}: upstream job ${id} is ${persistedJob.status}, not successfully completed`);
         }
       }
       const art = stateStore.getJobArtifact(id);
-      if (art) {
+      if (art && persistedJob) {
         assertJobConversationScope(art, conversationId);
+        if (art.complete === false || art.usableAsInput === false ||
+            (art.outputChars == null ? art.finalMessage?.length >= 24_000 : art.outputChars !== art.finalMessage?.length) ||
+            (!art.finalMessage?.trim() && !art.changedFiles?.length && !art.diffStat)) {
+          throw new Error(`${toolName}: incomplete upstream output for ${id}`);
+        }
+        if (!persistedJob.worktreePath) art.worktreePath = null;
         artifacts.push(art);
         continue;
       }
-      if (persistedJob) {
-        artifacts.push({
-          jobId: persistedJob.jobId,
-          conversationId: persistedJob.conversationId,
-          kind: persistedJob.kind,
-          model: persistedJob.model,
-          route: persistedJob.route,
-          cwd: persistedJob.cwd,
-          worktreePath: persistedJob.worktreePath,
-          diffStat: persistedJob.diffStat || "",
-          changedFiles: persistedJob.changedFiles || [],
-          finalMessage: persistedJob.error ? `[Error] ${persistedJob.error}` : "",
-          sha256: "meta",
-          verificationSignal: persistedJob.verificationSignal ?? null,
-        });
-        continue;
-      }
+      if (persistedJob) throw new Error(`${toolName}: missing or expired output for ${id}`);
       throw new Error(`${toolName}: unknown upstreamJobId "${id}"`);
+    }
+    if (Buffer.byteLength(JSON.stringify(artifacts), "utf8") > 512 * 1024) {
+      throw new Error(`${toolName}: upstream payload exceeds 512 KiB; select fewer or summarized outputs`);
     }
     return artifacts;
   };
@@ -2189,7 +2233,6 @@ function createServer() {
       finalizeJob(job, Promise.resolve().then(run));
       return job;
     }
-    requestSignal?.throwIfAborted();
     const detach = attachProgressListener(job, reportProgress);
     finalizeJob(job, Promise.resolve().then(run));
     try {
@@ -2197,7 +2240,7 @@ function createServer() {
       if (waited.alreadyClaimed) {
         return { isError: true, content: [{ type: "text", text: `Job already claimed: ${job.id}` }] };
       }
-      return waited.settled ? waited.result : buildRunningResponse(job);
+      return waited.settled ? singleResult(job.id, waited.result, stateStore.markPaged) : buildRunningResponse(job);
     } catch (error) {
       if (shuttingDown) {
         job.controller.abort(error);
@@ -2207,6 +2250,17 @@ function createServer() {
     } finally {
       detach();
     }
+  };
+
+  const reserveJob = async (initial, create, signal) => {
+    const register = () => {
+      signal?.throwIfAborted();
+      const routing = initial.channel === "subscription" ? initial.recheckUnderRoutingLock() : initial;
+      const job = create(routing);
+      if (routing.channel === "subscription") persistJobState(job, { required: true });
+      return { job, routing };
+    };
+    return initial.channel === "subscription" ? stateStore.withRoutingLock(register, signal) : register();
   };
 
   const handleDelegate = async (args, requestSignal, reportProgress, conversationId, internalOpts = {}) => {
@@ -2234,9 +2288,18 @@ function createServer() {
     if (explicitModelPassed) {
       parseModelRequest(args.model);
     }
-    const requestedRoute = normalizeRoute(args.route);
-    const reasoningEffort = normalizeReasoningEffort(args.reasoningEffort);
-    const useWorktree = args.worktree === true;
+    const requestedRoute = args.route === undefined ? undefined : normalizeRoute(args.route);
+    const presetForDefault = action === "run" && args.preset !== undefined ? normalizePreset(args.preset) : "default";
+    const reasoningEffort = normalizeReasoningEffort(
+      args.reasoningEffort,
+      action === "run" && isAuditTask({ kind: "delegate", preset: presetForDefault })
+        ? DEFAULT_AUDIT_REASONING_EFFORT
+        : DEFAULT_REASONING_EFFORT
+    );
+    if (args.worktree === true && args.worktreePolicy && args.worktreePolicy !== "required") {
+      throw new Error("worktree:true requires worktreePolicy:'required'");
+    }
+    const useWorktree = args.worktree === true || ["required", "preferred"].includes(args.worktreePolicy);
 
     const lookup = { sessionKey, threadId: explicitThreadId, cwd: requestedCwd, conversationId };
     const resolveCurrent = () => {
@@ -2275,7 +2338,8 @@ function createServer() {
       if (worktreeLock) assertWorktreeIdle(worktreePath);
       const recheckSession = () => {
         const current = resolveCurrent();
-        if (current?.threadId !== existing?.threadId || current?.worktreePath !== existing?.worktreePath) {
+        if (current?.threadId !== existing?.threadId || current?.worktreePath !== existing?.worktreePath ||
+            current?.lastUsedAt !== existing?.lastUsedAt) {
           throw new Error("subagent_delegate: session registration changed; retry the request");
         }
       };
@@ -2325,7 +2389,7 @@ function createServer() {
       if (!targetThreadId) {
         throw new Error("subagent_delegate(close): requires an existing sessionKey or resumeThreadId");
       }
-      const lock = sessions.lock({ sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId });
+      const lock = acquireSession(stateStore, sessions, { sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId }, recheckSession);
       try {
         const receipt = await archiveAppServerThread({
           threadId: targetThreadId,
@@ -2387,10 +2451,13 @@ function createServer() {
       if (sessions.resolve({ sessionKey: targetSessionKey })) {
         throw new Error(`subagent_delegate(fork): targetSessionKey "${targetSessionKey}" already exists`);
       }
-      const srcLock = sessions.lock({ sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId });
+      const srcLock = acquireSession(stateStore, sessions, { sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId }, recheckSession);
       let dstLock;
       try {
-        dstLock = sessions.lock({ sessionKey: targetSessionKey });
+        dstLock = acquireSession(stateStore, sessions, { sessionKey: targetSessionKey }, () => {
+          syncSessionsFromDisk();
+          if (sessions.resolve({ sessionKey: targetSessionKey })) throw new Error(`Session ${targetSessionKey} already exists`);
+        });
       } catch (err) {
         srcLock.release();
         throw err;
@@ -2425,6 +2492,9 @@ function createServer() {
           cwd: effectiveCwd,
           model: receipt.model,
           route: forkRouting.channel,
+          requestedModel: args.model ?? existing?.requestedModel ?? forkRouting.requestedModel,
+          requestedRoute: args.route ?? (explicitModelPassed ? "auto" : existing?.requestedRoute ?? "auto"),
+          routeReason: forkRouting.reason,
           sandbox,
           conversationId: conversationId ?? existing?.conversationId ?? null,
           worktreePath: resolvedWorktreePath,
@@ -2465,7 +2535,7 @@ function createServer() {
       if (!targetThreadId) {
         throw new Error("subagent_delegate(compact): requires an existing sessionKey or resumeThreadId");
       }
-      const compactRouting = await resolveTaskRouting({
+      const initialCompact = await resolveTaskRouting({
         requestSignal,
         deadlineAt,
         requestedModel: existing?.route === "local" ? existing.model : args.model,
@@ -2478,21 +2548,24 @@ function createServer() {
       });
       requestSignal?.throwIfAborted();
       recheckSession();
-      const compactEffort = compactRouting.channel === "local" ? normalizeLocalReasoningEffort(args.reasoningEffort) : reasoningEffort;
-      const lock = sessions.lock({ sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId });
-      const job = createJob({
+      const compactEffort = initialCompact.channel === "local" ? normalizeLocalReasoningEffort(args.reasoningEffort) : reasoningEffort;
+      const compactSignal = signalUntilDeadline(requestSignal, deadlineAt);
+      const lock = acquireSession(stateStore, sessions, { sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId }, recheckSession);
+      const { job, routing: compactRouting } = await reserveJob(initialCompact, (compact) => createJob({
         kind: "compact",
+        scopeSource: internalOpts.scopeSource,
+        deadlineAt,
         cwd: effectiveCwd,
         conversationId: conversationId ?? existing?.conversationId ?? null,
         sessionKey: sessionKey ?? existing?.sessionKey ?? null,
         threadId: targetThreadId,
-        model: compactRouting.model,
-        route: compactRouting.channel,
-        routeReason: compactRouting.reason,
-        routeEstimate: compactRouting.estimate
+        model: compact.model,
+        route: compact.channel,
+        routeReason: compact.reason,
+        routeEstimate: compact.estimate
           ? {
-              estimated5hPct: compactRouting.estimate.estimated5hPct,
-              estimatedWeeklyPct: compactRouting.estimate.estimatedWeeklyPct,
+              estimated5hPct: compact.estimate.estimated5hPct,
+              estimatedWeeklyPct: compact.estimate.estimatedWeeklyPct,
             }
           : null,
         reasoningEffort: compactEffort,
@@ -2502,6 +2575,9 @@ function createServer() {
         originCwd: existing?.originCwd ?? requestedCwd,
         worktreeBase: existing?.worktreeBase ?? null,
         prompt: "[Compact Session]",
+      }), compactSignal).catch((error) => {
+        lock.release();
+        throw error;
       });
 
       const runCompact = async () => {
@@ -2609,6 +2685,9 @@ function createServer() {
       throw new Error("subagent_delegate: prompt is required when action is 'run'");
     }
     const preset = normalizePreset(args.preset);
+    if (args.strictVerification && sandbox !== "workspace-write") {
+      throw new Error("subagent_delegate: strictVerification requires sandbox: 'workspace-write'");
+    }
     if (preset === "tdd-hardening" && sandbox !== "workspace-write") {
       throw new Error("subagent_delegate: preset 'tdd-hardening' requires sandbox: 'workspace-write'");
     }
@@ -2650,12 +2729,6 @@ function createServer() {
       imagesCount: images.length,
       existingSession: existing,
     });
-    const resolvedModel = initialRouting.model;
-    const effectiveReasoningEffort =
-      initialRouting.channel === "local"
-        ? normalizeLocalReasoningEffort(args.reasoningEffort, DEFAULT_LOCAL_REASONING_EFFORT)
-        : reasoningEffort;
-
     // Existing detached worktrees are already locked for every session action.
     let lockedWriteRepoKey = null;
     let repoWriteLockHandle = null;
@@ -2688,7 +2761,7 @@ function createServer() {
       remainingTimeMs(deadlineAt);
       if (persist) {
         recheckSession();
-        lock = sessions.lock({ sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId });
+        lock = acquireSession(stateStore, sessions, { sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId }, recheckSession);
       }
     } catch (err) {
       if (lockedWriteRepoKey) activeWriteRepos.delete(lockedWriteRepoKey);
@@ -2696,16 +2769,14 @@ function createServer() {
       throw err;
     }
 
-    const commitRoutingAndCreateJob = () => {
-      const committedRouting =
-        initialRouting.channel === "subscription" && typeof initialRouting.recheckUnderRoutingLock === "function"
-          ? initialRouting.recheckUnderRoutingLock()
-          : initialRouting;
+    const commitRoutingAndCreateJob = (committedRouting) => {
       const committedEffort =
         committedRouting.channel === "local"
           ? normalizeLocalReasoningEffort(args.reasoningEffort, DEFAULT_LOCAL_REASONING_EFFORT)
           : reasoningEffort;
       const created = createJob({
+        deadlineAt,
+        scopeSource: internalOpts.scopeSource,
         id: internalOpts.preallocatedJobId ?? null,
         batchId: internalOpts.batchId ?? null,
         controller: internalOpts.externalController ?? null,
@@ -2732,18 +2803,21 @@ function createServer() {
         upstreamJobIds: upstreamArtifacts.map((a) => a.jobId),
         prompt: args.prompt,
       });
-      if (committedRouting.channel === "subscription") {
-        persistJobState(created, { emitSignal: false });
-      }
-      return { created, committedRouting, committedEffort };
+      created.strictVerification = args.strictVerification === true;
+      return created;
     };
-    const {
-      created: job,
-      committedRouting,
-      committedEffort: finalReasoningEffort,
-    } = initialRouting.channel === "subscription"
-      ? stateStore.withRoutingLock(commitRoutingAndCreateJob)
-      : commitRoutingAndCreateJob();
+    let job;
+    let committedRouting;
+    try {
+      ({ job, routing: committedRouting } = await reserveJob(initialRouting, commitRoutingAndCreateJob,
+        signalUntilDeadline(requestSignal ?? internalOpts.externalController?.signal, deadlineAt)));
+    } catch (error) {
+      if (lockedWriteRepoKey) activeWriteRepos.delete(lockedWriteRepoKey);
+      repoWriteLockHandle?.release();
+      lock?.release();
+      throw error;
+    }
+    const finalReasoningEffort = job.reasoningEffort;
     job.preset = preset;
     job.contractLabels = contractEntries.map((c) => `${c.label}@${c.sha256}`);
     job.upstreamLabels = upstreamArtifacts.map((a) => `${a.jobId}@${a.sha256 || "meta"}`);
@@ -2804,6 +2878,31 @@ function createServer() {
               job.originRepoRoot = wt.originRepoRoot;
               job.originCwd = requestedCwd;
               job.worktreeBase = wt.worktreeBase;
+              if (internalOpts.snapshotSources?.length) {
+                const composition = planSnapshotComposition(internalOpts.snapshotSources, (id) => stateStore.getJob(id));
+                const lockTargets = [...new Map(
+                  composition.sources.map((source) => [normalizeCwdKey(source.worktreePath), source.worktreePath])
+                ).entries()]
+                  .sort(([a], [b]) => a.localeCompare(b))
+                  .map(([, wtPath]) => wtPath);
+                const sourceLeases = [];
+                try {
+                  for (const wtPath of lockTargets) {
+                    sourceLeases.push(await acquireWorktreeLockWithWait(wtPath, job.id, { signal: job.controller.signal, deadlineAt }));
+                    assertWorktreeIdle(wtPath);
+                  }
+                  const seeded = await seedWorktree({
+                    target: wt,
+                    sources: composition.sources,
+                    steps: composition.steps,
+                    dataDir: config.dataDir,
+                  });
+                  job.seedTree = seeded.seedTree ?? null;
+                  job.snapshotSources = [...new Set(internalOpts.snapshotSources.flatMap((source) => [source.jobId, ...(source.snapshotSources ?? [])]))];
+                } finally {
+                  for (const lease of sourceLeases) lease.release();
+                }
+              }
               appendTrace(
                 job,
                 "worktree",
@@ -2811,6 +2910,9 @@ function createServer() {
               );
               persistJobState(job, { emitSignal: false });
             } else {
+              if (args.worktreePolicy !== "preferred" || internalOpts.snapshotSources?.length) {
+                throw new Error(`Required isolation unavailable. ${wt.reason} No direct write was attempted.`);
+              }
               worktreeNote = wt.reason;
               appendTrace(job, "worktree", wt.reason);
               if (!worktreeLocked) {
@@ -2843,6 +2945,10 @@ function createServer() {
         const isGitWorkspace = sandbox === "workspace-write" ? Boolean(job.worktreePath || (await resolveGitRepoRoot(runCwd))) : false;
         if (sandbox === "workspace-write" && isGitWorkspace) {
           beforeGitSnapshot = await captureGitSnapshot(runCwd);
+        }
+        if (sandbox === "workspace-write" && !beforeGitSnapshot?.head &&
+            (job.strictVerification || (initialScopePolicy.active && initialScopePolicy.onViolation === "fail"))) {
+          throw new Error("Strict verification requires a reliable Git baseline before writing.");
         }
 
         // Build repo-relative scope policy (handles subdirectory cwd cleanly, including names like `..api`)
@@ -2917,15 +3023,13 @@ function createServer() {
             void quotaCache.refreshLive().catch(() => null);
             let canAutoFailover = sandbox === "read-only";
             if (sandbox === "workspace-write" && !job.hasFileChanges) {
-              if (isGitWorkspace) {
+              if (isGitWorkspace && beforeGitSnapshot?.head) {
                 const preFailoverGit = await collectFrozenGitDiff(runCwd, job.worktreeBase, {
                   beforeSnapshot: beforeGitSnapshot,
                 });
                 const changedCount =
                   preFailoverGit?.allChangedFiles?.length ?? preFailoverGit?.changedFiles?.length ?? 0;
-                canAutoFailover = Boolean(preFailoverGit) && changedCount === 0;
-              } else {
-                canAutoFailover = (res.actionCount ?? 0) === 0;
+                canAutoFailover = Boolean(preFailoverGit) && preFailoverGit.headBefore === preFailoverGit.headAfter && changedCount === 0;
               }
             }
             if (canAutoFailover) {
@@ -2945,6 +3049,7 @@ function createServer() {
               job.route = "relay";
               job.routeReason = activeRouting.reason;
               job.routeEstimate = null;
+              persistJobState(job);
               appendTrace(
                 job,
                 "routing",
@@ -3004,6 +3109,8 @@ function createServer() {
             job.diffStat = gitInfo.diffStat;
             job.changedFiles = gitInfo.changedFiles;
             const fullChangedInventory = gitInfo.allChangedFiles ?? gitInfo.changedFiles;
+            job.artifactChangedFiles = fullChangedInventory;
+            job.changedFilesTotal = fullChangedInventory.length;
             if (fullChangedInventory.length > 0) {
               appendTrace(
                 job,
@@ -3063,6 +3170,8 @@ function createServer() {
                     gitInfo = refreshed;
                     job.diffStat = refreshed.diffStat;
                     job.changedFiles = refreshed.changedFiles;
+                    job.artifactChangedFiles = refreshed.allChangedFiles ?? refreshed.changedFiles;
+                    job.changedFilesTotal = refreshed.allChangedFiles?.length ?? refreshed.changedFiles.length;
                   }
                 } else if (effectiveScopePolicy.onViolation === "revert" || effectiveScopePolicy.onViolation === "fail") {
                   revertResult.skipped = violations.map(({ path }) => ({ path, reason: "skippedSharedWorkspace" }));
@@ -3084,12 +3193,12 @@ function createServer() {
                 }
               }
             }
-          } else if (effectiveScopePolicy.active) {
+          } else if (effectiveScopePolicy.active || job.strictVerification) {
             scopeNote = isGitWorkspace
               ? "Git diff collection failed after turn completion; post-turn write-scope enforcement could not be verified."
               : "Skipped post-turn diff scope audit (cwd is not a Git repository).";
             appendTrace(job, "scope_violation", scopeNote);
-            if (isGitWorkspace && effectiveScopePolicy.onViolation === "fail") {
+            if (effectiveScopePolicy.onViolation === "fail") {
               res = {
                 ...res,
                 ok: false,
@@ -3102,7 +3211,7 @@ function createServer() {
           // Auto-clean freshly created empty detached worktree if an ephemeral turn failed or was cancelled with 0 changes
           if (!persist && createdFreshWorktree && !res.ok && job.worktreePath && job.originRepoRoot) {
             const changedTotal = gitInfo?.allChangedFiles?.length ?? gitInfo?.changedFiles?.length ?? 0;
-            if (gitInfo && changedTotal === 0) {
+            if (gitInfo && changedTotal === 0 && gitInfo.headAfter === job.worktreeBase) {
               const cleaned = await removeDetachedWorktree({
                 originRepoRoot: job.originRepoRoot,
                 worktreePath: job.worktreePath,
@@ -3120,6 +3229,13 @@ function createServer() {
 
         const verificationSignal = job.verificationTracker ? job.verificationTracker.snapshot() : null;
         job.verificationSignal = verificationSignal;
+        if (job.worktreePath && sandbox === "workspace-write") {
+          job.outputSnapshot = (await worktreeCheckpoint(job.worktreePath)).fingerprint;
+        }
+        if (job.strictVerification && (!verificationSignal?.lastTestPassed || verificationSignal.warning ||
+            job.scopeViolations.length || scopeNote)) {
+          res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []), "Strict verification failed: missing successful test evidence or unverified scope."] };
+        }
         const estimatedCostUsd =
           activeRouting.channel === "subscription" || activeRouting.channel === "local"
             ? 0
@@ -3133,6 +3249,9 @@ function createServer() {
             cwd: runCwd,
             model: res.model,
             route: activeRouting.channel,
+            requestedModel: args.model ?? existing?.requestedModel ?? initialRouting.requestedModel,
+            requestedRoute: args.route ?? (explicitModelPassed ? "auto" : existing?.requestedRoute ?? "auto"),
+            routeReason: activeRouting.reason,
             sandbox: res.sandbox,
             used: res.telemetry?.context_used ?? null,
             contextWindow: res.telemetry?.context_window ?? null,
@@ -3145,23 +3264,24 @@ function createServer() {
           });
         }
 
-        try {
-          stateStore.saveJobArtifact({
-            jobId: job.id,
-            conversationId: job.conversationId,
-            kind: "delegate",
-            model: res.model,
-            route: activeRouting.channel,
-            cwd: runCwd,
-            worktreePath: job.worktreePath,
-            worktreeBase: job.worktreeBase,
-            diffStat: job.diffStat,
-            changedFiles: job.changedFiles,
-            finalMessage: res.finalMessage || "",
-            verificationSignal,
-            scopeViolationsTotal: job.scopeViolations?.length ?? 0,
-          });
-        } catch {}
+        saveHandoff(job, {
+          jobId: job.id,
+          conversationId: job.conversationId,
+          kind: "delegate",
+          model: res.model,
+          route: activeRouting.channel,
+          cwd: runCwd,
+          worktreePath: job.worktreePath,
+          worktreeBase: job.worktreeBase,
+          diffStat: job.diffStat,
+          changedFiles: job.artifactChangedFiles ?? job.changedFiles,
+          finalMessage: res.finalMessage || "",
+          usableAsInput: res.ok,
+          changedFilesTotal: job.changedFilesTotal,
+          verificationSignal,
+          scopeViolationsTotal: job.scopeViolations?.length ?? 0,
+        });
+        job.artifactChangedFiles = null;
 
         const formattedResult = formatCompletedTurnResult(res, {
           jobId: job.id,
@@ -3278,7 +3398,7 @@ function createServer() {
                     route: refreshedJob.route,
                     sandbox: refreshedJob.sandbox,
                     cwd: refreshedJob.cwd,
-                    waitCommand: buildWaitCommand(config.dataDir, jobId),
+                    waitCommand: buildWaitCommand(config.dataDir, jobId, waitBudgetSec([refreshedJob])),
                   },
                   null,
                   2
@@ -3330,7 +3450,7 @@ function createServer() {
       }
       return {
         isError: true,
-        content: [{ type: "text", text: `Unknown or already claimed jobId: ${jobId}` }],
+        content: [{ type: "text", text: stateStore.wasPruned(jobId) ? `Job result expired: ${jobId}` : `Unknown or already claimed jobId: ${jobId}` }],
       };
     }
     assertJobConversationScope(job, conversationId);
@@ -3439,10 +3559,17 @@ function createServer() {
     const waitMs = clampWaitMs(args.waitMs, config.defaultWaitMs);
     const singleId = typeof args.jobId === "string" ? args.jobId.trim() : "";
     const hasBatchIds = Array.isArray(args.jobIds);
+    if (args.resultOffset !== undefined) {
+      if (!singleId || hasBatchIds || cancel || steer !== undefined) throw new Error("Result paging requires a single jobId only");
+      const saved = stateStore.getPersistedJobResult(singleId);
+      if (!saved?.result || !saved.paged) throw new Error("No paged result available; claim it first or check expiry");
+      assertJobConversationScope(saved.job, conversationId);
+      return pagedResult(singleId, saved.result, args.resultOffset);
+    }
 
     if (!hasBatchIds) {
       if (!singleId) throw new Error("subagent_wait: jobId (or jobIds) is required");
-      return handleWaitSingle(singleId, { cancel, steer, images: args.images, waitMs }, requestSignal, reportProgress, conversationId);
+      return singleResult(singleId, await handleWaitSingle(singleId, { cancel, steer, images: args.images, waitMs }, requestSignal, reportProgress, conversationId), stateStore.markPaged);
     }
 
     const ids = [...new Set([...(singleId ? [singleId] : []), ...args.jobIds.map((x) => String(x ?? "").trim()).filter(Boolean)])];
@@ -3455,8 +3582,8 @@ function createServer() {
     if (steer !== undefined && ids.length > 1) {
       throw new Error("subagent_wait: steer only supports a single jobId");
     }
-    if (steer !== undefined && ids.length === 1 && !args.mode) {
-      return handleWaitSingle(ids[0], { cancel, steer, images: args.images, waitMs }, requestSignal, reportProgress, conversationId);
+    if (steer !== undefined && ids.length === 1) {
+      return singleResult(ids[0], await handleWaitSingle(ids[0], { cancel, steer, images: args.images, waitMs }, requestSignal, reportProgress, conversationId), stateStore.markPaged);
     }
 
     const waitMode = args.mode === "any" ? "any" : "all";
@@ -3469,7 +3596,7 @@ function createServer() {
       if (!target) {
         return {
           isError: true,
-          content: [{ type: "text", text: `Unknown or already claimed jobId: ${id}` }],
+          content: [{ type: "text", text: stateStore.wasPruned(id) ? `Job result expired: ${id}` : `Unknown or already claimed jobId: ${id}` }],
         };
       }
       assertJobConversationScope(target, conversationId);
@@ -3534,12 +3661,13 @@ function createServer() {
     for (const id of ids) {
       if (isIdSettled(id)) {
         const res = await handleWaitSingle(id, { cancel: false, steer: undefined, images: undefined, waitMs: 0 }, requestSignal, undefined, conversationId);
-        const jobMeta = jobHistory.get(id) ?? stateStore.getJob(id);
+        const jobMeta = stateStore.getJob(id) ?? jobHistory.get(id);
         completedResults.push({
           jobId: id,
           status: jobMeta?.status ?? (res.isError ? "failed" : "completed"),
           ok: !res.isError,
           isError: Boolean(res.isError),
+          ...(res.isError && /^(Job already claimed|Job result expired|Unknown or already claimed)/.test(res.content?.[0]?.text) ? { unavailable: true } : {}),
           model: jobMeta?.model ?? null,
           route: jobMeta?.route ?? null,
           worktreePath: jobMeta?.worktreePath ?? null,
@@ -3561,8 +3689,10 @@ function createServer() {
     }
 
     const pendingIds = runningJobs.map((j) => j.jobId);
+    const pendingBudget = waitBudgetSec(pendingIds.map((id) => jobs.get(id) ?? stateStore.getJob(id)));
     const payload = {
-      status: pendingIds.length === 0 ? "completed" : "running",
+      status: pendingIds.length ? "running" : completedResults.some((entry) => entry.isError) ? "completed_with_errors" : "completed",
+      ok: pendingIds.length === 0 && completedResults.every((entry) => entry.ok),
       mode: waitMode,
       totalCount: ids.length,
       completedCount: completedResults.length,
@@ -3572,23 +3702,22 @@ function createServer() {
       runningJobs,
       ...(pendingIds.length > 0
         ? {
-            waitCommand: buildMultiWaitCommand(config.dataDir, pendingIds, "all"),
-            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", pendingIds.join(","), "--mode", "all"],
+            waitCommand: buildMultiWaitCommand(config.dataDir, pendingIds, waitMode, pendingBudget),
+            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", pendingIds.join(","), "--mode", waitMode, "--timeout", String(pendingBudget)],
           }
         : {}),
     };
-    return {
-      isError: false,
-      content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-      structuredContent: boundStructuredContent(payload),
-    };
+    return batchResult(payload, stateStore.markPaged);
   };
 
   const buildTelemetryPayload = ({ conversationId = null, includeAll = true, includeDiff = false } = {}) => {
     syncSessionsFromDisk();
     const now = Date.now();
+    const persisted = stateStore.loadJobs();
+    const allRecent = new Map(persisted.map((record) => [record.jobId, record]));
+    const visible = (record) => includeAll || isConversationVisible(record, conversationId);
     const activeJobs = [...jobs.values()]
-      .filter((job) => includeAll || isConversationVisible(job, conversationId))
+      .filter((job) => visible(job) && (!job.settled || allRecent.get(job.id)?.unclaimed !== false))
       .map((job) => ({
         jobId: job.id,
         kind: job.kind,
@@ -3604,17 +3733,32 @@ function createServer() {
         originRepoRoot: job.originRepoRoot,
         status: job.settled ? "completed_unclaimed" : "running",
         ...(job.settled ? { actualStatus: job.status } : {}),
-        elapsedMs: now - job.startedAt,
-        waitCommand: job.settled ? null : buildWaitCommand(config.dataDir, job.id),
+        elapsedMs: job.durationMs ?? now - job.startedAt,
+        waitCommand: job.settled ? null : buildWaitCommand(config.dataDir, job.id, waitBudgetSec([job])),
         telemetry: snapshotTelemetry(job),
       }));
 
-    const recentJobs = [...jobHistory.values()]
+    for (const record of persisted) {
+      if (!visible(record) || jobs.has(record.jobId)) continue;
+      const running = record.status === "running";
+      if (running ? !isOwnerAlive(record.ownerPid, record.ownerInstanceId) : !record.unclaimed) continue;
+      activeJobs.push({
+        jobId: record.jobId, kind: record.kind, sessionKey: record.sessionKey, threadId: record.threadId,
+        model: record.model, route: record.route, sandbox: record.sandbox, cwd: record.cwd,
+        repoRoot: record.repoRoot, worktreePath: record.worktreePath, status: running ? "running" : "completed_unclaimed", remote: true,
+        ...(running ? {} : { actualStatus: record.status }),
+        elapsedMs: record.durationMs ?? Math.max(0, now - Date.parse(record.startedAt)),
+        waitCommand: running ? buildWaitCommand(config.dataDir, record.jobId, waitBudgetSec([record])) : null,
+        telemetry: { phase: record.phase || "running", traceCount: record.trace.length },
+      });
+    }
+    const recentJobs = [...allRecent.values()]
       .filter((rec) => includeAll || isConversationVisible(rec, conversationId))
       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
       .slice(0, includeDiff ? 30 : 20)
       .map((rec) => ({
         jobId: rec.jobId,
+        scopeSource: rec.scopeSource,
         kind: rec.kind,
         status: rec.status,
         ok: rec.ok,
@@ -3629,6 +3773,8 @@ function createServer() {
         originRepoRoot: rec.originRepoRoot,
         worktreePath: rec.worktreePath,
         durationMs: rec.durationMs,
+        timings: rec.timings,
+        queuedAt: rec.queuedAt,
         traceCount: rec.trace.length,
         changedFilesCount: rec.changedFiles?.length ?? 0,
         preset: rec.preset ?? "default",
@@ -3661,16 +3807,16 @@ function createServer() {
   };
 
   const handleSessions = (args, conversationId) => {
-    const payload = buildTelemetryPayload({
+    const payload = boundStructuredContent(buildTelemetryPayload({
       conversationId,
       includeAll: args?.allConversations === true,
       includeDiff: false,
-    });
+    }));
     return {
       content: [
         {
           type: "text",
-          text: JSON.stringify(payload, null, 2),
+          text: JSON.stringify(payload),
         },
       ],
     };
@@ -3697,7 +3843,7 @@ function createServer() {
       includeAll: args?.allConversations !== false,
       includeDiff: true,
     });
-    const header = `[Subagent Hub Monitor | Active: ${payload.activeJobs.length} | Sessions: ${payload.sessions.length} | Warm: ${payload.warmWorkers}]`;
+    const header = `[Subagent Hub Monitor | Active: ${payload.activeJobs.filter((job) => job.status === "running").length} | Sessions: ${payload.sessions.length} | Warm: ${payload.warmWorkers}]`;
     return {
       content: [{ type: "text", text: header }],
       structuredContent: boundStructuredContent(payload),
@@ -3719,6 +3865,8 @@ function createServer() {
     };
   };
 
+  const showPct = (value) => Number.isFinite(value) ? `${value}%` : "N/A";
+
   const handleAppQuota = async (args) => {
     const quota = await quotaCache.get({ force: args?.force === true });
     const subStatus = evaluateSubscriptionStatus(quota, routingConfig);
@@ -3738,9 +3886,9 @@ function createServer() {
     };
     const p = quota.primary?.remainingPercent;
     const s = quota.secondary?.remainingPercent;
-    const modeLabel = subStatus.isPlusActive ? "plus-first" : "relay-only(non-plus)";
-    const localLabel = localStrata.available ? `online(${localStrata.latencyMs}ms)` : "offline";
-    const header = `[Subagent Quota | LocalStrata: ${localLabel} | Policy: ${modeLabel} | Mode: ${quota.mode} | 5h: ${p ?? "N/A"}% | Weekly: ${s ?? "N/A"}% | Gateway: ${quota.gateway?.reachable ? `${quota.gateway.latencyMs}ms` : "offline"}]`;
+    const modeLabel = subStatus.isPlusActive ? "plus-first" : subStatus.ineligibleReason === "subscription_probe_unavailable" ? "unverified" : "relay-only(non-plus)";
+    const localLabel = localStrata.available ? `online(${localStrata.latencyMs}ms)` : localStrata.responding ? "not-ready" : "offline";
+    const header = `[Subagent Quota | LocalStrata: ${localLabel} | Policy: ${modeLabel} | Mode: ${quota.mode} | 5h: ${showPct(p)} | Weekly: ${showPct(s)} | Gateway: ${quota.gateway?.reachable ? `${quota.gateway.latencyMs}ms` : "unverified"}]`;
     return {
       content: [{ type: "text", text: header }],
       structuredContent: boundStructuredContent(enriched),
@@ -3749,7 +3897,6 @@ function createServer() {
 
   const handleQuota = async (args, requestSignal) => {
     const requestedRoute = normalizeRoute(args?.route);
-    const reasoningEffort = normalizeReasoningEffort(args?.reasoningEffort);
     const sandbox = args?.sandbox ?? "read-only";
     if (!["read-only", "workspace-write"].includes(sandbox)) {
       throw new Error(`subagent_quota: unsupported sandbox "${sandbox}" (expected read-only or workspace-write)`);
@@ -3762,6 +3909,10 @@ function createServer() {
     if (!["delegate", "review", "compact"].includes(kind)) {
       throw new Error(`subagent_quota: unsupported kind "${kind}" (expected delegate, review, or compact)`);
     }
+    const reasoningEffort = normalizeReasoningEffort(
+      args?.reasoningEffort,
+      isAuditTask({ kind, preset }) ? DEFAULT_AUDIT_REASONING_EFFORT : DEFAULT_REASONING_EFFORT
+    );
     const taskCount = args?.taskCount !== undefined ? Number(args.taskCount) : 1;
     if (!Number.isInteger(taskCount) || taskCount < 1 || taskCount > 50) {
       throw new Error("subagent_quota: taskCount must be an integer between 1 and 50");
@@ -3818,14 +3969,16 @@ function createServer() {
       ? `~${decision.estimate.estimated5hPct}% 5h / ~${decision.estimate.estimatedWeeklyPct}% wk`
       : decision.channel === "local"
         ? "Local ($0)"
-        : "N/A (relay-only)";
+        : "N/A (custom)";
     const localLabel = localStrata.available
       ? `ONLINE(${localStrata.model}, ${Math.round((localStrata.maxContext || 524288) / 1024)}K, q=${localQueue.queuedCount})`
-      : "OFFLINE";
+      : localStrata.responding ? "NOT_READY" : "OFFLINE";
+    const subscription = decision.reason === "subscription_probe_unavailable" ? "unknown" :
+      q.isPlusActive ? q.planType : `inactive(${q.planType ?? "none"})`;
     const header =
-      `[Subagent Preflight | Channel: ${decision.channel} | Model: ${decision.model} | LocalStrata: ${localLabel} | Plus: ${q.isPlusActive ? q.planType : `inactive(${q.planType ?? "none"})`} | ` +
-      `5h Rem: ${q.effectiveRemaining5hPct ?? "N/A"}% (raw ${q.primaryRemainingPct ?? "N/A"}%) | ` +
-      `Wk Rem: ${q.effectiveRemainingWeeklyPct ?? "N/A"}% (raw ${q.secondaryRemainingPct ?? "N/A"}%) | ` +
+      `[Subagent Preflight | Channel: ${decision.channel} | Model: ${decision.model} | LocalStrata: ${localLabel} | Plus: ${subscription} | ` +
+      `5h Rem: ${showPct(q.effectiveRemaining5hPct)} (raw ${showPct(q.primaryRemainingPct)}) | ` +
+      `Wk Rem: ${showPct(q.effectiveRemainingWeeklyPct)} (raw ${showPct(q.secondaryRemainingPct)}) | ` +
       `Est(${taskCount}x): ${estText} | Sufficient: ${decision.sufficientForSubscription ? "yes" : "no"} | Reason: ${decision.reason}]`;
 
     return {
@@ -3842,7 +3995,14 @@ function createServer() {
     if (action === "cancel_job") {
       if (!jobId) return { ok: false, error: "jobId is required for cancel_job" };
       const job = jobs.get(jobId);
-      if (!job) return { ok: false, error: `Job not active on this server: ${jobId}` };
+      if (!job) {
+        const remote = stateStore.getJob(jobId);
+        if (!remote || remote.status !== "running" || remote.ownerInstanceId === SERVER_INSTANCE_ID) {
+          return { ok: false, error: `Job not active on this server: ${jobId}` };
+        }
+        const outcome = await handleWaitSingle(jobId, { cancel: true, waitMs: 0 }, requestSignal, null, controlScope);
+        return { ok: !outcome.isError, ...JSON.parse(outcome.content[0].text) };
+      }
       try {
         assertJobConversationScope(job, controlScope);
       } catch (err) {
@@ -3929,7 +4089,7 @@ function createServer() {
       try {
         const signal = signalUntilDeadline(requestSignal, Date.now() + strataConfig.startTimeoutMs);
         lease = await acquireStrataSlot("strata:start", "start_strata", signal);
-        const res = await ensureStrataReady(signal);
+        const res = await ensureStrataReady(signal, null, true);
         return {
           ok: Boolean(res.available),
           action: "start_strata",
@@ -4097,7 +4257,7 @@ function createServer() {
     }
 
     const active = jobs.get(jobId);
-    const persisted = active ? null : jobHistory.get(jobId) ?? stateStore.loadJobs().find((j) => j.jobId === jobId) ?? null;
+    const persisted = active ? null : stateStore.getJob(jobId) ?? jobHistory.get(jobId) ?? null;
     const target = active ?? persisted;
     if (!target) {
       return {
@@ -4141,7 +4301,7 @@ function createServer() {
   const resolveOwnedWorktreeTarget = ({ jobId, sessionKey, conversationId, toolName }) => {
     syncSessionsFromDisk();
     const active = jobId ? jobs.get(jobId) : null;
-    const job = jobId ? stateStore.loadJobs().find((item) => item.jobId === jobId) ?? active : null;
+    const job = jobId ? stateStore.getJob(jobId) ?? active : null;
     if (jobId && !job) throw new Error(`Unknown jobId: ${jobId}`);
     if (job) assertJobConversationScope(job, conversationId);
     if ((active && !active.settled) || (job?.status === "running" && isOwnerAlive(job.ownerPid, job.ownerInstanceId))) {
@@ -4233,15 +4393,33 @@ function createServer() {
         }
       }
 
+      const writers = stateStore.loadJobs().filter((record) => record.sandbox === "workspace-write" &&
+        record.worktreePath && normalizeCwdKey(record.worktreePath) === targetKey)
+        .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+      const latest = writers[0];
+      const enforce = mode !== "check" && writers.some((record) => record.strictVerification);
+      if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
+          latest.verificationSignal?.lastTestPassed !== true || latest.verificationSignal.warning)) {
+        throw new Error("Strict verification requires a successful verified writer on the current worktree.");
+      }
+      if (mode === "cherry-pick" && writers.some((writer) => writer.snapshotSources?.length)) {
+        throw new Error("Composed snapshots require apply so parent changes are included.");
+      }
       const res = await integrateDetachedWorktree({
         worktreePath: current.worktreePath,
         originRepoRoot: current.originRepoRoot,
         worktreeBase: current.worktreeBase,
         dataDir: config.dataDir,
         mode,
+        expectedSnapshot: enforce ? latest.outputSnapshot : null,
       });
 
-      if (res.ok && (mode === "apply" || mode === "cherry-pick")) {
+      integrationPayload = {
+        ...res, worktreePath: current.worktreePath, originRepoRoot: current.originRepoRoot,
+        ...(jobId ? { jobId } : {}), ...(sessionKey ? { sessionKey } : {}),
+        receiptSaved: false, cleanedUp: false, cleanupStatus: cleanupAfter ? "retained" : "not_requested",
+      };
+      if (res.ok && res.applied && res.sourceStable) {
         const receipt = stateStore.recordWorktreeIntegration({
           worktreeKey: targetKey,
           worktreePath: current.worktreePath,
@@ -4250,7 +4428,10 @@ function createServer() {
           targetRepoRoot: current.originRepoRoot,
           mode,
           headCommit: res.headCommit,
+          snapshot: res.snapshot,
         });
+        integrationPayload.receipt = receipt;
+        integrationPayload.receiptSaved = Boolean(receipt);
         const nowIso = new Date().toISOString();
         const note = `integrated worktree changes into ${current.originRepoRoot} (mode=${mode}${res.noop ? ", noop" : ""})`;
         for (const rec of jobHistory.values()) {
@@ -4266,36 +4447,23 @@ function createServer() {
             if (item.trace.length > MAX_TRACE_EVENTS) item.trace.shift();
           }
         );
-        shouldCleanup = cleanupAfter;
-        integrationPayload = {
-          ...res,
-          worktreePath: current.worktreePath,
-          originRepoRoot: current.originRepoRoot,
-          ...(jobId ? { jobId } : {}),
-          ...(sessionKey ? { sessionKey } : {}),
-          receipt,
-        };
-      } else {
-        integrationPayload = {
-          ...res,
-          worktreePath: current.worktreePath,
-          originRepoRoot: current.originRepoRoot,
-          ...(jobId ? { jobId } : {}),
-          ...(sessionKey ? { sessionKey } : {}),
-        };
+        shouldCleanup = cleanupAfter && res.cleanupEligible && Boolean(receipt);
       }
       if (shouldCleanup && integrationPayload?.ok) {
-        // Release originRepoLock before cleanup while keeping wtLock held so no concurrent turn can touch the worktree in between
-        originRepoLock?.release();
-        originRepoLock = null;
         assertWorktreeIdle(current.worktreePath);
         await warmPool.evictByCwdPrefix(current.worktreePath);
+        const confirmed = await worktreeCheckpoint(current.worktreePath);
+        if (confirmed.fingerprint !== res.snapshot || confirmed.hasIgnored || confirmed.overlap.length) {
+          throw new Error("Worktree changed after apply. Retained for inspection.");
+        }
         const removedRes = await removeDetachedWorktree({
           originRepoRoot: current.originRepoRoot,
           worktreePath: current.worktreePath,
           dataDir: config.dataDir,
-          force: true,
+          force: confirmed.dirty,
         });
+        integrationPayload.cleanedUp = Boolean(removedRes?.removed);
+        integrationPayload.cleanupStatus = removedRes.removed ? "removed" : "retained";
         clearSessionWorktreeAtomic(current.worktreePath);
         for (const activeJob of jobs.values()) {
           if (activeJob.worktreePath && normalizeCwdKey(activeJob.worktreePath) === targetKey) activeJob.worktreePath = null;
@@ -4317,8 +4485,11 @@ function createServer() {
             if (item.trace.length > MAX_TRACE_EVENTS) item.trace.shift();
           }
         );
-        integrationPayload.cleanedUp = Boolean(removedRes?.removed);
       }
+    } catch (error) {
+      if (!integrationPayload?.applied) throw error;
+      integrationPayload.ok = false;
+      integrationPayload.error = `Changes already applied; do not reapply. ${error.message}`;
     } finally {
       originRepoLock?.release();
       wtLock.release();
@@ -4380,8 +4551,8 @@ function createServer() {
         }
         if (inspection.hasUnmergedCommits) {
           const receipt = stateStore.getWorktreeIntegration(targetKey);
-          const alreadyIntegrated =
-            Boolean(receipt) && (!inspection.headCommit || receipt.headCommit === inspection.headCommit);
+          const alreadyIntegrated = receipt?.headCommit === inspection.headCommit && receipt?.snapshot &&
+            (await worktreeCheckpoint(worktreePath)).fingerprint === receipt.snapshot;
           if (!alreadyIntegrated) {
             const commitList = inspection.unmergedCommits.slice(0, 5).map((c) => c.sha.slice(0, 8)).join(", ");
             throw new Error(
@@ -4486,6 +4657,8 @@ function createServer() {
       batchId: internalOpts.batchId ?? null,
       controller: internalOpts.externalController ?? null,
       kind: "direct",
+      scopeSource: internalOpts.scopeSource,
+      deadlineAt,
       cwd,
       conversationId,
       sessionKey,
@@ -4531,7 +4704,11 @@ function createServer() {
             );
           }
         }
+        job.phase = "waiting_for_strata";
+        job.timings = {};
         lease = await acquireStrataSlot(job.id, `direct:${model}`, signal);
+        const acquiredAt = Date.now();
+        job.timings.slotWaitMs = acquiredAt - job.startedAt;
         signal.throwIfAborted();
         if (existingDirect) {
           directSessions.delete(sessionKey);
@@ -4545,6 +4722,7 @@ function createServer() {
         }
         const health = await ensureStrataReady(signal, (message) => notifyProgress(job, message));
         if (health.autoStarted) appendTrace(job, "lifecycle", `auto-started local Strata Qwen4 in ${health.bootMs ?? 0}ms`);
+        job.timings.readinessMs = Date.now() - acquiredAt;
         const res = await runLocalDirectTurn({
           prompt: effectiveDirectPrompt,
           systemPrompt: typeof args?.systemPrompt === "string" ? args.systemPrompt : "",
@@ -4562,17 +4740,13 @@ function createServer() {
           onProgress: ({ phase }) => recordTelemetry(job, { type: "heartbeat", phase }),
         });
 
-        if (!res.timedOut && !res.aborted && sessionKey && Array.isArray(res.messages) && (res.ok || res.truncated)) {
-          const storedMessages = res.truncated
-            ? res.messages.map((m, idx) =>
-                idx === res.messages.length - 1 && m.role === "assistant"
-                  ? { ...m, content: `${m.content}\n\n[TRUNCATED_OUTPUT_WARNING: prior assistant turn hit maxTokens limit]` }
-                  : m
-              )
-            : res.messages;
+        job.timings.turnMs = res.durationMs;
+        job.timings.firstTokenMs = res.ttftMs ?? null;
+        job.timings.bootMs = health.bootMs ?? null;
+        if (!res.timedOut && !res.aborted && sessionKey && Array.isArray(res.messages) && res.ok) {
           const nextDirectRecord = {
             sessionKey,
-            messages: storedMessages,
+            messages: res.messages,
             cwd,
             model,
             lastUsedAt: Date.now(),
@@ -4612,19 +4786,19 @@ function createServer() {
         if (res.aborted) details.unshift("Direct turn was cancelled.");
         if (!ok && !details.length) details.push("Direct turn failed.");
         if (res.truncated) details.push(`Response truncated at the output token limit (finishReason: ${res.finishReason ?? "length"}).`);
-        try {
-          stateStore.saveJobArtifact({
-            jobId: job.id,
-            conversationId: job.conversationId,
-            kind: "direct",
-            model,
-            route: "local",
-            cwd,
-            diffStat: "",
-            changedFiles: [],
-            finalMessage: res.finalMessage || "",
-          });
-        } catch {}
+        saveHandoff(job, {
+          jobId: job.id,
+          conversationId: job.conversationId,
+          kind: "direct",
+          model,
+          route: "local",
+          complete: res.complete === true,
+          usableAsInput: ok,
+          cwd,
+          diffStat: "",
+          changedFiles: [],
+          finalMessage: res.finalMessage || "",
+        });
         const t = res.timings || {};
         const speedParts = [];
         if (t.promptPerSecond) speedParts.push(`prefill=${t.promptPerSecond} tok/s`);
@@ -4684,7 +4858,7 @@ function createServer() {
     const explicitModelPassed = args.model !== undefined;
     if (explicitModelPassed) parseModelRequest(args.model);
     const requestedRoute = normalizeRoute(args.route);
-    const reasoningEffort = normalizeReasoningEffort(args.reasoningEffort);
+    const reasoningEffort = normalizeReasoningEffort(args.reasoningEffort, DEFAULT_AUDIT_REASONING_EFFORT);
     const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_review");
     const effectiveReviewPrompt =
       upstreamArtifacts.length > 0
@@ -4713,38 +4887,46 @@ function createServer() {
         kind: "review",
         promptChars: typeof effectiveReviewPrompt === "string" ? effectiveReviewPrompt.length : 0,
       });
-      const model = initialRouting.model;
+      if (internalOpts.reviewSource) {
+        const source = internalOpts.reviewSource;
+        if (!reviewWorktreeLock || (await worktreeCheckpoint(source.worktreePath)).fingerprint !== source.outputSnapshot) {
+          throw new Error("Upstream review snapshot changed; refresh the dependency before reviewing.");
+        }
+      }
       const effectiveReviewEffort =
         initialRouting.channel === "local"
           ? normalizeLocalReasoningEffort(args.reasoningEffort, DEFAULT_LOCAL_REASONING_EFFORT)
           : reasoningEffort;
 
-      const job = createJob({
+      const { job, routing: reservedRouting } = await reserveJob(initialRouting, (reserved) => createJob({
+        deadlineAt,
+        scopeSource: internalOpts.scopeSource,
         id: internalOpts.preallocatedJobId ?? null,
         batchId: internalOpts.batchId ?? null,
         controller: internalOpts.externalController ?? null,
         kind: "review",
         cwd,
         conversationId,
-        model,
-        route: initialRouting.channel,
-        routeReason: initialRouting.reason,
-        routeEstimate: initialRouting.estimate
+        model: reserved.model,
+        route: reserved.channel,
+        routeReason: reserved.reason,
+        routeEstimate: reserved.estimate
           ? {
-              estimated5hPct: initialRouting.estimate.estimated5hPct,
-              estimatedWeeklyPct: initialRouting.estimate.estimatedWeeklyPct,
+              estimated5hPct: reserved.estimate.estimated5hPct,
+              estimatedWeeklyPct: reserved.estimate.estimatedWeeklyPct,
             }
           : null,
         reasoningEffort: effectiveReviewEffort,
         sandbox: "read-only",
         worktreePath: reviewWorktreePath,
+        worktreeBase: internalOpts.reviewSource?.worktreeBase ?? null,
         upstreamJobIds: upstreamArtifacts.map((a) => a.jobId),
         prompt: typeof args.prompt === "string" && args.prompt.trim() ? args.prompt : "[Git Code Review]",
-      });
+      }), signalUntilDeadline(requestSignal ?? internalOpts.externalController?.signal, deadlineAt));
       job.upstreamLabels = upstreamArtifacts.map((a) => `${a.jobId}@${a.sha256 || "meta"}`);
 
       const runReview = async () => {
-        let activeRouting = initialRouting;
+        let activeRouting = reservedRouting;
         let localSlotLease = null;
         try {
           appendTrace(
@@ -4777,7 +4959,17 @@ function createServer() {
               recordTelemetry(job, { type: "heartbeat", phase: "streaming" });
             }
           };
-          let res = await runCodexReview({
+          const reviewTurn = async (options) => {
+            if (!config.customArgv) return runCodexReview(options);
+            const handle = await startAppServerTurn({
+              ...options, prompt: planReview(options).instructions, customArgv: config.customArgv, sandbox: "read-only",
+              ephemeral: true, deadlineAt, providerChannel: activeRouting.channel,
+              onDiagnostic: (event) => recordTelemetry(job, event),
+            });
+            job.activeHandle = handle;
+            return handle.result;
+          };
+          let res = await reviewTurn({
             cwd,
             uncommitted: args.uncommitted ?? true,
             base: args.base,
@@ -4815,13 +5007,14 @@ function createServer() {
               job.route = "relay";
               job.routeReason = activeRouting.reason;
               job.routeEstimate = null;
+              persistJobState(job);
               appendTrace(
                 job,
                 "routing",
                 `usage limit hit on ${failedOfficialModel} during read-only review; auto-retrying on relay ${failoverModel}`
               );
               job.controller.signal.throwIfAborted();
-              res = await runCodexReview({
+              res = await reviewTurn({
                 cwd,
                 uncommitted: args.uncommitted ?? true,
                 base: args.base,
@@ -4837,25 +5030,27 @@ function createServer() {
               void captureMeasuredQuotaUsage(job, activeRouting.quota);
             }
           }
+          if (internalOpts.reviewSource && (await worktreeCheckpoint(internalOpts.reviewSource.worktreePath)).fingerprint !== internalOpts.reviewSource.outputSnapshot) {
+            throw new Error("Worktree changed during review; the result does not certify this snapshot.");
+          }
           const estimatedCostUsd =
             activeRouting.channel === "subscription" || activeRouting.channel === "local"
               ? 0
               : estimateMagpieCostUsd(res.model, res.usage);
           job.estimatedCostUsd = estimatedCostUsd;
-          try {
-            stateStore.saveJobArtifact({
-              jobId: job.id,
-              conversationId: job.conversationId,
-              kind: "review",
-              model: res.model,
-              route: activeRouting.channel,
-              cwd,
-              worktreePath: job.worktreePath,
-              diffStat: "",
-              changedFiles: [],
-              finalMessage: res.finalMessage || "",
-            });
-          } catch {}
+          saveHandoff(job, {
+            jobId: job.id,
+            conversationId: job.conversationId,
+            kind: "review",
+            model: res.model,
+            route: activeRouting.channel,
+            cwd,
+            worktreePath: job.worktreePath,
+            diffStat: "",
+            changedFiles: [],
+            usableAsInput: res.ok,
+            finalMessage: res.finalMessage || "",
+          });
           const reviewResult = formatCompletedTurnResult(res, {
             jobId: job.id,
             estimatedCostUsd,
@@ -4902,7 +5097,7 @@ function createServer() {
     }
   };
 
-  const handleBatch = async (args, requestSignal, reportProgress, conversationId) => {
+  const handleBatch = async (args, requestSignal, reportProgress, conversationId, scopeSource) => {
     requestSignal?.throwIfAborted();
     const rawTasks = args.tasks;
     if (!Array.isArray(rawTasks) || rawTasks.length === 0 || rawTasks.length > 12) {
@@ -4914,7 +5109,8 @@ function createServer() {
     if (!Number.isFinite(maxConcurrencyRaw) || maxConcurrencyRaw < 1 || maxConcurrencyRaw > 8) {
       throw new Error("subagent_batch: maxConcurrency must be between 1 and 8");
     }
-    const maxConcurrency = Math.floor(maxConcurrencyRaw);
+    if (!Number.isInteger(maxConcurrencyRaw)) throw new Error("subagent_batch: maxConcurrency must be an integer");
+    const maxConcurrency = maxConcurrencyRaw;
     const failFast = args.failFast === true;
     const waitMs = clampWaitMs(args.waitMs, config.defaultWaitMs);
 
@@ -4972,6 +5168,17 @@ function createServer() {
 
     // Verify all dependsOn exist and check for DAG cycles
     for (const [stepId, t] of taskById) {
+      if ((t.upstreamJobIds?.length || 0) + t.dependsOn.length > 12) throw new Error(`subagent_batch: task ${stepId} exceeds 12 upstream jobs`);
+      if (t.dependencyMode && t.dependencyMode !== "context" && !t.dependsOn.length) {
+        throw new Error(`subagent_batch: ${t.dependencyMode} requires dependsOn`);
+      }
+      if (t.dependencyMode === "snapshot" && t.sandbox !== "workspace-write") throw new Error("snapshot requires a workspace-write delegate");
+      if (t.strictVerification && t.sandbox !== "workspace-write") throw new Error("strictVerification requires a workspace-write delegate");
+      if (t.dependencyMode === "snapshot" && (t.worktree === false || t.worktreePolicy === "off")) {
+        throw new Error("Snapshot dependencies cannot disable worktree isolation");
+      }
+      if (t.dependencyMode === "review" && t.kind !== "review") throw new Error("review dependencies require kind:'review'");
+      if (t.worktree === true && t.worktreePolicy && t.worktreePolicy !== "required") throw new Error("worktree:true requires required isolation");
       for (const dep of t.dependsOn) {
         if (!taskById.has(dep)) {
           throw new Error(`subagent_batch: task "${stepId}" dependsOn unknown task id "${dep}"`);
@@ -4992,6 +5199,41 @@ function createServer() {
     };
     for (const stepId of taskById.keys()) dfsCheck(stepId);
 
+    // Preflight worktree isolation & dependencyMode compatibility before launching any upstream writer
+    const plannedWorktreeById = new Map();
+    for (const [stepId, t] of taskById) {
+      const planned =
+        t.kind === "delegate" && t.sandbox === "workspace-write"
+          ? (t.dependencyMode === "snapshot" || t.worktreePolicy === "required" ||
+            (t.worktreePolicy !== "off" && (t.worktree ?? writeTaskCount > 1)))
+          : false;
+      plannedWorktreeById.set(stepId, planned);
+    }
+    for (const [stepId, t] of taskById) {
+      if (!t.dependsOn.length) continue;
+      const depWriters = t.dependsOn.map((depId) => taskById.get(depId)).filter((dep) => dep?.sandbox === "workspace-write");
+      const depIsolatedWriters = depWriters.filter((dep) => plannedWorktreeById.get(dep.id));
+      const plannedMode = t.dependencyMode ?? (
+        depIsolatedWriters.length && t.kind === "review" ? "review"
+          : depIsolatedWriters.length && t.sandbox === "workspace-write" ? "snapshot"
+          : "context"
+      );
+      if (plannedMode !== "context" && depWriters.some((dep) => !plannedWorktreeById.get(dep.id))) {
+        throw new Error(`subagent_batch: task "${stepId}" (${plannedMode}) requires every upstream writer to use a detached worktree.`);
+      }
+      if (plannedMode === "snapshot" && !depIsolatedWriters.length) {
+        throw new Error(`subagent_batch: task "${stepId}" (snapshot) requires at least one isolated upstream writer.`);
+      }
+      if (plannedMode === "review") {
+        if (!depIsolatedWriters.length) {
+          throw new Error(`subagent_batch: task "${stepId}" (review) requires an isolated upstream writer.`);
+        }
+        if (t.base !== undefined || t.commit !== undefined) {
+          throw new Error(`subagent_batch: task "${stepId}" (review) inspects the upstream worktree against its base commit and cannot be combined with explicit base/commit.`);
+        }
+      }
+    }
+
     // 2. Pre-allocate jobIds + controllers + dependency-waiting placeholders so all jobIds exist at t=0
     const batchId = `batch_${Date.now()}_${randomUUID().slice(0, 8)}`;
     let batchFailedFast = false;
@@ -5004,7 +5246,7 @@ function createServer() {
         return;
       }
       await new Promise((resolve, reject) => {
-        const waiter = { resolve, onAbort: null };
+        const waiter = { resolve, onAbort: null, signal };
         if (signal) {
           waiter.onAbort = () => {
             const idx = semWaiters.indexOf(waiter);
@@ -5015,16 +5257,14 @@ function createServer() {
         }
         semWaiters.push(waiter);
       });
-      activeCount += 1;
     };
     const releaseBatchSlot = () => {
-      activeCount = Math.max(0, activeCount - 1);
-      if (semWaiters.length > 0 && activeCount < maxConcurrency) {
+      if (semWaiters.length > 0) {
         const next = semWaiters.shift();
-        if (next.onAbort) {
-          // Listener cleaned up automatically once GC'd or if not fired
-        }
+        next.signal?.removeEventListener("abort", next.onAbort);
         next.resolve();
+      } else {
+        activeCount = Math.max(0, activeCount - 1);
       }
     };
 
@@ -5035,18 +5275,28 @@ function createServer() {
       const taskCwd = task.cwd ? assertUsableCwd(task.cwd, `task(${stepId}).cwd`) : defaultCwd;
       const autoWorktree =
         task.kind === "delegate" && task.sandbox === "workspace-write"
-          ? (task.worktree !== undefined ? Boolean(task.worktree) : writeTaskCount > 1)
+          ? (task.dependencyMode === "snapshot" || task.worktreePolicy === "required" ||
+            (task.worktreePolicy !== "off" && (task.worktree ?? writeTaskCount > 1)))
           : false;
+      const isAudit = isAuditTask({ kind: task.kind, preset: task.preset ?? "default" });
       const placeholder = createJob({
         id: jobId,
+        scopeSource,
+        deadlineAt: Date.now() + 1000 * (task.timeoutSec ?? (task.kind === "delegate" ? DEFAULT_TURN_TIMEOUT_SEC : 300)),
         batchId,
         controller,
         kind: task.kind,
         cwd: taskCwd,
         conversationId,
-        model: task.model || (task.kind === "direct" ? strataConfig.model : DEFAULT_MODEL),
+        model:
+          task.model ||
+          (task.kind === "direct"
+            ? strataConfig.model
+            : isAudit && task.route !== "local"
+              ? DEFAULT_AUDIT_MODEL
+              : DEFAULT_MODEL),
         route: task.kind === "direct" ? "local" : (task.route && task.route !== "auto" ? task.route : null),
-        reasoningEffort: task.reasoningEffort || null,
+        reasoningEffort: task.reasoningEffort || (task.kind === "direct" ? null : isAudit ? DEFAULT_AUDIT_REASONING_EFFORT : null),
         sandbox: task.sandbox,
         prompt:
           typeof task.prompt === "string" && task.prompt.trim()
@@ -5056,6 +5306,9 @@ function createServer() {
               : null,
       });
       placeholder.preset = task.preset ?? "default";
+      placeholder.stepId = stepId;
+      placeholder.placeholder = true;
+      placeholder.route = task.kind === "direct" ? "local" : null;
       placeholder.phase = task.dependsOn.length > 0 ? "waiting_dependencies" : "queued";
       jobs.set(jobId, placeholder);
       persistJobState(placeholder, { emitSignal: false });
@@ -5110,7 +5363,9 @@ function createServer() {
     const launchNode = async (node) => {
       try {
         if (node.task.dependsOn.length > 0) {
-          const depOutcomes = await Promise.all(node.task.dependsOn.map((depId) => nodes.get(depId).promise));
+          const depOutcomes = await awaitWithSignal(
+            Promise.all(node.task.dependsOn.map((depId) => nodes.get(depId).promise)), node.controller.signal
+          );
           const failedDepIdx = depOutcomes.findIndex((o) => !o.ok);
           if (failedDepIdx >= 0) {
             const failedDepId = node.task.dependsOn[failedDepIdx];
@@ -5143,10 +5398,33 @@ function createServer() {
           const mergedUpstream = [...new Set([...(node.task.upstreamJobIds || []), ...depJobIds])];
           const internalOpts = {
             preallocatedJobId: node.jobId,
+            scopeSource,
             batchId,
             externalController: node.controller,
             returnJobHandleOnly: true,
           };
+          let executionCwd = node.taskCwd;
+          const writers = depJobIds.map((id) => stateStore.getJob(id)).filter((item) => item?.sandbox === "workspace-write");
+          const sources = selectSnapshotSources(writers.filter((item) => item.worktreePath));
+          const dependencyMode = node.task.dependencyMode ?? (sources.length && node.task.kind === "review" ? "review"
+            : sources.length && node.task.sandbox === "workspace-write" ? "snapshot" : "context");
+          if (dependencyMode !== "context" && writers.some((writer) => !writer.worktreePath)) {
+            throw new Error("Code dependencies require every upstream writer to have a live detached worktree.");
+          }
+          if (dependencyMode === "snapshot") {
+            if (!sources.length || node.task.worktree === false || node.task.worktreePolicy === "off") {
+              throw new Error("Snapshot dependencies require an isolated writer and a live detached upstream. Use context for text-only handoff.");
+            }
+            internalOpts.snapshotSources = sources;
+            node.autoWorktree = true;
+          } else if (dependencyMode === "review") {
+            if (node.task.base !== undefined || node.task.commit !== undefined) {
+              throw new Error("subagent_batch: review dependencyMode inspects the upstream worktree against its base commit and cannot be combined with explicit base/commit.");
+            }
+            if (sources.length !== 1 || !sources[0].outputSnapshot) throw new Error("Review requires exactly one verified upstream worktree. Compose multiple writers first.");
+            internalOpts.reviewSource = sources[0];
+            executionCwd = sources[0].worktreePath;
+          }
 
           if (node.task.kind === "direct") {
             launchedJob = await handleDirect(
@@ -5172,11 +5450,13 @@ function createServer() {
           } else if (node.task.kind === "review") {
             launchedJob = await handleReview(
               {
-                cwd: node.taskCwd,
-                ...(node.task.uncommitted !== undefined ? { uncommitted: node.task.uncommitted } : {}),
+                cwd: executionCwd,
+                uncommitted: node.task.uncommitted ?? !internalOpts.reviewSource,
                 ...(node.task.base !== undefined ? { base: node.task.base } : {}),
                 ...(node.task.commit !== undefined ? { commit: node.task.commit } : {}),
-                ...(node.task.prompt !== undefined ? { prompt: node.task.prompt } : {}),
+                ...(internalOpts.reviewSource
+                  ? { prompt: `Inspect the complete upstream worktree against base ${internalOpts.reviewSource.worktreeBase}, including committed and untracked changes.\n${node.task.prompt ?? ""}` }
+                  : node.task.prompt !== undefined ? { prompt: node.task.prompt } : {}),
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.model !== undefined ? { model: node.task.model } : {}),
                 ...(node.task.route !== undefined ? { route: node.task.route } : {}),
@@ -5196,7 +5476,9 @@ function createServer() {
                 prompt: node.task.prompt,
                 cwd: node.taskCwd,
                 sandbox: node.task.sandbox,
-                worktree: node.autoWorktree,
+                worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
+                worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
+                strictVerification: node.task.strictVerification,
                 ...(node.task.protectUi !== undefined ? { protectUi: node.task.protectUi } : {}),
                 ...(node.task.allowedPaths !== undefined ? { allowedPaths: node.task.allowedPaths } : {}),
                 ...(node.task.forbiddenPaths !== undefined ? { forbiddenPaths: node.task.forbiddenPaths } : {}),
@@ -5280,6 +5562,7 @@ function createServer() {
           worktree: n.autoWorktree,
         };
       });
+      const batchBudget = waitBudgetSec(allNodes.map((node) => node.placeholder));
       const runningPayload = {
         status: "running",
         batchId,
@@ -5290,8 +5573,8 @@ function createServer() {
         tasks: taskSummaries,
         dataDir: config.dataDir,
         waitScript: WAIT_SCRIPT_PATH,
-        waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "all"],
-        waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "all"),
+        waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "all", "--timeout", String(batchBudget)],
+        waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "all", batchBudget),
         waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
         message:
           "Batch DAG is running in the background. Run waitCommand in background for zero-token wakeup, then call subagent_wait({ jobIds, mode: 'all', waitMs: 0 }) to retrieve all outputs.",
@@ -5306,8 +5589,8 @@ function createServer() {
     const outcomes = await allDonePromise;
     const taskResults = allNodes.map((n, idx) => {
       const live = jobs.get(n.jobId);
-      if (live) claimJob(live);
-      else stateStore.getPersistedJobResult(n.jobId, { claim: true });
+      const claimed = live ? claimJob(live) : stateStore.getPersistedJobResult(n.jobId, { claim: true });
+      const available = Boolean(claimed && !claimed.alreadyClaimed);
       const hist = jobHistory.get(n.jobId) ?? stateStore.getJob(n.jobId);
       const outcome = outcomes[idx];
       return {
@@ -5316,12 +5599,13 @@ function createServer() {
         kind: n.task.kind,
         dependsOn: n.task.dependsOn,
         status: outcome.status,
-        ok: outcome.ok,
+        ok: available && outcome.ok,
+        ...(!available ? { unavailable: true } : {}),
         model: hist?.model ?? null,
         route: hist?.route ?? null,
         worktreePath: hist?.worktreePath ?? null,
         diffStat: hist?.diffStat ?? "",
-        output: outcome.mcpResult?.content?.[0]?.text ?? "",
+        output: available ? outcome.mcpResult?.content?.[0]?.text ?? "" : `Job already claimed or expired: ${n.jobId}`,
       };
     });
 
@@ -5329,6 +5613,7 @@ function createServer() {
     const completedPayload = {
       status: allOk ? "completed" : "completed_with_errors",
       ok: allOk,
+      hasErrors: !allOk,
       batchId,
       totalTasks: taskResults.length,
       succeededCount: taskResults.filter((r) => r.ok).length,
@@ -5336,11 +5621,7 @@ function createServer() {
       jobIds: allJobIds,
       tasks: taskResults,
     };
-    return {
-      isError: !allOk,
-      content: [{ type: "text", text: JSON.stringify(completedPayload, null, 2) }],
-      structuredContent: boundStructuredContent(completedPayload),
-    };
+    return batchResult(completedPayload, stateStore.markPaged);
   };
 
   const handleRequest = async (req) => {
@@ -5416,7 +5697,7 @@ function createServer() {
           return;
         }
         const meta = params?._meta;
-        const conversationId = extractConversationId(meta);
+        const { conversationId, scopeSource } = resolveConversationScope(meta);
         const progressToken =
           meta && ((typeof meta.progressToken === "string" && meta.progressToken.length > 0) || Number.isInteger(meta.progressToken))
             ? meta.progressToken
@@ -5437,11 +5718,11 @@ function createServer() {
           validateToolInput(args, tool.inputSchema, toolName);
           let result;
           if (toolName === "subagent_delegate") {
-            result = await handleDelegate(args, controller.signal, reportProgress, conversationId);
+            result = await handleDelegate(args, controller.signal, reportProgress, conversationId, { scopeSource });
           } else if (toolName === "subagent_direct") {
-            result = await handleDirect(args, controller.signal, reportProgress, conversationId);
+            result = await handleDirect(args, controller.signal, reportProgress, conversationId, { scopeSource });
           } else if (toolName === "subagent_batch") {
-            result = await handleBatch(args, controller.signal, reportProgress, conversationId);
+            result = await handleBatch(args, controller.signal, reportProgress, conversationId, scopeSource);
           } else if (toolName === "subagent_wait") {
             result = await handleWait(args, controller.signal, reportProgress, conversationId);
           } else if (toolName === "subagent_sessions") {
@@ -5453,7 +5734,7 @@ function createServer() {
           } else if (toolName === "subagent_worktree_cleanup") {
             result = await handleWorktreeCleanup(args, conversationId);
           } else if (toolName === "subagent_review") {
-            result = await handleReview(args, controller.signal, reportProgress, conversationId);
+            result = await handleReview(args, controller.signal, reportProgress, conversationId, { scopeSource });
           } else if (toolName === "subagent_quota") {
             result = await handleQuota(args, controller.signal);
           } else if (toolName === "subagent_list_models") {

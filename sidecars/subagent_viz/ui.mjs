@@ -1,4 +1,4 @@
-export const UI_VERSION = 20;
+export const UI_VERSION = 22;
 
 export function buildUiHtml() {
   return `<!DOCTYPE html>
@@ -1530,7 +1530,9 @@ export function buildUiHtml() {
       traceFilter: 'ALL',
       projectFilter: 'ALL',
       changedOnly: false,
+      page: 0,
       selectedFlowId: null,
+      selectedJobId: null,
       loading: false,
       loadingHealth: false,
       error: null,
@@ -1820,6 +1822,7 @@ export function buildUiHtml() {
     function statusBadge(job) {
       if (job.status === 'running') return '<span class="badge b-run">运行中</span>';
       if (job.ok) return '<span class="badge b-ok">完成</span>';
+      if (job.status === 'partial_failure') return '<span class="badge b-err">部分失败</span>';
       if (job.status === 'timed_out' || /timed?\\s*out|超时/i.test(String(job.error || ''))) return '<span class="badge b-warn">超时</span>';
       if (job.status === 'interrupted') return '<span class="badge b-warn">中断</span>';
       if (job.status === 'archived') return '<span class="badge b-muted">历史归档</span>';
@@ -1876,6 +1879,7 @@ export function buildUiHtml() {
 
     function formatQuotaUsageHtml(quotaUsage, { compact = false } = {}) {
       if (!quotaUsage) return compact ? 'Plus 订阅' : '<span style="color:var(--ok)">Plus 订阅额度</span>';
+      if (quotaUsage.used5hPct == null || quotaUsage.usedWeeklyPct == null) return 'Plus · 额度数据不完整';
       const p5 = fmtPctNum(quotaUsage.used5hPct);
       const pw = fmtPctNum(quotaUsage.usedWeeklyPct);
       if (quotaUsage.measured) {
@@ -2004,7 +2008,11 @@ export function buildUiHtml() {
         insufficient_weekly_quota: '周订阅额度不足，已自动回退至 my-codex 中转',
         insufficient_both_windows: '5h 与周额度不足，已自动回退至 my-codex 中转',
         non_plus_relay_only: '当前非 Plus 订阅账号，使用 my-codex 中转',
-        astra_relay_only: 'Astra 升级通道：走 my-codex 中转执行',
+        not_plus_subscription: '非订阅计划，使用 my-codex 中转',
+        subscription_probe_unavailable: '订阅探测未取得有效信息，已回退至中转',
+        quota_unavailable: '额度窗口信息不完整，已回退至中转',
+        runtime_usage_limit_failover: '本次触发订阅限额，已切换到中转重试',
+        astra_relay_only: '历史 Astra 中转策略：走 my-codex 中转执行',
         usage_limit_failover: 'Plus 触发限额，已自动故障转移至 my-codex 重试',
         local_strata_model: '本地 Strata 离线执行（Qwen4-35B-A3B · $0）',
         explicit_route_local: '显式路由到本地 Strata 离线执行（$0）',
@@ -2040,23 +2048,51 @@ export function buildUiHtml() {
       return { conversationId, token };
     }
 
-    async function fetchOverview() {
-      if (state.loading) return;
+    function selectedFlow() {
+      return state.data?.threads?.find((flow) => flow.id === state.selectedFlowId);
+    }
+
+    function showPage(page = 0) {
+      state.page = page;
+      state.selectedFlowId = null;
+      state.selectedJobId = null;
+      state.confirmingKey = null;
+      fetchOverview();
+    }
+
+    async function fetchOverview(force = false) {
+      if (state.loading) {
+        state.reloadPending = true;
+        return;
+      }
       state.loading = true;
       try {
         const { conversationId, token } = getActiveContext();
+        const requestedScope = state.scope;
+        const requestedFlow = state.selectedFlowId;
+        const filters = { page: state.page, project: state.projectFilter, changedOnly: state.changedOnly };
         const headers = { 'Content-Type': 'application/json' };
         if (token) headers['X-Sidecar-Token'] = token;
 
         const res = await (window.sidecar?.fetch || fetch)('/api/overview', {
           method: 'POST',
           headers,
-          body: JSON.stringify({ conversationId, scope: state.scope }),
+          body: JSON.stringify({ conversationId, scope: state.scope, selectedFlowId: state.selectedFlowId, ...filters,
+            revision: force || (!requestedFlow && state.data?.threads?.length) ? null : state.data?.meta?.revision }),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
+        if (requestedScope !== state.scope || requestedFlow !== state.selectedFlowId || conversationId !== getActiveContext().conversationId ||
+            filters.page !== state.page || filters.project !== state.projectFilter || filters.changedOnly !== state.changedOnly) {
+          state.reloadPending = true;
+          return;
+        }
         if (data?.meta?.uiVersion && data.meta.uiVersion !== ${UI_VERSION}) {
           window.location.reload();
+          return;
+        }
+        if (data.unchanged) {
+          state.error = null;
           return;
         }
         state.data = data;
@@ -2065,18 +2101,24 @@ export function buildUiHtml() {
         }
         state.error = null;
 
-        const flows = data.threads || data.jobs || [];
-        if (!state.selectedFlowId || !flows.some((f) => (f.id || f.jobId) === state.selectedFlowId)) {
-          state.selectedFlowId = flows[0]?.id || flows[0]?.jobId || null;
+        state.page = data.pageInfo?.page ?? 0;
+        if (!selectedFlow()) {
+          state.selectedFlowId = data.threads[0]?.id || null;
+          state.selectedJobId = null;
+          state.confirmingKey = null;
         }
       } catch (err) {
         state.error = err.message || '加载失败';
       } finally {
         state.loading = false;
+        if (state.reloadPending) {
+          state.reloadPending = false;
+          void fetchOverview();
+        }
         if (document.activeElement?.id !== 'multiplier-input') {
           render(false);
         }
-        if (state.data) {
+        if (state.data && !state.loading && !state.error) {
           maybeAutoTranslate(state.data);
         }
       }
@@ -2233,9 +2275,10 @@ export function buildUiHtml() {
           body: JSON.stringify(patch),
         });
         if (!res.ok) throw new Error('HTTP ' + res.status);
-        await fetchOverview();
+        await fetchOverview(true);
       } catch (err) {
         state.error = err.message || '保存设置失败';
+        showToast(state.error);
       }
     }
 
@@ -2306,12 +2349,12 @@ export function buildUiHtml() {
     function maybeAutoTranslate(data) {
       const settings = data?.meta?.settings || {};
       const viewMode = settings.translationView || 'zh';
-      if (settings.autoTranslate === false || viewMode === 'en') return;
+      if (settings.metadataOnly || viewMode === 'en') return;
       if (state.tab !== 'flow' || state.subTab !== 'interactions') return;
-      const flows = data?.threads || data?.jobs || [];
-      const sel = flows.find((f) => (f.id || f.jobId) === state.selectedFlowId) || flows[0];
+      const sel = selectedFlow();
+      if (!sel?.autoTranslate) return;
       const flowKey = sel?.id || sel?.jobId;
-      if (!sel || !flowKey || !sel.hasUntranslated) return;
+      if (!sel || !flowKey || sel.summaryOnly || !sel.hasUntranslated) return;
       const attemptKey = flowKey + ':' + (sel.interactions?.length || 0);
       if (state.autoAttemptedKeys.has(attemptKey) || state.translatingFlows.has(flowKey)) return;
       state.autoAttemptedKeys.add(attemptKey);
@@ -2325,10 +2368,9 @@ export function buildUiHtml() {
       liveBadgeEl.className = 'badge ' + (running > 0 ? 'b-run' : 'b-muted');
       liveBadgeEl.textContent = running > 0 ? ('运行中 ' + running) : ('共 ' + (summary?.totalJobs || 0) + ' 次');
 
-      const hasCurrent = Boolean(state.data?.meta?.hasCurrentConvJobs);
       scopeCurrentBtn.disabled = !state.data?.meta?.activeConversationId;
-      scopeCurrentBtn.classList.toggle('active', state.scope === 'current' && hasCurrent);
-      scopeAllBtn.classList.toggle('active', state.scope === 'all' || !hasCurrent);
+      scopeCurrentBtn.classList.toggle('active', state.scope === 'current');
+      scopeAllBtn.classList.toggle('active', state.scope === 'all');
 
       tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
     }
@@ -2424,21 +2466,15 @@ export function buildUiHtml() {
     }
 
     function renderFlowTab(data) {
-      const allFlows = data.threads || data.jobs || [];
-      if (allFlows.length === 0) {
+      const flows = data.threads || [];
+      if (flows.length === 0 && !state.changedOnly && state.projectFilter === 'ALL') {
         return '<div class="card empty-state">暂未监测到 Subagent Hub 调用记录。<br/>当主代理调用 <code>subagent_direct</code>、<code>subagent_delegate</code> 或 <code>subagent_review</code> 时，交互流与遥测将自动呈现于此。</div>';
       }
 
-      const projects = [...new Set(allFlows.map((f) => f.project).filter(Boolean))].sort();
-      const flows = allFlows.filter((f) => {
-        if (state.projectFilter !== 'ALL' && f.project !== state.projectFilter) return false;
-        if (state.changedOnly && !(Array.isArray(f.changedFiles) && f.changedFiles.length > 0) && !f.diffStat) return false;
-        return true;
-      });
+      const { projects, page, pages, matches } = data.pageInfo;
 
       const settings = data?.meta?.settings || {};
       const viewMode = settings.translationView || 'zh'; // 'zh' | 'bilingual' | 'en'
-      const autoTrans = settings.autoTranslate !== false;
       const transStats = data?.meta?.translation || {};
 
       const listHtml = flows.length ? flows.map((f) => {
@@ -2481,7 +2517,9 @@ export function buildUiHtml() {
           </button>\`;
       }).join('') : '<div class="empty-state" style="padding:14px">当前筛选条件下无匹配会话</div>';
 
-      const sel = flows.find((f) => (f.id || f.jobId) === state.selectedFlowId) || flows[0] || allFlows[0];
+      const sel = flows.find((flow) => flow.id === state.selectedFlowId) || flows[0];
+      if (!sel) return '<div class="card empty-state">当前筛选条件下无匹配会话。 <button type="button" id="reset-filters" class="mini-btn">清除筛选</button></div>';
+      const autoTrans = sel.autoTranslate === true;
       const selKey = sel.id || sel.jobId;
       const isTranslatingThis = state.translatingFlows.has(selKey);
       const isMultiTurn = (sel.turnCount || 1) > 1;
@@ -2509,7 +2547,7 @@ export function buildUiHtml() {
         const transSummary = curTranslateErr
           ? ('译文异常: ' + curTranslateErr)
           : isTranslatingThis
-          ? '正在自动翻译（千问在线优先 → GPT-6 Luna）...'
+          ? (sel.allowCloudTranslation ? '正在翻译（本地优先，允许云端）...' : '正在本地翻译...')
           : (transModelLabel + ' · 缓存 ' + (transStats.cacheEntries || 0) + ' 条 · 累计 ' + fmtNum(transTokens) + ' tok' + transCostPart);
 
         const transBarHtml = \`
@@ -2520,8 +2558,9 @@ export function buildUiHtml() {
                 <button type="button" class="seg-btn\${viewMode === 'bilingual' ? ' active' : ''}" data-trans-view="bilingual">双语</button>
                 <button type="button" class="seg-btn\${viewMode === 'en' ? ' active' : ''}" data-trans-view="en">原文</button>
               </div>
-              <button type="button" id="toggle-auto-trans" class="mini-btn\${autoTrans ? ' active' : ''}" title="仅自动翻译当前查看的会话，本地永久缓存">\${autoTrans ? '自动译当前: 开' : '自动译当前: 关'}</button>
-              <button type="button" id="translate-job-btn" class="mini-btn" \${isTranslatingThis ? 'disabled' : ''}>\${isTranslatingThis ? '翻译中...' : (sel.hasUntranslated ? '立即翻译' : '重新检查翻译')}</button>
+              <button type="button" id="toggle-auto-trans" class="mini-btn\${autoTrans ? ' active' : ''}" \${!sel.projectKey || settings.metadataOnly ? 'disabled' : ''} title="按项目保存，仅处理当前选中会话">\${autoTrans ? '项目自动译: 开' : '项目自动译: 关'}</button>
+              <button type="button" id="toggle-cloud-trans" class="mini-btn" \${!sel.projectKey || sel.hasLocal || settings.metadataOnly ? 'disabled' : ''} title="按项目保存；含本地任务的会话不向云端回退">\${sel.allowCloudTranslation ? '云任务可云译' : '仅本地翻译'}</button>
+              <button type="button" id="translate-job-btn" class="mini-btn" \${isTranslatingThis || settings.metadataOnly ? 'disabled' : ''}>\${isTranslatingThis ? '翻译中...' : (sel.hasUntranslated ? '立即翻译' : '重新检查翻译')}</button>
             </div>
             <span class="trans-meta"\${curTranslateErr ? ' style="color:var(--err)"' : ''}>\${esc(transSummary)}</span>
           </div>\`;
@@ -2720,20 +2759,24 @@ export function buildUiHtml() {
           <div class="trace-list">\${traceHtml || '<div class="empty-state">该会话暂无匹配的 Trace 事件</div>'}</div>\`;
       }
 
-      const listTitle = flows.length !== allFlows.length
-        ? ('子代理协作会话（筛选 ' + flows.length + ' / ' + allFlows.length + '）')
-        : flows.length !== (data.jobs?.length || 0)
-        ? ('子代理协作会话（' + flows.length + ' 会话 / ' + (data.jobs?.length || 0) + ' 轮）')
-        : ('子代理协作会话（' + flows.length + '）');
+      const listTitle = matches !== data.summary.totalThreads
+        ? ('子代理协作会话（筛选 ' + matches + ' / ' + data.summary.totalThreads + '）')
+        : ('子代理协作会话（' + matches + ' 组 / ' + data.summary.totalJobs + ' 轮）');
       const detailTitle = sel.isMultiAgent
         ? ('多角色协作会话 · ' + (sel.modelsUsed || []).join(' + '))
         : sel.sessionKey
         ? ('会话 · ' + sel.sessionKey)
         : ('任务详情 · ' + sel.jobId.slice(0, 8));
 
-      const cancelTargetId = sel.activeCancelJobId || sel.jobId;
-      const runningCount = Array.isArray(sel.runningJobIds) ? sel.runningJobIds.length : (sel.status === 'running' ? 1 : 0);
-      const wtTargetId = sel.activeWorktreeJobId || sel.jobId;
+      const targets = sel.turns || [];
+      const target = targets.find((turn) => turn.jobId === state.selectedJobId) ||
+        targets.find((turn) => turn.jobId === sel.activeCancelJobId) ||
+        targets.find((turn) => turn.jobId === sel.activeWorktreeJobId) || targets.at(-1);
+      const cancelTargetId = target?.status === 'running' ? target.jobId : null;
+      const wtTargetId = target?.worktreePath && target.status !== 'running' ? target.jobId : null;
+      const targetOptions = targets.map((turn) => '<option value="' + esc(turn.jobId) + '" ' +
+        (turn === target ? 'selected' : '') + '>' + esc((turn.stepId || '轮次 ' + turn.turnIndex) + ' · ' +
+        turn.jobId.slice(0, 8) + ' · ' + turn.status) + '</option>').join('');
       const cancelBusy = state.busyActions.has('cancel:' + cancelTargetId);
       const wtCheckBusy = state.busyActions.has('wt-check:' + wtTargetId);
       const wtApplyKey = 'wt-apply:' + wtTargetId;
@@ -2744,12 +2787,12 @@ export function buildUiHtml() {
       const wtCleanConfirm = state.confirmingKey === wtCleanKey;
       const cancelLabel = cancelBusy
         ? '中断中...'
-        : (runningCount > 1 ? ('中断运行任务 (' + runningCount + ')') : '中断任务');
+        : '中断选中任务';
       const actionBtns =
         (sel.status === 'running' && cancelTargetId
           ? '<button type="button" class="danger-btn" data-cancel-job="' + esc(cancelTargetId) + '" ' + (cancelBusy ? 'disabled' : '') + '>' + esc(cancelLabel) + '</button>'
           : '') +
-        (sel.worktreePath && sel.status !== 'running' && wtTargetId
+        (wtTargetId
           ? '<button type="button" class="mini-btn" data-integrate-wt-check="' + esc(wtTargetId) + '" ' + (wtCheckBusy ? 'disabled' : '') + ' title="使用临时索引无损检测补丁能否应用到主仓">' + (wtCheckBusy ? '检测中...' : '检测冲突') + '</button>' +
             '<button type="button" class="mini-btn' + (wtApplyConfirm ? ' active' : '') + '" data-integrate-wt-apply="' + esc(wtTargetId) + '" ' + (wtApplyBusy ? 'disabled' : '') + ' title="将隔离 Worktree 改动安全合入主仓工作区">' + (wtApplyBusy ? '合入中...' : (wtApplyConfirm ? '确认合入主仓?' : '合入主仓')) + '</button>' +
             '<button type="button" class="danger-btn" data-clean-wt-job="' + esc(wtTargetId) + '" ' + (wtBusy ? 'disabled' : '') + '>' + (wtBusy ? '清理中...' : (wtCleanConfirm ? '确认强删?' : '清理 Worktree')) + '</button>'
@@ -2759,13 +2802,13 @@ export function buildUiHtml() {
         '<option value="' + esc(p) + '"' + (state.projectFilter === p ? ' selected' : '') + '>' + esc(p) + '</option>'
       ).join('');
 
-      return \`
+      const listPanel = \`
         <div class="card">
           <div class="card-title">
             <span>\${esc(listTitle)}</span>
             <div style="display:flex;gap:5px;align-items:center">
-              <button type="button" id="export-json-btn" class="mini-btn" title="导出当前视图 JSON">导出</button>
-              <button type="button" id="translate-snippets-btn" class="mini-btn" \${state.translatingSnippets ? 'disabled' : ''}>\${state.translatingSnippets ? '翻译中...' : '批量译摘要'}</button>
+              <button type="button" id="export-json-btn" class="mini-btn" title="导出当前对话或全部历史范围，不受项目筛选限制">导出范围</button>
+              <button type="button" id="translate-snippets-btn" class="mini-btn" \${state.translatingSnippets || settings.metadataOnly ? 'disabled' : ''}>\${state.translatingSnippets ? '翻译中...' : '批量译摘要'}</button>
             </div>
           </div>
           <div class="filter-bar">
@@ -2773,17 +2816,23 @@ export function buildUiHtml() {
             <button type="button" id="changed-only-toggle" class="mini-btn\${state.changedOnly ? ' active' : ''}">\${state.changedOnly ? '✓ 仅看有文件改动' : '仅看有文件改动'}</button>
           </div>
           <div class="job-list">\${listHtml}</div>
-        </div>
-
+          \${pages > 1 ? '<div class="filter-bar"><button type="button" id="prev-page" class="mini-btn" ' +
+            (page === 0 ? 'disabled' : '') + '>上一页</button><span>' + (page + 1) + ' / ' + pages +
+            '</span><button type="button" id="next-page" class="mini-btn" ' + (page + 1 >= pages ? 'disabled' : '') + '>下一页</button></div>' : ''}
+        </div>\`;
+      if (sel.summaryOnly) return listPanel + '<div class="card empty-state">正在加载所选任务详情…</div>';
+      return listPanel + \`
         <div class="card">
           <div class="card-title">
             <span>\${esc(detailTitle)}\${isMultiTurn ? (' <span class="badge b-run">' + sel.turnCount + ' 轮对话</span>') : ''}</span>
             <div style="display:flex;gap:6px;align-items:center">\${actionBtns}\${statusBadge(sel)}</div>
           </div>
           <div class="meta-grid">
-            <div class="meta-item"><span class="meta-k">模型 / 推理深度</span><span class="meta-v">\${esc(sel.modelShort)} · \${esc(sel.reasoningEffort || 'high')}</span></div>
-            <div class="meta-item"><span class="meta-k">沙盒 / 累计耗时</span><span class="meta-v">\${esc(sel.sandbox)} · \${fmtDur(sel.durationMs)}</span></div>
-            <div class="meta-item"><span class="meta-k">工作目录</span><span class="meta-v" title="\${esc(sel.cwd)}">\${esc(sel.cwd || '—')}</span></div>
+            <div class="meta-item"><span class="meta-k">目标模型 / 推理深度</span><span class="meta-v">\${esc(target?.modelShort || sel.modelShort)} · \${esc(target?.reasoningEffort || sel.reasoningEffort || 'high')}</span></div>
+            \${target?.accountWindow ? '<div class="meta-item"><span class="meta-k">账户窗口变化（非本任务用量）</span><span class="meta-v">5h ' + esc(target.accountWindow.used5hPct ?? '—') + ' / 周 ' + esc(target.accountWindow.usedWeeklyPct ?? '—') + ' 个百分点</span></div>' : ''}
+            <div class="meta-item"><span class="meta-k">经过时间 / 累计计算</span><span class="meta-v">\${fmtDur(sel.durationMs)} / \${fmtDur(sel.computeMs)}</span></div>
+            <div class="meta-item"><span class="meta-k">操作目标 · 完成 \${sel.completedCount || 0} / 失败或中断 \${sel.failedCount || 0}</span><select class="filter-select" id="job-target" aria-label="选择具体操作任务">\${targetOptions}</select></div>
+            <div class="meta-item"><span class="meta-k">实际目录 · 基准 \${esc(target?.worktreeBase?.slice(0, 10) || '—')}</span><span class="meta-v" title="\${esc(target?.worktreePath || target?.cwd || sel.cwd)}">\${esc(target?.worktreePath || target?.cwd || sel.cwd || '—')}</span></div>
             <div class="meta-item"><span class="meta-k">Session / Thread</span><span class="meta-v" title="\${esc(sel.threadId)}">\${esc(sel.sessionKey || (sel.threadId ? sel.threadId.slice(0, 12) : '临时'))}</span></div>
           </div>
           \${renderTokenBox(sel.tokenUsage, sel.cost, sel)}
@@ -2849,7 +2898,7 @@ export function buildUiHtml() {
           const widthPct = Math.max(3, Math.min(100 - leftPct, (dur / span) * 100));
           const barCls = j.status === 'running' ? 'run' : (j.ok ? 'ok' : 'err');
           return \`
-            <div class="wf-row" data-wf-flow="\${esc(j.flowId || j.jobId)}">
+            <div class="wf-row" data-wf-flow="\${esc(j.flowId || j.jobId)}" data-wf-job="\${esc(j.jobId)}">
               <div class="wf-row-label">
                 <span>\${esc(j.modelShort)} (\${esc(j.reasoningEffort || 'high')}) · \${esc(j.kind)}</span>
                 <span style="font-variant-numeric:tabular-nums">\${fmtDur(dur)}</span>
@@ -2919,10 +2968,10 @@ export function buildUiHtml() {
       }
       const ls = q?.localStrata || h?.localStrata || null;
       if (ls) {
-        const lsCtx = ls.maxContext ? (Math.round(ls.maxContext / 1024) + 'K') : '512K';
+        const lsCtx = ls.maxContext && ls.available ? (Math.round(ls.maxContext / 1024) + 'K') : '上下文未知';
         const lsBadge = ls.available
           ? '<span class="badge b-local">在线 ' + esc(ls.latencyMs ?? 0) + 'ms</span>'
-          : '<span class="badge b-warn">未启动</span>';
+          : '<span class="badge b-warn">' + (ls.responding ? '服务响应，模型未就绪' : '暂不可达') + '</span>';
         const lc = ls.lifecycle || null;
         const idleText =
           lc?.managed && typeof lc.idleRemainingMs === 'number' && lc.idleRemainingMs > 0
@@ -2945,7 +2994,7 @@ export function buildUiHtml() {
       if (q?.gateway) {
         quotaTiles.push(
           '<div class="quota-tile"><div class="quota-tile-info"><div class="quota-tile-title">Magpie 网关 ' +
-            (q.gateway.reachable ? '<span class="badge b-ok">在线 ' + esc(q.gateway.latencyMs ?? 0) + 'ms</span>' : '<span class="badge b-warn">未监听</span>') +
+            (q.gateway.reachable ? '<span class="badge b-ok">在线 ' + esc(q.gateway.latencyMs ?? 0) + 'ms</span>' : '<span class="badge b-warn">探测未通过</span>') +
             '</div><div class="quota-tile-sub">' + esc(q.gateway.url || '') + (q.cached ? ' · SWR缓存' : ' · 实时') + '</div></div></div>'
         );
       }
@@ -3053,7 +3102,7 @@ export function buildUiHtml() {
         </div>
 
         <div class="rate-note">
-          计费基准（OpenAI 标准价 $/1M，输入 / 缓存 / 输出）：gpt-6.2-sol $2/$0.1/$10 · gpt-6.2-astra $8/$0.4/$40 · gpt-6.1-terra $0.5/$0.025/$2.5 · gpt-6-luna $0.1/$0.01/$0.5（output 已含 reasoning）。
+          计费基准（OpenAI 标准价 $/1M，输入 / 缓存 / 输出）：gpt-6.2-sol $2/$0.1/$10 · gpt-6.3-astra $8/$0.4/$40 · gpt-6.1-terra $0.5/$0.025/$2.5 · gpt-6-luna $0.1/$0.01/$0.5（output 已含 reasoning）。
         </div>\`;
     }
 
@@ -3069,6 +3118,12 @@ export function buildUiHtml() {
         state.projectFilter,
         state.changedOnly,
         state.selectedFlowId,
+        state.selectedJobId,
+        data?.meta?.revision,
+        state.error,
+        data?.meta?.settings?.metadataOnly,
+        data?.meta?.settings?.allowCloudTranslation,
+        data?.meta?.settings?.autoTranslate,
         state.loadingHealth,
         state.translatingSnippets,
         state.translateErrByFlow[sel ? (sel.id || sel.jobId) : ''] || null,
@@ -3120,9 +3175,14 @@ export function buildUiHtml() {
         : false;
 
       let banner = '';
-      if (state.scope === 'current' && !state.data.meta.hasCurrentConvJobs && state.data.summary.totalJobs > 0) {
-        banner = '<div class="scope-banner">当前对话尚无 Codex 调用，已自动展示全部历史记录（' + state.data.summary.totalJobs + ' 条）。</div>';
+      if (state.scope === 'current' && !state.data.meta.hasCurrentConvJobs) {
+        banner = '<div class="scope-banner">尚未找到属于当前对话的任务。未归属任务请切换到“全部历史”查看。</div>';
       }
+      if (state.error) banner += '<div class="scope-banner">刷新失败：' + esc(state.error) + '，当前显示上次数据。</div>';
+      const preferences = state.data.meta.settings;
+      banner += '<div class="filter-bar"><button type="button" id="toggle-metadata" class="mini-btn" ' +
+        (preferences.metadataLocked ? 'disabled' : '') + ' title="仅控制面板展示，不清除任务结果">' +
+        (preferences.metadataLocked ? '已锁定仅元数据' : preferences.metadataOnly ? '显示正文' : '仅元数据') + '</button></div>';
 
       if (state.tab === 'flow') {
         mainEl.innerHTML = banner + renderFlowTab(state.data);
@@ -3145,11 +3205,31 @@ export function buildUiHtml() {
     }
 
     function bindDynamicEvents() {
+      document.getElementById('prev-page')?.addEventListener('click', () => showPage(state.page - 1));
+      document.getElementById('next-page')?.addEventListener('click', () => showPage(state.page + 1));
+      document.getElementById('reset-filters')?.addEventListener('click', () => {
+        state.projectFilter = 'ALL';
+        state.changedOnly = false;
+        showPage();
+      });
+      document.getElementById('job-target')?.addEventListener('change', (event) => {
+        state.selectedJobId = event.target.value;
+        state.confirmingKey = null;
+        render(true);
+      });
+      document.getElementById('toggle-cloud-trans')?.addEventListener('click', () => {
+        const flow = selectedFlow();
+        if (flow?.projectKey) saveSettingsPatch({ projectKey: flow.projectKey, allowCloudTranslation: !flow.allowCloudTranslation });
+      });
+      document.getElementById('toggle-metadata')?.addEventListener('click', () =>
+        saveSettingsPatch({ metadataOnly: !state.data?.meta?.settings?.metadataOnly }));
       mainEl.querySelectorAll('[data-flow-id]').forEach((btn) => {
         btn.addEventListener('click', () => {
           state.selectedFlowId = btn.dataset.flowId;
-          render();
-          maybeAutoTranslate(state.data);
+          state.selectedJobId = null;
+          state.confirmingKey = null;
+          render(true);
+          fetchOverview();
         });
       });
 
@@ -3163,8 +3243,8 @@ export function buildUiHtml() {
       const toggleAutoBtn = document.getElementById('toggle-auto-trans');
       if (toggleAutoBtn) {
         toggleAutoBtn.addEventListener('click', () => {
-          const cur = state.data?.meta?.settings?.autoTranslate !== false;
-          saveSettingsPatch({ autoTranslate: !cur });
+          const flow = selectedFlow();
+          if (flow?.projectKey) saveSettingsPatch({ projectKey: flow.projectKey, autoTranslate: !flow.autoTranslate });
         });
       }
 
@@ -3200,9 +3280,13 @@ export function buildUiHtml() {
       mainEl.querySelectorAll('[data-wf-flow]').forEach((row) => {
         row.addEventListener('click', () => {
           state.selectedFlowId = row.dataset.wfFlow;
+          state.selectedJobId = row.dataset.wfJob;
+          state.page = 0;
+          state.projectFilter = 'ALL';
+          state.changedOnly = false;
+          state.confirmingKey = null;
           state.tab = 'flow';
-          render();
-          maybeAutoTranslate(state.data);
+          fetchOverview();
         });
       });
 
@@ -3227,7 +3311,7 @@ export function buildUiHtml() {
       if (projSel) {
         projSel.addEventListener('change', () => {
           state.projectFilter = projSel.value;
-          render(true);
+          showPage();
         });
       }
 
@@ -3235,15 +3319,24 @@ export function buildUiHtml() {
       if (changedToggle) {
         changedToggle.addEventListener('click', () => {
           state.changedOnly = !state.changedOnly;
-          render(true);
+          showPage();
         });
       }
 
       const exportBtn = document.getElementById('export-json-btn');
       if (exportBtn) {
-        exportBtn.addEventListener('click', () => {
+        exportBtn.addEventListener('click', async () => {
           try {
-            const blob = new Blob([JSON.stringify(state.data, null, 2)], { type: 'application/json' });
+            const { conversationId, token } = getActiveContext();
+            const headers = { 'Content-Type': 'application/json' };
+            if (token) headers['X-Sidecar-Token'] = token;
+            const response = await (window.sidecar?.fetch || fetch)('/api/overview', {
+              method: 'POST', headers, body: JSON.stringify({ conversationId, scope: state.scope, full: true }),
+            });
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            const detail = await response.json();
+            if (!detail.threads || detail.threads.some((flow) => flow.summaryOnly)) throw new Error('未取得完整详情');
+            const blob = new Blob([JSON.stringify(detail, null, 2)], { type: 'application/json' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
@@ -3390,20 +3483,25 @@ export function buildUiHtml() {
 
     scopeCurrentBtn.addEventListener('click', () => {
       state.scope = 'current';
-      fetchOverview();
+      state.projectFilter = 'ALL';
+      state.changedOnly = false;
+      showPage();
     });
 
     scopeAllBtn.addEventListener('click', () => {
       state.scope = 'all';
-      fetchOverview();
+      state.projectFilter = 'ALL';
+      state.changedOnly = false;
+      showPage();
     });
 
     refreshBtn.addEventListener('click', () => {
       state.lastRenderSig = '';
-      fetchOverview();
+      fetchOverview(true);
     });
 
     // Initial load + adaptive polling while visible + immediate refresh on tab wake
+    if (getActiveContext().conversationId) state.scope = 'current';
     fetchAvatars();
     fetchOverview();
     document.addEventListener('visibilitychange', () => {

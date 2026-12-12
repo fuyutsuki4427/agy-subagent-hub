@@ -62,7 +62,7 @@ export function resolveStrataConfig(env = process.env) {
     model,
     startScript,
     startHint: startScript || "your local Strata start script (set STRATA_START_SCRIPT)",
-    autoStart: parseBoolEnv(env?.STRATA_AUTO_START, true),
+    autoStart: parseBoolEnv(env?.STRATA_AUTO_START, false),
     idleStopMs: parseMsEnv(env?.STRATA_IDLE_STOP_MS, DEFAULT_STRATA_IDLE_STOP_MS, 0),
     startTimeoutMs: parseMsEnv(env?.STRATA_START_TIMEOUT_MS, DEFAULT_STRATA_START_TIMEOUT_MS, 5_000),
   };
@@ -115,7 +115,10 @@ export function probeStrataHealth({
             try {
               const data = JSON.parse(raw);
               finish({
-                available: data?.status === "ok" || data?.loaded === true,
+                responding: true,
+                available: (data?.status === "ok" || data?.loaded === true) &&
+                  data?.loaded !== false && data?.ready !== false && !data?.error &&
+                  !["loading", "error", "unavailable", "busy"].includes(data?.status),
                 url: targetUrl,
                 baseUrl: cleanBase,
                 statusCode: res.statusCode,
@@ -129,7 +132,9 @@ export function probeStrataHealth({
               return;
             } catch {
               finish({
-                available: true,
+                available: false,
+                responding: true,
+                error: "Expected JSON from Strata /health",
                 url: targetUrl,
                 baseUrl: cleanBase,
                 statusCode: res.statusCode,
@@ -143,6 +148,7 @@ export function probeStrataHealth({
           }
           finish({
             available: false,
+            responding: true,
             url: targetUrl,
             baseUrl: cleanBase,
             statusCode: res.statusCode || null,
@@ -371,6 +377,7 @@ export function createStrataLifecycleManager({
   let shutdownPromise = null;
   let onDrained = null;
   let lastAutoStopAt = null;
+  let consecutiveFailures = 0;
 
   const hydrateFromRuntimeStore = ({ allowClear = false } = {}) => {
     if (!runtimeStore || typeof runtimeStore.getStrataRuntime !== "function") return;
@@ -422,7 +429,7 @@ export function createStrataLifecycleManager({
     idleTimer.unref?.();
   };
 
-  const ensureReady = async ({ onProgress, signal } = {}) => {
+  const ensureReady = async ({ onProgress, signal, manual = false } = {}) => {
     signal?.throwIfAborted();
     while (inflightStop && !shutdownPromise) await waitForStrataOperation(inflightStop, signal);
     if (shutdownPromise) throw new Error("Strata lifecycle is shutting down");
@@ -437,6 +444,7 @@ export function createStrataLifecycleManager({
         const health = await probeFn({ baseUrl: config.baseUrl, timeoutMs: 800 });
         controller.signal.throwIfAborted();
         if (health.available) {
+          consecutiveFailures = 0;
           if (managed) {
             lastActiveAt = Date.now();
             syncRuntimeStore({ lastActiveAt });
@@ -444,13 +452,17 @@ export function createStrataLifecycleManager({
           return { ...health, autoStarted: false, managed };
         }
         if (managed) {
+          consecutiveFailures += 1;
+          if (consecutiveFailures < 3 || (managedPid && isPidAlive(managedPid))) {
+            throw new Error("Managed Strata is not ready yet; retained ownership instead of launching a duplicate.");
+          }
           managed = false;
           managedPid = null;
           currentLauncherPid = null;
           startedAt = null;
           syncRuntimeStore({ managed: false, managedPid: null, startedAt: null });
         }
-        if (!config.autoStart) {
+        if (!config.autoStart && !manual) {
           throw new Error(
             `Strata server is offline at ${health.url} (${health.error || "unreachable"}) and STRATA_AUTO_START is disabled. Start it via ${config.startHint}.`
           );
@@ -471,6 +483,7 @@ export function createStrataLifecycleManager({
         if (res.started) {
           managed = true;
           managedPid = res.pid ?? null;
+          consecutiveFailures = 0;
           currentLauncherPid = res[CURRENT_LAUNCHER_PID] ?? null;
           startedAt = Date.now();
           lastActiveAt = startedAt;
@@ -584,7 +597,10 @@ export function createStrataLifecycleManager({
     hydrateFromRuntimeStore({ allowClear: true });
     if (!managed) return;
     const health = await probeFn({ baseUrl: config.baseUrl, timeoutMs: 500 });
+    if (health.available) consecutiveFailures = 0;
     if (!health.available) {
+      consecutiveFailures += 1;
+      if (consecutiveFailures < 3 || (managedPid && isPidAlive(managedPid))) return;
       managed = false;
       managedPid = null;
       currentLauncherPid = null;
@@ -1116,17 +1132,22 @@ export async function runLocalDirectTurn({
     let usage = null;
     let timings = null;
     let finishReason = null;
+    let doneFrame = false;
     let sseBuffer = "";
     const isObject = (value) => value && typeof value === "object" && !Array.isArray(value);
     const consumeLine = (rawLine) => {
       const line = rawLine.trim();
       if (!line.startsWith("data:")) return;
       const dataStr = line.slice(5).trim();
-      if (dataStr === "[DONE]") return;
+      if (dataStr === "[DONE]") {
+        doneFrame = true;
+        return;
+      }
       let parsedChunk;
       try {
         parsedChunk = JSON.parse(dataStr);
       } catch {
+        streamErrors.push({ message: "Malformed JSON in Strata event stream" });
         return;
       }
       if (!isObject(parsedChunk)) return;
@@ -1150,7 +1171,8 @@ export async function runLocalDirectTurn({
       if (isObject(parsedChunk.timings)) timings = parsedChunk.timings;
       const choice = Array.isArray(parsedChunk.choices) ? parsedChunk.choices[0] : null;
       if (!isObject(choice)) return;
-      if (["stop", "length", "content_filter", "tool_calls", "function_call"].includes(choice.finish_reason)) {
+      if (choice.finish_reason != null && choice.finish_reason !== "") {
+        if (finishReason && choice.finish_reason !== finishReason) streamErrors.push({ message: "Conflicting terminal SSE frames" });
         finishReason = choice.finish_reason;
       }
       if (!isObject(choice.delta)) return;
@@ -1258,8 +1280,15 @@ export async function runLocalDirectTurn({
             errors.push("Strata returned no answer");
           }
 
+          const complete = (finishReason === "stop" || (doneFrame && finishReason == null)) && streamErrors.length === 0;
+          if (!complete && !streamErrors.length) {
+            errors.push(finishReason ? `Incomplete response: finish_reason=${finishReason}` : "Missing terminal SSE frame");
+          }
           resolve({
-            ok: errors.length === 0,
+            ok: complete && errors.length === 0,
+            complete,
+            validated: complete && errors.length === 0,
+            transportOk: streamErrors.length === 0,
             errors,
             aborted: false,
             timedOut: false,

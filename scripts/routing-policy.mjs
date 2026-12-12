@@ -1,6 +1,6 @@
 /**
- * Subscription-first model routing, Astra relay-only enforcement, and pre-dispatch
- * 5h/weekly quota sufficiency estimation for codex-subagent.
+ * Subscription-first model routing, dual-route Astra support, audit defaults, and
+ * pre-dispatch 5h/weekly quota sufficiency estimation for subagent-hub.
  *
  * Policy summary:
  * - Official ChatGPT Plus subscription is preferred when active AND remaining 5h & weekly
@@ -8,14 +8,19 @@
  *   estimated task consumption.
  * - When the account is no longer Plus (e.g., free / API-key / logged out), ONLY my-codex
  *   relay models are used.
- * - Any Astra model variant is STRICTLY restricted to my-codex relay and can never route
- *   to the Plus subscription.
+ * - Astra (`gpt-6.3-astra` / `my-codex/gpt-6.3-astra`) is a dual-route cloud family
+ *   (Plus subscription first with automatic my-codex relay fallback) and is the dedicated
+ *   default for `subagent_review` and `preset: "audit-strict"` (default effort: `medium`).
  */
 
 export const RELAY_PREFIX = "my-codex/";
 export const DEFAULT_SUBSCRIPTION_MODEL = "gpt-6.2-sol";
 export const DEFAULT_RELAY_MODEL = "my-codex/gpt-6.2-sol";
-export const ASTRA_RELAY_MODEL = "my-codex/gpt-6.2-astra";
+export const ASTRA_SUBSCRIPTION_MODEL = "gpt-6.3-astra";
+export const ASTRA_RELAY_MODEL = "my-codex/gpt-6.3-astra";
+export const DEFAULT_AUDIT_MODEL = ASTRA_SUBSCRIPTION_MODEL;
+export const DEFAULT_AUDIT_RELAY_MODEL = ASTRA_RELAY_MODEL;
+export const DEFAULT_AUDIT_REASONING_EFFORT = "medium";
 export const DEFAULT_LOCAL_MODEL = "qwen4-35b-a3b-compact";
 
 export const ALLOWED_ROUTES = new Set(["auto", "local", "subscription", "relay"]);
@@ -40,6 +45,7 @@ export const DEFAULT_PREFLIGHT_MAX_AGE_MS = 30_000;
 
 const MODEL_WEIGHT_BY_FAMILY = Object.freeze({
   sol: 1.0,
+  astra: 1.2,
   terra: 0.55,
   luna: 0.25,
   other: 1.0,
@@ -116,21 +122,68 @@ const DUAL_ROUTE_FAMILIES = Object.freeze({
     officialModel: "gpt-6-luna",
     relayModel: "my-codex/gpt-6-luna",
   },
+  astra: {
+    family: "astra",
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
+    relayModel: ASTRA_RELAY_MODEL,
+  },
+  "6.3-astra": {
+    family: "astra",
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
+    relayModel: ASTRA_RELAY_MODEL,
+  },
+  "gpt-6.3-astra": {
+    family: "astra",
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
+    relayModel: ASTRA_RELAY_MODEL,
+  },
+  "6.2-astra": {
+    family: "astra",
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
+    relayModel: ASTRA_RELAY_MODEL,
+  },
+  "gpt-6.2-astra": {
+    family: "astra",
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
+    relayModel: ASTRA_RELAY_MODEL,
+  },
+  "6-astra": {
+    family: "astra",
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
+    relayModel: ASTRA_RELAY_MODEL,
+  },
+  "gpt-6-astra": {
+    family: "astra",
+    officialModel: ASTRA_SUBSCRIPTION_MODEL,
+    relayModel: ASTRA_RELAY_MODEL,
+  },
 });
 
 const KNOWN_ASTRA_ALIASES = new Set([
   "astra",
+  "6.3-astra",
+  "gpt-6.3-astra",
   "6.2-astra",
   "gpt-6.2-astra",
   "6-astra",
   "gpt-6-astra",
+  "codex/gpt-6.3-astra",
   "codex/gpt-6.2-astra",
   "codex/gpt-6-astra",
+  "openai/gpt-6.3-astra",
   "openai/gpt-6.2-astra",
   "openai/gpt-6-astra",
+  "my-codex/gpt-6.3-astra",
   "my-codex/gpt-6.2-astra",
   "my-codex/gpt-6-astra",
 ]);
+
+/**
+ * True when a task is a dedicated audit/review operation (`kind === "review"` or `preset === "audit-strict"`).
+ */
+export function isAuditTask({ kind = "delegate", preset = "default" } = {}) {
+  return kind === "review" || String(preset || "default").trim().toLowerCase() === "audit-strict";
+}
 
 function round1(value) {
   return Math.round(Number(value || 0) * 10) / 10;
@@ -187,30 +240,6 @@ export function isAstraModel(rawModel) {
   if (KNOWN_ASTRA_ALIASES.has(trimmed)) return true;
   const base = trimmed.includes("/") ? trimmed.slice(trimmed.lastIndexOf("/") + 1) : trimmed;
   return base === "astra" || /(?:^|[-_.])astra(?:$|[-_.])/.test(base);
-}
-
-/**
- * Defense-in-depth guard: rewrites any Astra model identifier so it can NEVER route
- * to the official ChatGPT Plus subscription.
- */
-export function enforceAstraRelayOnly(rawModel) {
-  if (typeof rawModel !== "string") return rawModel;
-  const trimmed = rawModel.trim();
-  if (!trimmed || !isAstraModel(trimmed)) return trimmed;
-  const lower = trimmed.toLowerCase();
-  if (KNOWN_ASTRA_ALIASES.has(lower)) {
-    return ASTRA_RELAY_MODEL;
-  }
-  const slashIdx = trimmed.indexOf("/");
-  if (slashIdx > 0) {
-    const provider = trimmed.slice(0, slashIdx).toLowerCase();
-    const base = trimmed.slice(slashIdx + 1);
-    if (provider === "my-codex") {
-      return trimmed;
-    }
-    return `${RELAY_PREFIX}${base}`;
-  }
-  return `${RELAY_PREFIX}${trimmed}`;
 }
 
 export function isLocalModel(rawModel) {
@@ -284,23 +313,13 @@ export function parseModelRequest(rawModel) {
   }
 
   const lower = trimmed.toLowerCase();
+  const astra = isAstraModel(trimmed);
 
-  // Hard rule: any Astra variant is strictly relay-only (checked BEFORE local prefixes so local/gpt-6.2-astra fails closed)
-  if (isAstraModel(trimmed)) {
-    if (lower.startsWith("local/") || lower.startsWith("strata/")) {
-      throw new Error(
-        `subagent-hub: Astra models (${trimmed}) are restricted to my-codex relay and cannot use a local/strata provider prefix.`
-      );
-    }
-    return {
-      requested: trimmed,
-      family: "astra",
-      officialModel: null,
-      relayModel: enforceAstraRelayOnly(trimmed),
-      explicitChannel: "relay",
-      isAstra: true,
-      supportsSubscription: false,
-    };
+  // Hard rule: Astra is a cloud family and cannot use a local/strata provider prefix
+  if (astra && (lower.startsWith("local/") || lower.startsWith("strata/"))) {
+    throw new Error(
+      `subagent-hub: Astra models (${trimmed}) are cloud models and cannot use a local/strata provider prefix.`
+    );
   }
 
   // Hard rule: local Strata Qwen4 models always run on channel="local" ($0 offline)
@@ -319,14 +338,14 @@ export function parseModelRequest(rawModel) {
     };
   }
 
-  // Exact shorthand or unprefixed official model
+  // Exact shorthand or unprefixed official model (sol, terra, luna, astra)
   if (DUAL_ROUTE_FAMILIES[lower]) {
     const pair = DUAL_ROUTE_FAMILIES[lower];
     return {
       requested: trimmed,
       ...pair,
       explicitChannel: null,
-      isAstra: false,
+      isAstra: astra || pair.family === "astra",
       supportsSubscription: true,
     };
   }
@@ -342,11 +361,11 @@ export function parseModelRequest(rawModel) {
       const pair = DUAL_ROUTE_FAMILIES[baseLower];
       return {
         requested: trimmed,
-        family: pair?.family ?? "other",
+        family: pair?.family ?? (astra ? "astra" : "other"),
         officialModel: pair?.officialModel ?? base,
         relayModel: pair ? pair.relayModel : trimmed,
         explicitChannel: "relay",
-        isAstra: false,
+        isAstra: astra || pair?.family === "astra",
         supportsSubscription: true,
       };
     }
@@ -355,11 +374,11 @@ export function parseModelRequest(rawModel) {
       const pair = DUAL_ROUTE_FAMILIES[baseLower];
       return {
         requested: trimmed,
-        family: pair?.family ?? "other",
+        family: pair?.family ?? (astra ? "astra" : "other"),
         officialModel: pair?.officialModel ?? base,
         relayModel: pair?.relayModel ?? `${RELAY_PREFIX}${base}`,
         explicitChannel: null,
-        isAstra: false,
+        isAstra: astra || pair?.family === "astra",
         supportsSubscription: true,
       };
     }
@@ -371,7 +390,7 @@ export function parseModelRequest(rawModel) {
       officialModel: null,
       relayModel: trimmed,
       explicitChannel: "custom",
-      isAstra: false,
+      isAstra: astra,
       supportsSubscription: false,
     };
   }
@@ -379,11 +398,11 @@ export function parseModelRequest(rawModel) {
   // Unknown unprefixed model slug (future OpenAI model): allow subscription-first with my-codex fallback
   return {
     requested: trimmed,
-    family: "other",
+    family: astra ? "astra" : "other",
     officialModel: trimmed,
     relayModel: `${RELAY_PREFIX}${trimmed}`,
     explicitChannel: null,
-    isAstra: false,
+    isAstra: astra,
     supportsSubscription: true,
   };
 }
@@ -407,14 +426,17 @@ export function evaluateSubscriptionStatus(quota, config = resolveRoutingConfig(
   const isChatgptAccount = accountType === "chatgpt";
   const isAllowedPlan = Boolean(planType && config.allowedSubscriptionPlans.includes(planType));
   const isPlusActive = isChatgptAccount && isAllowedPlan;
-  const hasRateLimitData = Boolean(quota?.available && (quota?.primary || quota?.secondary));
+  const hasRateLimitData = Boolean(quota?.available && Number.isFinite(quota?.primary?.remainingPercent) &&
+    Number.isFinite(quota?.secondary?.remainingPercent));
   const ordinaryUsageAllowed =
     quota?.ordinaryUsageAllowed !== false &&
     quota?.spendControlReached !== true &&
     !quota?.rateLimitReachedType;
 
   let ineligibleReason = null;
-  if (!isPlusActive) {
+  if (!accountType || (isChatgptAccount && !planType)) {
+    ineligibleReason = "subscription_probe_unavailable";
+  } else if (!isPlusActive) {
     ineligibleReason = "not_plus_subscription";
   } else if (!hasRateLimitData) {
     ineligibleReason = "quota_unavailable";
@@ -584,28 +606,11 @@ export function decideTaskRoute({
     stale: Boolean(quota?.stale),
   };
 
-  // 0. Hard rule: Astra is strictly relay-only (checked before local route so route='local'+Astra fails closed)
-  if (spec.isAstra) {
-    if (requestedRoute === "subscription" || requestedRoute === "local") {
-      throw new Error(
-        `subagent-hub: Astra models (${spec.relayModel}) are restricted to my-codex relay and cannot use route="${requestedRoute}".`
-      );
-    }
-    return {
-      channel: "relay",
-      model: spec.relayModel,
-      requestedModel: spec.requested,
-      requestedRoute,
-      preferredOfficialModel: null,
-      fallbackRelayModel: spec.relayModel,
-      reason: "astra_relay_only",
-      reasonDetail: "Astra models are restricted to my-codex relay only.",
-      sufficientForSubscription: false,
-      estimate: null,
-      projectedRemaining5hPct: effectiveRemaining5hPct,
-      projectedRemainingWeeklyPct: effectiveRemainingWeeklyPct,
-      quota: baseQuotaSummary,
-    };
+  // 0. Cloud Astra models fail closed against route='local'
+  if (spec.isAstra && requestedRoute === "local") {
+    throw new Error(
+      `subagent-hub: Astra models (${spec.officialModel || spec.relayModel}) are cloud models and cannot use route="local".`
+    );
   }
 
   // 1. Local Strata route (explicit route='local' or local/qwen4 model alias)
@@ -689,9 +694,9 @@ export function decideTaskRoute({
     effectiveRemainingWeeklyPct !== null ? round1(effectiveRemainingWeeklyPct - estimate.estimatedWeeklyPct) : null;
 
   const sufficient5h =
-    primaryRem === null || effectiveRemaining5hPct >= estimate.estimated5hPct + config.reserve5hPct;
+    primaryRem !== null && effectiveRemaining5hPct >= estimate.estimated5hPct + config.reserve5hPct;
   const sufficientWeekly =
-    secondaryRem === null || effectiveRemainingWeeklyPct >= estimate.estimatedWeeklyPct + config.reserveWeeklyPct;
+    secondaryRem !== null && effectiveRemainingWeeklyPct >= estimate.estimatedWeeklyPct + config.reserveWeeklyPct;
   const quotaSufficient = subStatus.isPlusActive && subStatus.hasRateLimitData && subStatus.ordinaryUsageAllowed && sufficient5h && sufficientWeekly;
 
   // 3. Explicit relay pinning (via route='relay' or explicit `my-codex/...` model under auto)
@@ -721,7 +726,9 @@ export function decideTaskRoute({
   if (!subStatus.isPlusActive) {
     const planLabel = subStatus.planType ?? "none";
     const acctLabel = subStatus.accountType ?? "unknown";
+    const unknown = subStatus.ineligibleReason === "subscription_probe_unavailable";
     if (requestedRoute === "subscription") {
+      if (unknown) throw new Error("codex-subagent: route='subscription' requested but the subscription could not be verified.");
       throw new Error(
         `codex-subagent: route='subscription' requested, but account is not an active Plus subscription (accountType=${acctLabel}, planType=${planLabel}).`
       );
@@ -733,8 +740,9 @@ export function decideTaskRoute({
       requestedRoute,
       preferredOfficialModel: spec.officialModel,
       fallbackRelayModel: spec.relayModel,
-      reason: "not_plus_subscription",
-      reasonDetail: `Account is not an active Plus subscription (accountType=${acctLabel}, planType=${planLabel}); using my-codex relay only.`,
+      reason: subStatus.ineligibleReason,
+      reasonDetail: unknown ? "Could not determine subscription status; using my-codex relay." :
+        `Account is not an active Plus subscription (accountType=${acctLabel}, planType=${planLabel}); using my-codex relay only.`,
       sufficientForSubscription: false,
       estimate,
       projectedRemaining5hPct,

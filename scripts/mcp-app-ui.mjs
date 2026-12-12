@@ -4,6 +4,8 @@
  * follows host light/dark theme variables, and opens changed files natively via
  * `com.google.antigravity/toggle-aux-pane` with clipboard fallback.
  */
+import { HUB_VERSION } from "./version.mjs";
+
 export const MONITOR_URI = "ui://subagent-hub/monitor.html";
 export const MIME_MCP_APP = "text/html;profile=mcp-app";
 
@@ -281,12 +283,14 @@ export function buildMonitorAppHtml() {
     function render(force) {
       const selText = window.getSelection ? String(window.getSelection()) : "";
       if (!force && selText) return;
-      const active = telemetry?.activeJobs || [];
+      const active = (telemetry?.activeJobs || []).filter((job) => job.status === "running");
+      const unclaimed = (telemetry?.activeJobs || []).filter((job) => job.status === "completed_unclaimed");
       const recent = telemetry?.recentJobs || [];
       const sessions = telemetry?.sessions || [];
       const sig = JSON.stringify([
         projectFilter, changedOnly, confirmKey, hostConnected,
         active.map((j) => [j.jobId, j.status, j.telemetry?.phase, j.telemetry?.traceCount]),
+        unclaimed.map((job) => [job.jobId, job.actualStatus]),
         recent.slice(0, 20).map((j) => [j.jobId, j.status, j.worktreePath, j.changedFilesCount]),
         sessions.map((s) => [s.sessionKey, s.threadId, s.worktreePath, s.warm]),
         quota?.fetchedAt, quota?.gateway?.reachable, quota?.localStrata?.available, quota?.cached, health?.ok, health?.modelCount,
@@ -321,7 +325,9 @@ export function buildMonitorAppHtml() {
         const isPlus = quota.subscriptionEligible?.isPlusActive ?? (quota.planType === "plus" && quota.mode === "chatgpt_official");
         const pol = quota.routingPolicy || {};
         const inf = quota.inFlightReservation || {};
-        const badgeHtml = isPlus
+        const badgeHtml = quota.subscriptionEligible?.ineligibleReason === "subscription_probe_unavailable"
+          ? '<span class="badge b-warn">订阅状态未知 · 自动路由回退至中转</span>'
+          : isPlus
           ? '<span class="badge b-ok">路由策略：Plus 订阅优先 · 额度不足切中转</span>'
           : '<span class="badge b-warn">路由策略：仅 my-codex 中转站（非 Plus）</span>';
         const subParts = [];
@@ -346,8 +352,8 @@ export function buildMonitorAppHtml() {
         (quota.primary ? renderRing(quota.primary.remainingPercent, "5h 剩余", "已用 " + quota.primary.usedPercent + "%") : "") +
         (quota.secondary ? renderRing(quota.secondary.remainingPercent, "周额度剩余", "已用 " + quota.secondary.usedPercent + "%") : "") +
         strataTileHtml +
-        (quota.gateway ? '<div class="gauge"><div><div style="font-weight:700">Magpie 网关 ' + (quota.gateway.reachable ? '<span class="badge b-ok">在线 ' + esc(quota.gateway.latencyMs ?? 0) + 'ms</span>' : '<span class="badge b-warn">未监听</span>') + '</div><div style="font-size:11px;color:var(--muted)">' + esc(quota.gateway.url || "") + (quota.cached ? " · SWR 缓存" : " · 实时") + "</div></div></div>" : "") +
-        (!quota.primary && !quota.secondary && !quota.gateway?.reachable && !ls ? '<div class="empty">当前为网关/API 模式，无官方订阅窗口限制</div>' : "") +
+        (quota.gateway ? '<div class="gauge"><div><div style="font-weight:700">Magpie 网关 ' + (quota.gateway.reachable ? '<span class="badge b-ok">在线 ' + esc(quota.gateway.latencyMs ?? 0) + 'ms</span>' : '<span class="badge b-warn">探测未通过</span>') + '</div><div style="font-size:11px;color:var(--muted)">' + esc(quota.gateway.url || "") + (quota.cached ? " · SWR 缓存" : " · 实时") + "</div></div></div>" : "") +
+        (!quota.primary || !quota.secondary ? '<div class="empty">订阅窗口数据不完整</div>' : "") +
         "</div>"
       ) : '<div class="empty">正在读取网关与额度状态...</div>';
 
@@ -360,11 +366,11 @@ export function buildMonitorAppHtml() {
         "</div>"
       ) : '<div class="empty">正在自检环境...</div>';
 
-      const activeHtml = active.length ? active.map((j) => (
+      const activeHtml = unclaimed.map((job) => '<div class="job-card">待领取 · ' + esc(job.actualStatus || "completed") + ' · ' + esc(job.jobId) + '</div>').join("") + (active.length ? active.map((j) => (
         '<div class="job-card"><div class="job-top"><div><span class="badge b-run">运行中 · ' + esc(j.telemetry?.phase || "running") + '</span> <strong class="mono">' + esc(j.model || "") + '</strong> ' + routeBadge(j) + ' <span class="badge">' + esc(j.sandbox || "") + '</span></div>' +
         '<div><span class="mono" style="margin-right:8px;color:var(--muted)">' + fmtDur(j.elapsedMs) + '</span><button class="btn btn-sm btn-danger" data-cancel-job="' + esc(j.jobId) + '">中断任务</button></div></div>' +
         '<div style="font-size:11.5px;color:var(--muted)">' + esc(j.cwd || "") + (j.sessionKey ? " · #" + esc(j.sessionKey) : "") + "</div></div>"
-      )).join("") : '<div class="empty">当前没有运行中的后台任务</div>';
+      )).join("") : '<div class="empty">当前没有运行中的后台任务</div>');
 
       const recentHtml = shownRecent.length ? shownRecent.map((j) => {
         const files = Array.isArray(j.changedFiles) ? j.changedFiles : [];
@@ -376,7 +382,7 @@ export function buildMonitorAppHtml() {
         }).join("") + "</div>" : "";
         const applyKey = "apply:" + j.jobId;
         const cleanKey = "clean:" + j.jobId;
-        const wtBtn = j.worktreePath
+        const wtBtn = j.worktreePath && j.kind !== "review" && j.status !== "running"
           ? '<button class="btn btn-sm" data-check-wt="' + esc(j.jobId) + '" style="margin-right:4px">检测冲突</button>' +
             '<button class="btn btn-sm" data-apply-wt="' + esc(j.jobId) + '" style="margin-right:4px">' + (confirmKey === applyKey ? "确认合入?" : "合入主仓") + "</button>" +
             '<button class="btn btn-sm btn-danger" data-clean-wt="' + esc(j.jobId) + '">' + (confirmKey === cleanKey ? "确认强删?" : "清理 Worktree") + "</button>"
@@ -523,7 +529,7 @@ export function buildMonitorAppHtml() {
     async function boot() {
       try {
         const init = await requestHost("ui/initialize", {
-          appInfo: { name: "Subagent Hub Monitor", version: "3.1.0" },
+          appInfo: { name: "Subagent Hub Monitor", version: "${HUB_VERSION}" },
           appCapabilities: {},
           protocolVersion: "2026-01-26",
         }, 5000);

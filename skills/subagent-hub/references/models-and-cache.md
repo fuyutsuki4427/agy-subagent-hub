@@ -1,35 +1,41 @@
-# Local Strata & Cloud Plus-First Routing, Pricing & Cache Reference
+# Subagent Hub 3.2.0 · Models, routing and estimates
 
-## Multi-Backend Routing Matrix (Local Strata Qwen4 + ChatGPT Plus + `my-codex` Relay)
+## What the plugin requests
 
-| Shorthand | Primary Channel & Model | Fallback Channel & Model | Supported Reasoning Efforts | Policy |
-| :--- | :--- | :--- | :--- | :--- |
-| `local` / `qwen4` / `strata` | Local Strata `qwen4-35b-a3b-compact` (512k, `$0` offline, 1-slot) | — (fail-closed offline) | `none, low, high` (`medium` maps to `high` in Qwen4; `xhigh/max/ultra` clamped to `high`) | **Narrow local `$0` tier**: Direct fast-path via `subagent_direct` (default `none`) for deterministic-checked fixed-template JSON extraction, small test-verified expressions/helpers, passive translation, and offline candidate pointers; `subagent_delegate(model: "local")` is opt-in offline-only (never default for coding or security reviews); lazy auto-start + 10m idle auto-stop |
-| `sol` *(cloud default)* | Plus Subscription `gpt-6.2-sol` (500k) | `my-codex/gpt-6.2-sol` (512k) | `low, medium, high, xhigh, max, ultra` | **Cloud primary default**: Plus first when active & quota suffices; auto-fallback to `my-codex` |
-| `terra` | Plus Subscription `gpt-6.1-terra` (500k) | `my-codex/gpt-6.1-terra` (512k) | `low, medium, high, xhigh, max, ultra` (`none` on relay) | **Cloud scout & batch tier**: Plus first (`0.55×` weight) → auto `my-codex` fallback (`1/4` Sol rate); read-only parallel codebase recon (`preset: "scout"`, `low`/`medium`) or zero-ambiguity mechanical batches |
-| `astra` | — | `my-codex/gpt-6.2-astra` (512k) | `low, medium, high, xhigh, max, ultra` | **Relay escalation**: fallback when `sol` remains stuck (4× Sol relay cost) |
-| `luna` | Plus Subscription `gpt-6-luna` (272k) | `my-codex/gpt-6-luna` (512k) | `low, medium, high, xhigh, max` (`none` on relay) | **Retired from auto-routing** (explicit user override only) |
+These are plugin aliases and configured identifiers, not a guarantee that a provider serves a model, reasoning effort or context length. Check `subagent_list_models`, service health and the completed turn's reported model and route.
 
-Any other provider-prefixed model exposed by Magpie (e.g. `deepseek/deepseek-flash`) passes through verbatim as `channel: "custom"`.
+| Alias | Primary model | Relay model | Intended use |
+| :--- | :--- | :--- | :--- |
+| `local`, `qwen4`, `strata` | `SUBAGENT_LOCAL_MODEL`, default `qwen4-35b-a3b-compact` | None | Local Agent via Codex. For direct HTTP, use `subagent_direct` with the configured model or its actual server ID, not a cloud alias. |
+| `sol` | `gpt-6.2-sol` | `my-codex/gpt-6.2-sol` | Default cloud implementation, synthesis and independent checks |
+| `terra` | `gpt-6.1-terra` | `my-codex/gpt-6.1-terra` | Read-only repository mapping and specified mechanical edits |
+| `astra` | `gpt-6.3-astra` | `my-codex/gpt-6.3-astra` | Dedicated default for `subagent_review` and `preset: "audit-strict"` (`reasoningEffort: "medium"`), plus explicit deep escalation |
+| `luna` | `gpt-6-luna` | `my-codex/gpt-6-luna` | Explicit task choice; dashboard translation has its own provider selection |
+
+- `route: "auto"` uses the eligibility and quota checks below for dual-route models. An explicit `my-codex/...` model under `auto` pins the relay. Use `route: "subscription"` when relay use is not authorized.
+- A forced subscription still requires a verified eligible account and permitted usage. It may override the reserve threshold or proceed with unverified windows. This is not evidence of sufficient quota. Explicit `relay` requires a configured provider.
+- Local models reject forced subscription or relay and image input. Astra is a dual-route cloud family (Plus subscription `gpt-6.3-astra` first, automatic `my-codex/gpt-6.3-astra` fallback) and rejects local routes (`route: "local"` or `local/` prefix). Other recognized custom provider IDs use `channel: "custom"` and cannot be forced through the subscription.
+- Hub exposes `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra` for agent/review requests, defaulting to `high` on general cloud tasks and `medium` for dedicated audit/review tasks (`subagent_review` and `preset: "audit-strict"` on `gpt-6.3-astra`). This is the request schema, not a per-provider capability matrix.
 
 ## Local Strata Qwen4 Operating Notes (`127.0.0.1:8080`)
 
-- **Empirical Admission Boundary (Qwen4-35B-A3B-Compact · 3B Active MoE)**:
+- **When to use local inference**:
   - **Admitted**: (1) Single-record, fixed-template structured JSON extraction with explicit missing=`null` rules and deterministic post-validation (run an existing parser directly if one exists); (2) small spec-explicit expressions or pure helper candidates validated by automated hidden/edge tests; (3) passive `subagent_viz` UI translation (`reasoningEffort: "none"`); (4) offline-only rough extraction or candidate `file:line` pointers for human/strong-model review.
-  - **Not Admitted (Route to Gemini 4 / Cloud `sol`)**: Security audits and final code reviews (measured misses on textbook path-traversal vulnerabilities even at `low`), policy/clause precedence/revocation/conflict adjudication, cross-batch record inference, and large multi-file codebase digestion (prone to 120s+ timeouts and high verification rework).
+  - **Not admitted for final decisions**: complex reviews, policy precedence, cross-record inference and large multi-file synthesis. Use an authorized stronger reviewer or stop if the required material cannot leave the machine.
 - **Default Effort & Thinking-Budget Headroom**:
-  - `subagent_direct` defaults to `reasoningEffort: "none"` (3–8× faster and higher pass rate than `low` on fixed extraction, translation, and small pure functions).
-  - Qwen4's native template levels are `none/off`, `low`, `high`, `xhigh` (Strata maps `"medium"` directly to `"high"`).
-  - When `reasoningEffort !== "none"`, `local-strata.mjs` automatically computes `reasoning_budget_tokens` to reserve answer headroom inside `maxTokens` (preventing mid-thought `length` truncation / `structured_output_failed`), and surfaces Strata mid-stream SSE `error` objects verbatim instead of reporting empty streams. Pass `reasoningBudgetTokens: 0` only to explicitly disable Strata's budget.
-  - On failed/mismatched local outputs, escalate directly to Gemini 4 or Cloud `sol` with original source material — do not auto-retry by bumping Qwen4 effort.
-- **1-Slot Serialization & Prefix Reuse**: Local jobs serialize on the 1-slot queue (`strata:slot`). Keep follow-ups append-only on the same `sessionKey` to preserve history in `hub-state.sqlite` across MCP restarts (note: prefix KV reuse is best-effort and not guaranteed under all `json_object` or multi-file workloads).
+  - Standalone `subagent_direct` accepts `none` (default), `low`, `medium` or `high`. Local Agent defaults to `low`: `minimal` becomes `low`, `medium` is forwarded as `medium`, and `xhigh`, `max` or `ultra` become `high`.
+  - Direct mode defaults to `maxTokens: 4096` and `temperature: 0`. The token limit covers reasoning plus answer (128–32,768). With reasoning enabled, the plugin automatically reserves answer space unless the caller supplies `reasoningBudgetTokens`; `0` omits that budget. This reduces truncation risk, not the need to check completion.
+  - Direct `files`: up to 20 UTF-8 files, 128 KiB each, 400 KiB total. Delegate `contractFiles`: up to five UTF-8 files, 16 KiB each, 32 KiB total. A valid `json_object` is not a schema or source-accuracy check.
+- **Serialization and reuse**: local MCP tasks and local translation share `strata:slot` across processes using the same coordinator directory. Reuse a direct `sessionKey` for append-only follow-ups in the same conversation and directory. History is limited to 20 direct sessions and 30 minutes of inactivity. `resetSession: true` discards the previous direct context before the new turn. KV cache hits are not guaranteed.
 - **Slim Freeform Catalog (Opt-In Offline Agent)**: `subagent_delegate(model: "local")` auto-generates `strata-models.json` (`apply_patch_tool_type: "freeform"`) for opt-in offline sessions; keep `read-only` by default and require strict path guards + detached worktree + executable tests for any `workspace-write`.
-- **Passive Sidecar Translation & Local Data Boundary**: `subagent_viz` passively probes `127.0.0.1:8080/health` (skipping when `strata:slot` is busy): when Local Qwen4 is already running & idle, translations run locally at `$0` (`reasoning_effort: "none"`). For cloud jobs, offline/busy Strata falls back to `gpt-6-luna` without auto-starting Qwen4. **For local-routed (`route: "local"`) jobs and snippets, cloud fallback is strictly blocked** so offline/sensitive text never leaves the machine.
-- **Lifecycle**: `STRATA_AUTO_START=true` lazy-starts the script configured in `STRATA_START_SCRIPT` on explicit local tasks and persists managed PID/timestamps in `hub-state.sqlite`, auto-stopping only its own managed process tree after `STRATA_IDLE_STOP_MS` (default `600000` ms = 10 min) of idle time.
+- **Translation**: automatic translation and cloud translation default off. Enable independently per project. Sidecar tries an already-ready local service first. Only opted-in cloud-only groups can fall back via the gateway to `codex/gpt-6-luna` or `my-codex/gpt-6-luna`. Metadata-only mode disables translation. Forwarding local artifacts to a cloud task is a separate data transfer.
+- **Incomplete output**: A token-limit stop, corrupt frame, missing terminal evidence, empty reply or invalid requested JSON fails the turn. Do not retry on a cloud route unless the material may leave the local environment.
+- **Manual startup**: `STRATA_AUTO_START` defaults to false and does not prohibit manual start. The configured startup command requires Windows `cmd.exe`.
+- **Lifecycle**: `STRATA_AUTO_START=true` enables lazy launch via `STRATA_START_SCRIPT` for explicit local MCP tasks. Startup wait defaults to 90 seconds. Idle shutdown applies to managed instances only (`STRATA_IDLE_STOP_MS`, default 600,000 ms; `0` disables). An HTTP response alone is not proof the model is ready. Check `available`, not just `responding`.
 
 ## Pre-Dispatch Quota Estimation & Safety Reserves (Cloud Routes)
 
-Before launching a subscription-eligible task, `subagent-hub` checks `account/read` + `account/rateLimits/read`:
+The Hub uses `account/read` and `account/rateLimits/read`, with cached data when fresh enough. `subagent_quota` estimates a prospective task or up to 50 similar tasks; querying it reserves nothing. The dispatch limit remains 12 tasks per batch.
 
 1. **Plus Eligibility Gate**: Requires `account.type === "chatgpt"` and `planType === "plus"` (configurable via `CODEX_SUBSCRIPTION_ALLOWED_PLANS`, default `plus`). If expired/downgraded to Free or API-key mode, OpenAI shorthand/default tasks route through `my-codex` relay (explicit custom-provider models continue to pass through as `channel: "custom"`).
 2. **Safety Reserve Buffers (Balanced Default)**:
@@ -38,26 +44,27 @@ Before launching a subscription-eligible task, `subagent-hub` checks `account/re
    - `CODEX_QUOTA_ESTIMATE_SCALE` = `1.0` (global multiplier for task consumption estimates)
    - `CODEX_QUOTA_PREFLIGHT_MAX_AGE_MS` = `30000` (max cache age before preflight refreshes live quota)
 3. **Estimated 5h Consumption Model** *(weekly estimate ≈ `0.22×` of 5h estimate, min `0.5%`)*:
-   - Model weights: `sol = 1.0`, `terra = 0.55`, `luna = 0.25`.
+   - Model weights: `sol = 1.0`, `astra = 1.2`, `terra = 0.55`, `luna = 0.25`.
    - Base 5h % by `reasoningEffort` (standard `read-only` `sol`): `none/minimal = 1.5%`, `low = 2.5%`, `medium = 4.5%`, `high = 7.0%`, `xhigh = 12.0%`, `max = 16.0%`, `ultra = 20.0%`.
    - Mode multipliers: `compact = 0.35×`, `scout = 0.75×`, `audit-strict = 0.95×`, `read-only/review = 1.0×`, `workspace-write = 1.35×`, `tdd-hardening = 1.65×`.
    - Plus incremental adjustments for large prompts/contract files (`> 6k` chars), existing session context (`> 50k` tokens), attached images (`+0.8% × modelWeight` each), and **in-flight concurrent subscription jobs** currently running.
-4. **Decision Condition**: Subscription is used iff `effectiveRemaining5h >= estimated5h + reserve5h` AND `effectiveRemainingWeekly >= estimatedWeekly + reserveWeekly` AND `ordinaryUsageAllowed`. Otherwise, the task routes directly to `my-codex`.
-5. **Mid-Turn Rate-Limit Failover**: Under `route: "auto"`, if a Plus turn hits `usageLimitExceeded`, quota cache is refreshed immediately. For `read-only` tasks (or `workspace-write` tasks with a verified unchanged workspace), the server auto-retries once on `my-codex`.
+4. **Automatic selection**: Both windows must be known. Require `effectiveRemaining5h >= estimated5h + reserve5h` AND `effectiveRemainingWeekly >= estimatedWeekly + reserveWeekly` AND `ordinaryUsageAllowed`. Delegate, compact and review recheck reservations under the shared routing lock. Missing windows are unknown, not full. Automatic fallback does not change the original session preference; on legacy relay-only records, request `model: "sol", route: "auto"` to reset the preference.
+5. **Mid-turn rate limit**: Eligible automatic delegate and review calls may retry once on the relay if time remains and the job was not cancelled. A writer additionally needs a captured Git baseline, unchanged HEAD, no observed file edits and no turn diff. An explicitly required subscription is not retried on relay. Do not assume a failed write was rolled back.
 
-## Magpie Relay Pricing (`0.15×` Effective Multiplier, Applies to Relay Runs Only)
+## Built-in cost estimates, not provider prices
 
-- **Local Strata & Plus Subscription Runs**: Reported as `Billing: Local ($0)` or `Billing: Plus ($0)` (`estimatedCostUsd: 0`).
-- **Effective Relay Unit Cost at `0.15×` (per 1M tokens, input / cached / output+reasoning)**:
+- Local and subscription routes record zero incremental relay cost, not zero total cost. Model aliases, rates and weights are Hub configuration, not a live billing feed.
+- `estimateMagpieCostUsd` in `scripts/workflow-guards.mjs` uses the following **estimated** USD per 1M tokens at the default `0.15×` multiplier (uncached input / cached input / output). Do not add reasoning tokens a second time:
   - `my-codex/gpt-6.2-sol`: `$0.30 / $0.015 / $1.50` (1× list: `$2.00 / $0.10 / $10.00`)
-  - `my-codex/gpt-6.2-astra`: `$1.20 / $0.06 / $6.00` (1× list: `$8.00 / $0.40 / $40.00`)
+  - `my-codex/gpt-6.3-astra`: `$1.20 / $0.06 / $6.00` (1× list: `$8.00 / $0.40 / $40.00`)
   - `my-codex/gpt-6.1-terra`: `$0.075 / $0.00375 / $0.375` (1× list: `$0.50 / $0.025 / $2.50`)
   - `my-codex/gpt-6-luna`: `$0.015 / $0.0015 / $0.075` (1× list: `$0.10 / $0.01 / $0.50`)
-- Override multiplier via `CODEX_PRICE_MULTIPLIER` (default `0.15`).
+- Override the estimate via `CODEX_PRICE_MULTIPLIER` (default `0.15`). A dashboard multiplier changes displayed estimates, not provider fees. Unknown rates or usage can yield no estimate.
 
 ## Telemetry Guardrails
 
+Quota reservations and relay costs are estimates, not invoices. Account-window changes may span overlapping jobs and must not be summed as per-job consumption. A thread total is not a per-turn value.
+
 Inspect `[Route: ...]` and `[Tokens: ... | Context: ...]` returned by `subagent_direct` / `subagent_delegate` / `subagent_review`:
-- `cache_hit_ratio` (`cached / input`): Target `> 70%` on multi-turn runs; `< 50%` flags prefix instability or over-fragmentation.
-- `reasoning_share` (`reasoning / output`): `> 80%` on a `< 300`-line audit signals `xhigh` overkill—step down to `high` (or `"low"`/`"none"` on local Qwen4).
-- **Context Window Occupancy (`Context: used/window (pct%)`)**: When utilization reaches `>= 80%`, `[CONTEXT_WARNING]` is emitted automatically—run `subagent_delegate` with `action: "compact"` on that `sessionKey` (or start fresh).
+- `cache_hit_ratio` (`cached / input`) and `reasoning_share` (`reasoning / output`) are diagnostic. Compare similar tasks; neither establishes accuracy or justifies lowering effort on its own.
+- At 80% reported context occupancy, look for `[CONTEXT_WARNING]`. Use `subagent_delegate` with `action: "compact"` for an existing persistent agent thread, or start a new thread with a concise handoff. This action does not compact a direct HTTP session.

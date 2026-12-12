@@ -13,9 +13,11 @@ import {
   resolveStrataConfig,
 } from "./local-strata.mjs";
 import {
+  DEFAULT_AUDIT_MODEL,
+  DEFAULT_AUDIT_REASONING_EFFORT,
+  DEFAULT_AUDIT_RELAY_MODEL,
   DEFAULT_RELAY_MODEL,
   DEFAULT_SUBSCRIPTION_MODEL,
-  enforceAstraRelayOnly,
   parseModelRequest,
 } from "./routing-policy.mjs";
 import { createStderrTailBuffer, spawnSubprocess } from "./subprocess-utils.mjs";
@@ -23,6 +25,7 @@ import { createStderrTailBuffer, spawnSubprocess } from "./subprocess-utils.mjs"
 export const DEFAULT_MODEL = DEFAULT_SUBSCRIPTION_MODEL;
 export const DEFAULT_FALLBACK_MODEL = DEFAULT_RELAY_MODEL;
 export const DEFAULT_REASONING_EFFORT = "high";
+export { DEFAULT_AUDIT_MODEL, DEFAULT_AUDIT_RELAY_MODEL, DEFAULT_AUDIT_REASONING_EFFORT };
 // Backward-compatible aliases
 export const LOCKED_MODEL = DEFAULT_MODEL;
 export const LOCKED_REASONING_EFFORT = DEFAULT_REASONING_EFFORT;
@@ -40,10 +43,9 @@ export const ALLOWED_REASONING_EFFORTS = new Set([
 
 /**
  * Resolve optional model input (or shorthand alias) to a concrete model ID.
- * - Any Astra variant is ALWAYS rewritten to my-codex relay (`my-codex/gpt-6.2-astra`).
  * - Explicit `my-codex/...` or custom `<provider>/...` IDs are preserved unless `targetRoute === "subscription"`
  *   explicitly switches a dual-route `my-codex/...` model to its official subscription counterpart.
- * - Shorthands (`sol`, `terra`, `luna`) resolve to official Plus IDs by default, or `my-codex/...` when
+ * - Shorthands (`sol`, `astra`, `terra`, `luna`) resolve to official Plus IDs by default, or `my-codex/...` when
  *   `targetRoute === "relay"`.
  * @param {string} [model]
  * @param {{ targetRoute?: "subscription" | "relay" }} [opts]
@@ -53,9 +55,6 @@ export function normalizeModel(model, { targetRoute = "auto" } = {}) {
   const spec = parseModelRequest(model);
   if (spec.isLocal || targetRoute === "local") {
     return spec.localModel ?? spec.relayModel ?? "qwen4-35b-a3b-compact";
-  }
-  if (spec.isAstra) {
-    return enforceAstraRelayOnly(spec.relayModel);
   }
   if (spec.explicitChannel === "custom") {
     return spec.relayModel;
@@ -72,11 +71,12 @@ export function normalizeModel(model, { targetRoute = "auto" } = {}) {
 /**
  * Validate and normalize optional reasoning effort level.
  * @param {string} [effort]
+ * @param {string} [fallback]
  * @returns {string}
  */
-export function normalizeReasoningEffort(effort) {
+export function normalizeReasoningEffort(effort, fallback = DEFAULT_REASONING_EFFORT) {
   if (typeof effort !== "string" || !effort.trim()) {
-    return DEFAULT_REASONING_EFFORT;
+    return fallback;
   }
   const normalized = effort.trim().toLowerCase();
   if (!ALLOWED_REASONING_EFFORTS.has(normalized)) {
@@ -446,7 +446,7 @@ export function runCodexExec({
 
   const codexExe = resolveCodexExecutable();
   const resolvedCwd = path.resolve(cwd);
-  const resolvedModel = enforceAstraRelayOnly(normalizeModel(model));
+  const resolvedModel = normalizeModel(model);
   const resolvedEffort = normalizeReasoningEffort(reasoningEffort);
   const validatedImages = validateLocalImages(images, resolvedCwd, { toolName: "codex-runner" });
   const validatedSchema = validateOutputSchema(outputSchema, "codex-runner");
@@ -521,18 +521,11 @@ export function runCodexExec({
 /**
  * Execute a non-interactive code review via `codex exec review`.
  */
-export function runCodexReview({
-  cwd = process.cwd(),
+export function planReview({
   uncommitted = true,
   base,
   commit,
   prompt,
-  model,
-  reasoningEffort,
-  extraConfigOverrides = [],
-  timeoutMs = 300_000,
-  signal,
-  onEvent,
 }) {
   const hasBase = base !== undefined && base !== null && String(base).trim() !== "";
   const hasCommit = commit !== undefined && commit !== null && String(commit).trim() !== "";
@@ -548,25 +541,43 @@ export function runCodexReview({
   };
   const cleanBase = hasBase ? validateGitRefArg(base, "base") : null;
   const cleanCommit = hasCommit ? validateGitRefArg(commit, "commit") : null;
+  const scope = cleanBase ? `changes relative to the merge base with ${JSON.stringify(cleanBase)}`
+    : cleanCommit ? `changes introduced by commit ${JSON.stringify(cleanCommit)}`
+    : uncommitted ? "all staged, unstaged and untracked changes against HEAD" : "the requested repository scope";
+  const target = cleanBase ? ["--base", cleanBase] : cleanCommit ? ["--commit", cleanCommit] : uncommitted ? ["--uncommitted"] : [];
+  const instructions = [
+    `Perform a read-only Git code review of ${scope} in the current working directory.`,
+    "Inspect the actual changes. Report prioritized actionable findings with file and line, evidence, and any unverified areas. Do not edit files.",
+    prompt?.trim(),
+  ].filter(Boolean).join("\n\n");
+  return { target, instructions, focused: Boolean(prompt?.trim()) || !target.length };
+}
 
+export function runCodexReview(options) {
+  const {
+    cwd = process.cwd(),
+    model = DEFAULT_AUDIT_MODEL,
+    reasoningEffort = DEFAULT_AUDIT_REASONING_EFFORT,
+    extraConfigOverrides = [],
+    timeoutMs = 300_000,
+    signal,
+    onEvent,
+  } = options;
+  const plan = planReview(options);
+  if (plan.focused) {
+    return runCodexExec({
+      cwd, model, reasoningEffort, extraConfigOverrides, timeoutMs, signal, onEvent,
+      prompt: plan.instructions, sandbox: "read-only", ephemeral: true,
+    });
+  }
   const codexExe = resolveCodexExecutable();
   const resolvedCwd = path.resolve(cwd);
-  const resolvedModel = enforceAstraRelayOnly(normalizeModel(model));
-  const resolvedEffort = normalizeReasoningEffort(reasoningEffort);
+  const resolvedModel = normalizeModel(model);
+  const resolvedEffort = normalizeReasoningEffort(reasoningEffort, DEFAULT_AUDIT_REASONING_EFFORT);
   const args = buildBaseExecArgs(resolvedModel, resolvedEffort, extraConfigOverrides);
   args.push("--ephemeral", "--skip-git-repo-check", "-C", resolvedCwd, "--json", "review");
-  if (cleanBase) {
-    args.push("--base", cleanBase);
-  } else if (cleanCommit) {
-    args.push("--commit", cleanCommit);
-  } else if (uncommitted) {
-    args.push("--uncommitted");
-  }
-  if (prompt && prompt.trim()) {
-    args.push("-");
-  }
-
-  return spawnCodex(codexExe, args, prompt ?? "", timeoutMs, {
+  args.push(...plan.target);
+  return spawnCodex(codexExe, args, "", timeoutMs, {
     cwd: resolvedCwd,
     model: resolvedModel,
     reasoningEffort: resolvedEffort,
@@ -724,25 +735,27 @@ if (isDirectCli) {
 
   const fn = mode === "review" ? runCodexReview : runCodexExec;
   (async () => {
-    // Direct CLI fallback also honors Plus-first routing, quota fallback, non-Plus relay-only, and Astra relay-only
+    // Direct CLI fallback honors Plus-first routing, quota fallback, non-Plus relay-only, and audit defaults
     const { decideTaskRoute, parseModelRequest, normalizeRoute, resolveRoutingConfig } = await import(
       "./routing-policy.mjs"
     );
     const { readAppServerRateLimits } = await import("./codex-app-client.mjs");
     const route = normalizeRoute(opts.route);
-    const spec = parseModelRequest(opts.model);
+    const requestedModel = opts.model ?? (mode === "review" && route !== "local" ? "astra" : undefined);
+    const spec = parseModelRequest(requestedModel);
     const needsQuota =
-      !spec.isAstra &&
       !spec.isLocal &&
       spec.explicitChannel !== "custom" &&
       route !== "local" &&
       route !== "relay" &&
       !(route === "auto" && spec.explicitChannel === "relay");
     const quota = needsQuota ? await readAppServerRateLimits({ requestTimeoutMs: 12_000 }).catch(() => null) : null;
+    const defaultEffort = mode === "review" ? DEFAULT_AUDIT_REASONING_EFFORT : DEFAULT_REASONING_EFFORT;
+    const resolvedEffort = normalizeReasoningEffort(opts.reasoningEffort, defaultEffort);
     const decision = decideTaskRoute({
-      model: opts.model,
+      model: requestedModel,
       route,
-      reasoningEffort: normalizeReasoningEffort(opts.reasoningEffort),
+      reasoningEffort: resolvedEffort,
       sandbox: mode === "review" ? "read-only" : opts.sandbox,
       kind: mode === "review" ? "review" : "delegate",
       promptChars: typeof opts.prompt === "string" ? opts.prompt.length : 0,
@@ -751,6 +764,7 @@ if (isDirectCli) {
       config: resolveRoutingConfig(),
     });
     opts.model = decision.model;
+    opts.reasoningEffort = resolvedEffort;
     if (decision.channel === "local") {
       const { resolveDataDir } = await import("./state-store.mjs");
       const dataDir = resolveDataDir();

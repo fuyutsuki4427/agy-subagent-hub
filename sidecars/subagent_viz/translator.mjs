@@ -169,6 +169,7 @@ export function createTranslator({
   apiKey = 'magpie',
   shouldPreferPlus = null,
   probeLocalStrata = null,
+  acquireLocalLease = null,
   fetchImpl = fetch,
   requestTimeoutMs = 60000,
   plusCooldownMs = 300000,
@@ -376,6 +377,12 @@ export function createTranslator({
     if (typeof probeLocalStrata === 'function') {
       localHealth = await Promise.resolve(probeLocalStrata()).catch(() => null);
       if (localHealth?.available === true) {
+        const lease = acquireLocalLease?.();
+        if (lease && !lease.acquired) {
+          const busy = new Error('本地槽位正忙，翻译已延后。');
+          busy.code = 'SLOT_BUSY';
+          throw busy;
+        }
         try {
           return await callLocalStrataChat(localHealth, inputs);
         } catch (err) {
@@ -383,6 +390,8 @@ export function createTranslator({
           if (allowCloudFallback) {
             cacheData.stats.fallbackCount += 1;
           }
+        } finally {
+          lease?.release();
         }
       }
     }

@@ -196,7 +196,6 @@ export function spawnSubprocess({ argv, cwd, graceMs = DEFAULT_DISPOSE_GRACE_MS,
         drained = true;
         resolveDoneOnExit();
       }, pipeDrainMs);
-      pipeDrainTimer.unref?.();
 
       outputClosed.then(() => {
         drained = true;
@@ -283,7 +282,6 @@ export function spawnSubprocess({ argv, cwd, graceMs = DEFAULT_DISPOSE_GRACE_MS,
             const confirmed = code === 0 || (code === 128 && exited && !treeKillEverFailed);
             finishTreeKill(confirmed);
           });
-          killer.unref?.();
 
           const safetyMs = Math.max(graceMs || 0, MIN_WINDOWS_TREE_KILL_MS);
           safetyTimer = setTimeout(() => {
@@ -292,7 +290,6 @@ export function spawnSubprocess({ argv, cwd, graceMs = DEFAULT_DISPOSE_GRACE_MS,
             } catch {}
             finishTreeKill(false);
           }, safetyMs);
-          safetyTimer.unref?.();
         } catch {
           finishTreeKill(false);
         }
@@ -339,7 +336,6 @@ async function waitForExitWithin(child, ms) {
   if (!child || child.pid <= 0) return true;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
-  timer.unref?.();
   try {
     return await child.waitForExit(controller.signal);
   } finally {
@@ -387,12 +383,16 @@ export async function disposeCodexChild(
   const boundedGrace = Number.isFinite(disposeGraceMs) && disposeGraceMs > 0 ? disposeGraceMs : DEFAULT_DISPOSE_GRACE_MS;
   const treeGrace = process.platform === "win32" ? Math.max(boundedGrace, MIN_WINDOWS_TREE_KILL_MS) : boundedGrace;
   await waitForExitWithin(child, treeGrace + 500);
-  await Promise.race([
-    donePromise,
-    new Promise((resolve) => {
-      const t = setTimeout(resolve, 1000);
-      t.unref?.();
-    }),
-  ]);
+  let drainTimer;
+  try {
+    await Promise.race([
+      donePromise,
+      new Promise((resolve) => {
+        drainTimer = setTimeout(resolve, 1000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(drainTimer);
+  }
   return { terminated: true, outcome };
 }

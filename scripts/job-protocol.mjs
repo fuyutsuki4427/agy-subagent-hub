@@ -1,0 +1,220 @@
+import { Buffer } from "node:buffer";
+
+export const MAX_RESPONSE_BYTES = 512 * 1024;
+
+function size(value) {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+export function pagedResult(jobId, result, offset = 0) {
+  const output = result?.content?.[0]?.text ?? "";
+  if (!Number.isSafeInteger(offset) || offset < 0 || offset > output.length ||
+      (offset > 0 && /[\uDC00-\uDFFF]/.test(output.charAt(offset)))) {
+    throw new Error("resultOffset must be a valid character boundary in the result");
+  }
+  let end = Math.min(output.length, offset + 48_000);
+  if (end < output.length && /[\uD800-\uDBFF]/.test(output.charAt(end - 1))) end--;
+  const page = {
+    jobId,
+    paged: true,
+    offset,
+    totalChars: output.length,
+    nextOffset: end < output.length ? end : null,
+    output: output.slice(offset, end),
+  };
+  return { isError: Boolean(result.isError), content: [{ type: "text", text: JSON.stringify(page) }] };
+}
+
+export function singleResult(jobId, result, markPaged) {
+  if (size(result) <= MAX_RESPONSE_BYTES) return result;
+  markPaged(jobId);
+  return pagedResult(jobId, result);
+}
+
+export function batchResult(payload, markPaged) {
+  const build = () => ({
+    isError: Boolean(payload.hasErrors),
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  });
+  let response = build();
+  if (size(response) <= MAX_RESPONSE_BYTES) return response;
+  const entries = payload.tasks ?? payload.results;
+  for (const entry of entries.filter((item) => item.output && !item.unavailable).sort((left, right) => size(right.output) - size(left.output))) {
+    markPaged(entry.jobId);
+    entry.outputChars = entry.output.length;
+    entry.paged = true;
+    entry.readWith = { jobId: entry.jobId, resultOffset: 0 };
+    delete entry.output;
+    response = build();
+    if (size(response) <= MAX_RESPONSE_BYTES) return response;
+  }
+  for (const pending of payload.runningJobs ?? []) delete pending.telemetry;
+  for (const entry of entries) delete entry.diffStat;
+  response = build();
+  if (size(response) > MAX_RESPONSE_BYTES) {
+    for (const entry of [...entries, ...(payload.runningJobs ?? [])]) {
+      delete entry.worktreePath;
+      delete entry.model;
+    }
+    payload.metadataOmitted = true;
+  }
+  response = build();
+  if (size(response) > MAX_RESPONSE_BYTES) {
+    for (const entry of [...entries, ...(payload.runningJobs ?? [])]) {
+      for (const key of Object.keys(entry)) {
+        if (!["jobId", "id", "status", "ok", "isError", "paged", "readWith", "outputChars", "unavailable"].includes(key)) delete entry[key];
+      }
+    }
+    delete payload.waitCommand;
+    delete payload.waitArgs;
+  }
+  return build();
+}
+
+export function acquireSession(store, registry, { sessionKey, threadId }, recheck) {
+  const leases = [];
+  let local;
+  const release = () => {
+    local?.release();
+    while (leases.length) leases.pop().release();
+  };
+  const acquire = (key) => {
+    const lease = store.tryAcquireSessionLock(key, { jobId: "session-turn" });
+    if (!lease.acquired) throw new Error(`Session ${key} already has an active run`);
+    leases.push(lease);
+  };
+  try {
+    if (sessionKey) acquire(`key:${sessionKey}`);
+    if (threadId) acquire(`thread:${threadId}`);
+    recheck?.();
+    local = registry.lock({ sessionKey, threadId });
+    const threads = new Set(threadId ? [threadId] : []);
+    return {
+      bindThread(knownId) {
+        if (knownId && !threads.has(knownId)) {
+          acquire(`thread:${knownId}`);
+          threads.add(knownId);
+        }
+        local.bindThread(knownId);
+      },
+      release,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
+}
+
+export function initializeJob(jobs, fields) {
+  const current = jobs.get(fields.id);
+  if (!current) return fields;
+  if (!current.placeholder || current.settled) throw new Error(`Job ${fields.id} cannot be launched twice`);
+  const startedAt = fields.startedAt;
+  return Object.assign(current, fields, {
+    placeholder: false,
+    queuedAt: new Date(current.startedAt).toISOString(),
+    startedAt,
+    progressListeners: current.progressListeners,
+    settlementListeners: current.settlementListeners,
+  });
+}
+
+export function selectSnapshotSources(sources) {
+  const inherited = new Set(sources.flatMap((source) => source.snapshotSources ?? []));
+  return sources.filter((source) => !inherited.has(source.jobId));
+}
+
+/**
+ * Plan topological snapshot composition steps for `sources`.
+ * When multiple direct sources share any common ancestor in `snapshotSources` (diamond DAG),
+ * expand shared ancestors in topological order so each node's incremental delta (`seedTree -> final`)
+ * is applied exactly once instead of re-applying inherited changes and colliding.
+ */
+export function planSnapshotComposition(sources, resolveSource = null) {
+  const deduped = [];
+  const seenDirect = new Set();
+  for (const source of Array.isArray(sources) ? sources : []) {
+    if (!source?.jobId || seenDirect.has(source.jobId)) continue;
+    seenDirect.add(source.jobId);
+    deduped.push(source);
+  }
+  if (deduped.length <= 1) {
+    return {
+      sources: deduped,
+      steps: deduped.map((source) => ({ source, incremental: false })),
+    };
+  }
+
+  // Detect whether any two direct sources share a common ancestor in snapshotSources
+  const seenAncestors = new Set();
+  let hasSharedAncestor = false;
+  for (const source of deduped) {
+    const ancestors = new Set(Array.isArray(source.snapshotSources) ? source.snapshotSources : []);
+    for (const id of ancestors) {
+      if (seenAncestors.has(id)) {
+        hasSharedAncestor = true;
+        break;
+      }
+      seenAncestors.add(id);
+    }
+    if (hasSharedAncestor) break;
+  }
+
+  if (!hasSharedAncestor) {
+    return {
+      sources: deduped,
+      steps: deduped.map((source) => ({ source, incremental: false })),
+    };
+  }
+
+  if (typeof resolveSource !== "function") {
+    throw new Error("Diamond snapshot composition requires a source resolver for shared ancestors.");
+  }
+
+  const ordered = [];
+  const visited = new Set();
+  const visiting = new Set();
+  const byId = new Map(deduped.map((s) => [s.jobId, s]));
+
+  const visit = (jobId) => {
+    if (visited.has(jobId)) return;
+    if (visiting.has(jobId)) {
+      throw new Error(`Snapshot ancestor cycle detected involving job ${jobId}`);
+    }
+    const rec = byId.get(jobId) ?? resolveSource(jobId);
+    if (!rec || !rec.worktreePath) {
+      throw new Error(`Shared upstream snapshot ancestor ${jobId} is missing or has no live detached worktree.`);
+    }
+    visiting.add(jobId);
+    for (const parentId of Array.isArray(rec.snapshotSources) ? rec.snapshotSources : []) {
+      visit(parentId);
+    }
+    visiting.delete(jobId);
+    visited.add(jobId);
+    ordered.push(rec);
+  };
+
+  for (const source of deduped) {
+    visit(source.jobId);
+  }
+
+  return {
+    sources: ordered,
+    steps: ordered.map((source) => {
+      const hasParents = Array.isArray(source.snapshotSources) && source.snapshotSources.length > 0;
+      if (hasParents && !source.seedTree) {
+        throw new Error(`Upstream snapshot ${source.jobId} is missing its seedTree baseline for diamond composition.`);
+      }
+      return { source, incremental: hasParents };
+    }),
+  };
+}
+
+export function waitBudgetSec(jobs) {
+  const total = jobs.reduce((seconds, job) => {
+    const remaining = job?.deadlineAt ? (job.deadlineAt - Date.now()) / 1000 : 900;
+    return seconds + Math.max(1, remaining);
+  }, 0);
+  return Math.min(2_147_483, Math.ceil(total) + 30);
+}
