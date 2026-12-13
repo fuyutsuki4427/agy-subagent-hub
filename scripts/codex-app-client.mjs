@@ -632,6 +632,13 @@ function spawnAppServerWorker({
   };
 }
 
+function resolveTurnDeadline(deadlineAt, timeoutMs, startedAt, fallbackMs) {
+  // A job deadline already includes setup and earlier attempts. Only standalone
+  // calls without a budget need the client's default timeout.
+  if (!Number.isFinite(deadlineAt) && timeoutMs === undefined) return startedAt + fallbackMs;
+  return resolveCodexDeadline(deadlineAt, timeoutMs, startedAt);
+}
+
 function assertCodexCallActive(signal, deadlineAt) {
   if (signal?.aborted) {
     throw signal.reason instanceof Error ? signal.reason : new Error("codex-subagent: run cancelled");
@@ -655,7 +662,7 @@ export async function startAppServerTurn({
   reasoningEffort,
   ephemeral = true,
   resumeThreadId,
-  timeoutMs = 600_000,
+  timeoutMs,
   deadlineAt,
   idleTimeoutMs,
   signal,
@@ -672,7 +679,7 @@ export async function startAppServerTurn({
   requestTimeoutMs,
 }) {
   const startedAt = Date.now();
-  const deadline = resolveCodexDeadline(deadlineAt, timeoutMs, startedAt);
+  const deadline = resolveTurnDeadline(deadlineAt, timeoutMs, startedAt, 600_000);
   if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
     throw new Error("subagent-hub: prompt is required");
   }
@@ -907,7 +914,7 @@ export async function startAppServerTurn({
       await worker.disposeProcess().catch(() => {});
       const durationMs = Date.now() - startedAt;
       const errMsg = timedOut
-        ? `${error.message || `Codex timed out after ${timeoutMs}ms`} (captured ${actionCount} completed actions before termination).`
+        ? `${error.message || "Codex timed out"} (captured ${actionCount} completed actions before termination).`
         : aborted
           ? "Codex run was cancelled."
           : error instanceof Error
@@ -990,7 +997,7 @@ export async function startCompactTurn({
   sandbox = "read-only",
   model,
   reasoningEffort,
-  timeoutMs = 300_000,
+  timeoutMs,
   deadlineAt,
   idleTimeoutMs,
   signal,
@@ -1003,7 +1010,7 @@ export async function startCompactTurn({
   requestTimeoutMs,
 }) {
   const startedAt = Date.now();
-  const deadline = resolveCodexDeadline(deadlineAt, timeoutMs, startedAt);
+  const deadline = resolveTurnDeadline(deadlineAt, timeoutMs, startedAt, 300_000);
   const canonicalCwd = assertUsableCwd(cwd, "cwd");
   const resolvedModel = normalizeModel(model);
   const resolvedEffort = normalizeReasoningEffort(reasoningEffort);

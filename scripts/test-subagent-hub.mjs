@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { mock } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCodexVizCollector, extractParentFollowups } from "../sidecars/subagent_viz/data-collector.mjs";
 import { buildTranslationBatches, createTranslator, hashText } from "../sidecars/subagent_viz/translator.mjs";
@@ -11,6 +12,8 @@ import {
   buildMergedTelemetry,
   createSessionRegistry,
   createWarmPool,
+  startAppServerTurn,
+  startCompactTurn,
   validateSessionKey,
 } from "./codex-app-client.mjs";
 import {
@@ -1546,6 +1549,38 @@ if (process.argv.includes("--mock-app-server")) {
     await child.done;
     assert.ok(Date.now() - t0 < 5000, "Process tree teardown should not hang on grandchild handles");
   });
+
+  for (const [start, fallback] of [[startAppServerTurn, 600_000], [startCompactTurn, 300_000]]) {
+    await test(`${start.name} respects the job deadline and explicit limits`, async () => {
+      // Observe the actual hard timer without waiting minutes for it to fire.
+      for (const [budget, timeoutMs, expected] of [
+        [900_000, undefined, 900_000],
+        [1_800_000, 750_000, 750_000],
+        [120_000, 750_000, 120_000],
+        [undefined, undefined, fallback],
+      ]) {
+        const timer = mock.method(globalThis, "setTimeout");
+        const now = Date.now();
+        try {
+          const handle = await start({
+            prompt: "deadline check",
+            threadId: "11111111-1111-4000-8000-000000000001",
+            customArgv: [process.execPath, __filename, "--mock-app-server"],
+            deadlineAt: budget === undefined ? undefined : now + budget,
+            timeoutMs,
+          });
+          const result = await handle.result;
+          assert.ok(result.ok, result.errors?.join(" "));
+          const longest = Math.max(...timer.mock.calls.map(call => call.arguments[1]));
+          const elapsed = Date.now() - now;
+          assert.ok(longest >= expected - elapsed && longest <= expected,
+            `expected ${expected}ms less setup time, got ${longest}ms`);
+        } finally {
+          timer.mock.restore();
+        }
+      }
+    });
+  }
 
   await test("Warm pool & session registry lifecycle", async () => {
     const reg = createSessionRegistry();
