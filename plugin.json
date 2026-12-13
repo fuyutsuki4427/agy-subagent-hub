@@ -1,7 +1,7 @@
 {
   "name": "subagent-hub",
   "displayName": "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
-  "version": "4.1.1",
+  "version": "4.2.0",
   "logo": "assets/logo.svg",
   "description": "Gemini plans and owns frontend work. Delegate backend execution, tests, reviews and approved maintenance to Hub. Includes Plus-first routing, local Strata and isolated Git workflows.",
   "suggestedPrompts": [

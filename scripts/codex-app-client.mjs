@@ -673,6 +673,7 @@ export async function startAppServerTurn({
   customArgv,
   extraConfigOverrides = [],
   access = null,
+  cacheEnv,
   providerChannel = null,
   eofGraceMs = DEFAULT_EOF_GRACE_MS,
   disposeGraceMs = DEFAULT_DISPOSE_GRACE_MS,
@@ -741,6 +742,7 @@ export async function startAppServerTurn({
     assertCodexCallActive(signal, deadline);
     worker = spawnAppServerWorker({
       cwd: canonicalCwd,
+      env: cacheEnv,
       argv,
       spawnFn,
       onDiagnostic,

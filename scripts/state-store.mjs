@@ -245,6 +245,10 @@ function sanitizePersistedJob(raw) {
     timings: raw.timings ?? null,
     phase: typeof raw.phase === "string" ? raw.phase : null,
     strictVerification: raw.strictVerification === true,
+    verificationMode: typeof raw.verificationMode === "string" ? raw.verificationMode : undefined,
+    attempts: Array.isArray(raw.attempts) ? raw.attempts.slice(0, 3)
+      .filter(a => a && typeof a.model === "string" && typeof a.route === "string")
+      .map(({ start, end, model, route, status, tokens }) => ({ start, end, model, route, status, tokens })) : undefined,
     outputSnapshot: typeof raw.outputSnapshot === "string" ? raw.outputSnapshot : null,
     snapshotSources: Array.isArray(raw.snapshotSources) ? raw.snapshotSources.slice(0, 12) : [],
     seedTree: typeof raw.seedTree === "string" ? raw.seedTree : null,

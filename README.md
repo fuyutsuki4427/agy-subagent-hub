@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.1.1)
+# AGY Subagent Hub (`subagent-hub` v4.2.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,35 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、全部前端工作和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.2.0 委派预算与验证
+
+`subagent_delegate` 的 run 操作和 `subagent_batch` 中的 delegate 步骤支持以下选项。按功能边界分工，参考 [Skill 中的工作量与时间预算表](skills/subagent-hub/references/dispatch.md#budgets-and-verification)。
+
+| 参数 | 用法 |
+|---|---|
+| `verificationMode` | 默认 `auto`。选 `static` 只检查源码和差异，选 `deferred` 将验证交给 Gemini，选 `targeted` 指定验证命令。 |
+| `verificationCommands` | 仅用于 targeted，传入 1～8 条单行命令，每条最多 1024 个字符。 |
+| `isolateCaches` | 工作区写入任务按需选择工具，默认关闭。每个任务使用独立的临时目录，任务结束尝试清理。 |
+| `budgetReminders` | 预算至少 300 秒时默认开启，可显式开关。剩余 30%、15%、5% 时尝试通过 steer 提醒优先完成核心修改、停止额外排障、汇总交付。 |
+
+例如，Go 后端只运行指定测试时，可在委派参数中加入以下字段。
+
+```json
+{
+  "sandbox": "workspace-write",
+  "verificationMode": "targeted",
+  "verificationCommands": ["go test ./..."],
+  "isolateCaches": ["go"],
+  "timeoutSec": 900
+}
+```
+
+验证模式通过提示词引导模型，无法阻止任意命令执行。严格验证仍要求成功的测试证据，只兼容 auto 和 targeted。TDD 预设只兼容 auto。静态检查或延后验证后，由 Gemini 在验收前补齐测试。提醒可能延迟或失败，不延长截止时间。
+
+缓存选项分别设置 go（GOCACHE、GOTMPDIR）、gradle（GRADLE_USER_HOME）、cargo（CARGO_TARGET_DIR）、python（PYTHONPYCACHEPREFIX）、npm（npm_config_cache）。插件仅为所选工具增加任务临时目录的写权限，不开启网络。启用时跳过热进程复用。缓存隔离不覆盖所有构建产物，例如 Gradle 项目目录的 .gradle。冷缓存可能需要重新下载依赖，进程异常退出可能留下临时文件。
+
+调用 `subagent_sessions({"throughputOnly":true})` 查看当前会话保留的委派记录。按模型、路由、执行状态和峰值并发分组，速率为输出 token 总数除以样本耗时之和，包含启动和工具执行时间。新记录按尝试分别统计，旧记录按整个任务估算。并发只计算可见记录的时间重叠，包含其他模型。缺少正数用量的已结束样本单独计数。小样本无法证明限流。
 
 ## 4.1.1 超时修复
 
@@ -44,7 +73,7 @@ Gemini 制定方案后选择 `taskType`，无需重复填写模型和思考强�
 | 代码依赖与文本交接分开 | `context` 传文本，`snapshot` 合成代码，`review` 审查指定的上游工作树。任务完成不代表通过验收。 |
 | 等待与结果认领分开 | `waitCommand` 不领取结果。超大结果按 `nextOffset` 续读；已经领取的普通结果不能重复领取。 |
 | 调度台翻译固定使用中转站 Luna | 自动翻译默认关闭，按项目确认开启。当前会话没有匹配项时不会自动显示全部历史。 |
-| 运行环境 | 对照下方 Node 版本要求。升级时需一并更新 `scripts/job-protocol.mjs` 和 `scripts/version.mjs`，不能只覆盖主服务脚本。 |
+| 运行环境 | 对照下方 Node 版本要求。升级时同步整个 scripts 目录，包括委派策略和吞吐统计模块。 |
 
 ---
 
@@ -79,6 +108,8 @@ agy-subagent-hub/
 │   └── logo.svg
 ├── scripts/
 │   ├── execution-policy.mjs           # 项目授权、中转预算与主机升级
+│   ├── delegate-policy.mjs            # 验证指引、临时缓存与时间提醒
+│   ├── throughput.mjs                 # 委派吞吐与并发统计
 │   ├── subagent-mcp-server.mjs        # 主 MCP Server（13 个常规工具 + 4 个 App 专用工具）
 │   ├── job-protocol.mjs               # 会话租约、任务句柄、快照来源、等待预算及分页
 │   ├── version.mjs                    # 统一读取 plugin.json 版本
@@ -281,7 +312,7 @@ node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
-4.0.0 在 Windows / Node.js 24.14.1 下通过 Hub 50 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **91 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证；不等于反重力宿主、真实云端推理、账单或本地显存释放已经过验收。后续用例数以测试输出为准。
+4.2.0 在 Windows / Node.js 24.14.1 下通过 Hub 58 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **99 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
 
 ---
 

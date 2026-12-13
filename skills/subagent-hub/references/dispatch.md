@@ -50,7 +50,26 @@
    - After independent verification use `subagent_worktree_integrate({ jobId, mode: "check" })` → `mode: "apply", cleanupAfter: false`.
 4. **Step 4 — Plain-Language Acceptance Reflow (Gemini Only)**: Verify `[Route: ...]`, `[GitDiffStat]`, `[ScopeViolation]`, `[VerificationSignal]`, and `[Tokens: ...]`, then report concisely to the user.
 
-## Primary MCP Tools (`subagent-hub` v4.1.1)
+## Budgets and verification
+
+Apply these options to `subagent_delegate` runs or individual delegate steps in `subagent_batch`. Group related changes and tests by feature. Split at independent boundaries when that reduces review and context cost. File counts alone are a poor estimate.
+
+| Expected output tokens | Starting timeoutSec |
+|---|---|
+| Up to 5k | 300 |
+| 5–12k | 600 |
+| 12–20k | 900 |
+| 20–30k | 1200–1800 |
+| Over 30k | Consider separate deliverables |
+
+These are estimates. Allow for setup, reasoning, tools, tests and retries. Use `subagent_sessions({throughputOnly:true})` to calibrate against retained visible delegates. Compare like models, routes and outcomes. Peak overlap includes other models and tool time. Tiny samples and overlapping tasks cannot prove throttling. Never automatically reduce concurrency on this signal.
+
+- `verificationMode` guides the worker by prompt. `auto` keeps ordinary checks. `targeted` requires `verificationCommands` with 1–8 exact single-line commands. Include a real test for `strictVerification`. Use `auto` for `tdd-hardening`.
+- For Android with inaccessible shared caches, select `static` for source/diff inspection or `deferred` to write code and tests only. Omit strict verification in both modes. Do not request compiler workarounds. Gemini runs the outstanding checks independently before acceptance. The prompt cannot enforce a command allowlist.
+- For trusted workspace writers choose only needed temporary caches, e.g. `isolateCaches:["go"]`. Options are go, gradle, cargo, python and npm. Each job gets a fresh writable temp directory and a cold worker. Never store deliverables there. Gradle user home isolation can require downloads. For Gradle project caches use an explicit external project-cache-dir under that temporary home if appropriate. Respect network policy.
+- At 30%, 15% and 5% remaining, Hub attempts to steer the worker toward completion. Enabled by default for budgets of 300s or more. Set `budgetReminders:false` to disable. Steering can fail or arrive late. The deadline and verification gates still apply.
+
+## Primary MCP Tools (`subagent-hub` v4.2.0)
 
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.
 - `subagent_delegate`: sandboxed task with `worktreePolicy`, `strictVerification`, path guards, `contractFiles`, `upstreamJobIds`, `preset`, `route`, `reasoningEffort`, `images` (cloud only), `outputSchema`, `timeoutSec` and `idleTimeoutSec`. For a persistent `sessionKey`, `action` can be `run`, `compact`, `fork` (requires `targetSessionKey`) or `close`. A busy key must not be used concurrently.

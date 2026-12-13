@@ -1,5 +1,7 @@
 import { loadPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { randomUUID } from "node:crypto";
+import { delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
+import { summarizeThroughput } from "./throughput.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -217,6 +219,7 @@ const TOOLS = [
             "For workspace writes, true requires a detached Git checkout at HEAD. Failure never falls back to a direct write.",
         },
         worktreePolicy: { type: "string", enum: ["required", "preferred", "off"], description: "Only preferred permits an explicit direct-write fallback when no Git HEAD exists." },
+        ...delegateOptions,
         strictVerification: { type: "boolean", description: "Require successful test evidence, including a red-to-green pair for tdd-hardening, before integration." },
         protectUi: {
           type: "boolean",
@@ -497,6 +500,7 @@ const TOOLS = [
               sandbox: { type: "string", enum: ["read-only", "workspace-write"], default: "read-only" },
               worktree: { type: "boolean" },
               worktreePolicy: { type: "string", enum: ["required", "preferred", "off"] },
+              ...delegateOptions,
               strictVerification: { type: "boolean" },
               dependencyMode: { type: "string", enum: ["context", "snapshot", "review"] },
               protectUi: { type: "boolean", default: true },
@@ -561,6 +565,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        throughputOnly: { type: "boolean", description: "Group delegate output tokens/s by model, route, status and peak concurrency." },
         allConversations: {
           type: "boolean",
           default: false,
@@ -1293,7 +1298,7 @@ function createServer() {
       return data;
     }
     const bounded = { ...data, omittedRows: {} };
-    for (const key of ["recentJobs", "sessions", "directSessions", "models", "activeJobs"]) {
+    for (const key of ["groups", "recentJobs", "sessions", "directSessions", "models", "activeJobs"]) {
       if (!Array.isArray(data[key])) continue;
       while (bounded[key].length && Buffer.byteLength(JSON.stringify(bounded)) > MAX_STRUCTURED_BYTES) {
         bounded[key] = bounded[key].slice(0, Math.floor(bounded[key].length / 2));
@@ -1670,6 +1675,8 @@ function createServer() {
     timings: job.timings ?? null,
     phase: job.phase,
     strictVerification: job.strictVerification,
+    verificationMode: job.verificationMode,
+    attempts: job.attempts,
     outputSnapshot: job.outputSnapshot,
     snapshotSources: job.snapshotSources,
     seedTree: job.seedTree ?? null,
@@ -2301,6 +2308,7 @@ function createServer() {
 
   const handleDelegate = async (args, requestSignal, reportProgress, conversationId, internalOpts = {}) => {
     const action = args.action ?? "run";
+    validateDelegateOptions(args, action === "run");
     if (action !== "run" && (args.networkAccess || args.extraWriteRoots?.length || args.autoEscalate))
       throw Error("Extended execution requires action=run");
     if (!["run", "compact", "fork", "close"].includes(action)) {
@@ -2380,7 +2388,7 @@ function createServer() {
         }
       };
       return await executeDelegate(args, {
-        action, requestedCwd, sessionKey, explicitThreadId, sandbox, waitMs, deadlineAt, idleTimeoutMs,
+        action, requestedCwd, sessionKey, explicitThreadId, sandbox, waitMs, deadlineAt, rawTimeoutSec, idleTimeoutMs,
         explicitModelPassed, requestedRoute, reasoningEffort, useWorktree, existing, retainWorktree, recheckSession,
         requestSignal, reportProgress, conversationId, worktreeLocked: Boolean(worktreeLock), internalOpts,
       });
@@ -2390,7 +2398,7 @@ function createServer() {
   };
 
   const executeDelegate = async (args, {
-    action, requestedCwd, sessionKey, explicitThreadId, sandbox, waitMs, deadlineAt, idleTimeoutMs,
+    action, requestedCwd, sessionKey, explicitThreadId, sandbox, waitMs, deadlineAt, rawTimeoutSec, idleTimeoutMs,
     explicitModelPassed, requestedRoute, reasoningEffort, useWorktree, existing, retainWorktree, recheckSession,
     requestSignal, reportProgress, conversationId, worktreeLocked, internalOpts = {},
   }) => {
@@ -2846,6 +2854,8 @@ function createServer() {
         prompt: args.prompt,
       });
       created.strictVerification = args.strictVerification === true;
+      created.verificationMode = args.verificationMode ?? "auto";
+      created.attempts = [];
       return created;
     };
     let job;
@@ -2879,6 +2889,7 @@ function createServer() {
       let createdFreshWorktree = false;
       let activeRouting = committedRouting;
       let localSlotLease = null;
+      let cache;
       try {
         appendTrace(
           job,
@@ -3019,9 +3030,14 @@ function createServer() {
         if (access) appendTrace(job, "permissions", JSON.stringify(access));
         const escalate = args.autoEscalate && !persist && !access && !outputSchema &&
           Boolean(nextSolAttempt(activeRouting.channel, activeRouting.model, finalReasoningEffort));
-        const instructions = escalate
+        const instructions = escalate && job.verificationMode === "auto"
           ? args.prompt + "\nFollow Gemini's detailed plan. Test and fix routine failures within scope. If a technical blocker remains before any change, reply with [TECHNICAL_BLOCKER] followed by evidence. For a failing test caused by a code defect, start the final reply with [TEST_REPAIR] and test evidence. Never use either marker for permissions, policy, quota, networking or missing dependencies."
-          : args.prompt;
+          : args.prompt + (escalate ? "\nIf technically blocked before any change, reply with [TECHNICAL_BLOCKER] and evidence. Never use this marker for permissions, policy, quota, networking or missing dependencies." : "");
+        cache = createBuildCache(args.isolateCaches, [scopeRepoRoot, job.originRepoRoot, runCwd, requestedCwd]);
+        if (cache) {
+          if (targetThreadId) await warmPool.evict(targetThreadId);
+          appendTrace(job, "cache", "Isolated " + Object.keys(cache.env).join(", "));
+        }
         const effectivePrompt = composeGuardedPrompt(instructions, {
           contractEntries,
           scopePolicy: effectiveScopePolicy,
@@ -3033,6 +3049,7 @@ function createServer() {
         job.controller.signal.throwIfAborted();
         remainingTimeMs(deadlineAt);
         let spent = 0;
+        const sent = new Set();
         const attempt = async (prompt, effort, resume = targetThreadId) => {
           const relay = activeRouting.channel === "relay";
           job.controller.signal.throwIfAborted();
@@ -3040,46 +3057,69 @@ function createServer() {
           executionAccess(policy, requestedCwd, args, activeRouting.channel);
           if (existing?.originRepoRoot) executionAccess(policy, existing.originRepoRoot, {}, activeRouting.channel);
           const reservation = relay ? reserveRelay(policy, dataDir, activeRouting.model, spent) : null;
-          const handle = await startAppServerTurn({
-            access,
-            prompt,
-            images,
-            outputSchema,
-            cwd: runCwd,
-            sandbox,
-            model: activeRouting.model,
-            reasoningEffort: effort,
-            ephemeral: !persist,
-            resumeThreadId: resume,
-            deadlineAt,
-            idleTimeoutMs,
-            signal: job.controller.signal,
-            warmPool,
-            onThreadKnown: (knownId) => {
-              job.threadId = knownId;
-              lock?.bindThread(knownId);
-            },
-            onDiagnostic: (evt) => {
-              recordTelemetry(job, evt);
-              if (reservation && evt.type === "tokenUsage" &&
-                  estimateMagpieCostUsd(activeRouting.model, evt.usage) >= reservation.limit) {
-                job.controller.abort(new Error("Relay task budget reached"));
-              }
-            },
-            customArgv: providerOverrides.length && config.customArgv ? localAppServerArgv(providerOverrides) : config.customArgv,
-            extraConfigOverrides: providerOverrides,
-            providerChannel: activeRouting.channel,
-            eofGraceMs: config.eofGraceMs,
-            disposeGraceMs: config.disposeGraceMs,
-            requestTimeoutMs: config.requestTimeoutMs,
-          });
-          job.activeHandle = handle;
-          const result = await handle.result;
-          if (reservation) {
-            spent += reservation.finish(result.usage);
-            if (job.controller.signal.aborted) job.controller.signal.throwIfAborted();
+          const sample = { start: Date.now(), model: activeRouting.model, route: activeRouting.channel, status: "running" };
+          job.attempts.push(sample);
+          persistJobState(job);
+          let stopReminders;
+          try {
+            const handle = await startAppServerTurn({
+              access: cache ? { networkAccess: access?.networkAccess ?? false, roots: [...(access?.roots ?? []), cache.root] } : access,
+              cacheEnv: cache?.env,
+              prompt: prompt + verificationInstructions(args) +
+                (cache ? "\nUse the supplied cache environment (" + Object.keys(cache.env).join(", ") + "). Do not create substitute caches in the project." : ""),
+              images,
+              outputSchema,
+              cwd: runCwd,
+              sandbox,
+              model: activeRouting.model,
+              reasoningEffort: effort,
+              ephemeral: !persist,
+              resumeThreadId: resume,
+              deadlineAt,
+              idleTimeoutMs,
+              signal: job.controller.signal,
+              warmPool: cache ? undefined : warmPool,
+              onThreadKnown: (knownId) => {
+                job.threadId = knownId;
+                lock?.bindThread(knownId);
+              },
+              onDiagnostic: (evt) => {
+                recordTelemetry(job, evt);
+                if (reservation && evt.type === "tokenUsage" &&
+                    estimateMagpieCostUsd(activeRouting.model, evt.usage) >= reservation.limit) {
+                  job.controller.abort(new Error("Relay task budget reached"));
+                }
+              },
+              customArgv: providerOverrides.length && config.customArgv ? localAppServerArgv(providerOverrides) : config.customArgv,
+              extraConfigOverrides: providerOverrides,
+              providerChannel: activeRouting.channel,
+              eofGraceMs: config.eofGraceMs,
+              disposeGraceMs: config.disposeGraceMs,
+              requestTimeoutMs: config.requestTimeoutMs,
+            });
+            job.activeHandle = handle;
+            if (args.budgetReminders ?? (rawTimeoutSec >= 300)) {
+              stopReminders = scheduleReminders({
+                deadlineAt, budgetMs: rawTimeoutSec * 1000, signal: job.controller.signal, sent,
+                steer: text => handle.steer(text, [], { signal: job.controller.signal }),
+                log: message => appendTrace(job, "budget", message),
+              });
+            }
+            const result = await handle.result;
+            Object.assign(sample, { status: jobStatus(result), model: result.model, tokens: result.usage?.output_tokens });
+            if (reservation) {
+              spent += reservation.finish(result.usage);
+              if (job.controller.signal.aborted) job.controller.signal.throwIfAborted();
+            }
+            return result;
+          } catch (error) {
+            sample.status = jobErrorStatus(error, job.controller.signal);
+            throw error;
+          } finally {
+            stopReminders?.();
+            sample.end = Date.now();
+            job.activeHandle = null;
           }
-          return result;
         };
         let res = await attempt(effectivePrompt, finalReasoningEffort);
 
@@ -3410,6 +3450,7 @@ function createServer() {
         if (lockedWriteRepoKey) activeWriteRepos.delete(lockedWriteRepoKey);
         repoWriteLockHandle?.release();
         lock?.release();
+        if (cache) await cache.cleanup().catch(err => console.error("Hub temporary cache cleanup failed:", err.message));
       }
     };
 
@@ -3862,6 +3903,7 @@ function createServer() {
         traceCount: rec.trace.length,
         changedFilesCount: rec.changedFiles?.length ?? 0,
         preset: rec.preset ?? "default",
+        verificationMode: rec.verificationMode,
         estimatedCostUsd: rec.estimatedCostUsd ?? null,
         scopeViolationsCount: rec.scopeViolationsTotal ?? rec.scopeViolations?.length ?? 0,
         ...(includeDiff ? { changedFiles: rec.changedFiles ?? [], diffStat: rec.diffStat ?? "" } : {}),
@@ -3891,6 +3933,10 @@ function createServer() {
   };
 
   const handleSessions = (args, conversationId) => {
+    if (args.throughputOnly) {
+      const records = stateStore.loadJobs().filter(rec => args.allConversations || isConversationVisible(rec, conversationId));
+      return { content: [{ type: "text", text: JSON.stringify(boundStructuredContent(summarizeThroughput(records))) }] };
+    }
     const payload = boundStructuredContent(buildTelemetryPayload({
       conversationId,
       includeAll: args?.allConversations === true,
@@ -5227,6 +5273,7 @@ function createServer() {
         throw new Error(`subagent_batch: duplicate task id "${stepId}"`);
       }
       const kind = t.kind ?? "delegate";
+      validateDelegateOptions(t, kind === "delegate");
       if (!["delegate", "direct", "review"].includes(kind)) {
         throw new Error(`subagent_batch: task "${stepId}" has unsupported kind "${String(kind)}"`);
       }
@@ -5577,6 +5624,10 @@ function createServer() {
                 worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
                 strictVerification: node.task.strictVerification,
+                verificationMode: node.task.verificationMode,
+                verificationCommands: node.task.verificationCommands,
+                isolateCaches: node.task.isolateCaches,
+                budgetReminders: node.task.budgetReminders,
                 ...(node.task.protectUi !== undefined ? { protectUi: node.task.protectUi } : {}),
                 ...(node.task.allowedPaths !== undefined ? { allowedPaths: node.task.allowedPaths } : {}),
                 ...(node.task.forbiddenPaths !== undefined ? { forbiddenPaths: node.task.forbiddenPaths } : {}),

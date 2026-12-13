@@ -5,6 +5,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { mock } from "node:test";
+import { createBuildCache, scheduleReminders, verificationInstructions } from "./delegate-policy.mjs";
+import { summarizeThroughput } from "./throughput.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCodexVizCollector, extractParentFollowups } from "../sidecars/subagent_viz/data-collector.mjs";
 import { buildTranslationBatches, createTranslator, hashText } from "../sidecars/subagent_viz/translator.mjs";
@@ -508,6 +510,10 @@ if (process.argv.includes("--mock-app-server")) {
               ? fs.readFileSync(path.join(t.cwd, "diamond-join.txt"), "utf8")
               : null,
           echo: textInput,
+          ...(textInput.includes("[CACHE_CHECK]") ? {
+            goCache: process.env.GOCACHE, goTmp: process.env.GOTMPDIR,
+            cacheExists: fs.existsSync(process.env.GOCACHE) && fs.existsSync(process.env.GOTMPDIR),
+          } : {}),
           steered: steeredText,
           images: imageCount,
           sandbox: params.sandboxPolicy?.type ?? t.sandbox?.type,
@@ -1989,6 +1995,93 @@ if (process.argv.includes("--mock-app-server")) {
       CODEX_DEFAULT_WAIT_MS: "20000",
     };
     client = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+
+    await test("Cache directories are unique, outside the project and independently disposable", async () => {
+      const a = createBuildCache(["go", "gradle", "python", "cargo", "npm"], [tmpGitDir]);
+      const b = createBuildCache(["go"], [tmpGitDir]);
+      try {
+        assert.equal(Object.values(a.env).filter(Boolean).length, 6);
+        assert.notEqual(a.root, b.root);
+        assert.throws(() => createBuildCache(["go"], [os.tmpdir()]), /inside the project/);
+        await a.cleanup();
+        assert.ok(fs.existsSync(b.env.GOCACHE));
+      } finally {
+        await Promise.all([a.cleanup(), b.cleanup()]);
+      }
+    });
+
+    await test("Throughput distinguishes peak overlap, missing usage, routes and attempts", () => {
+      const span = (start, end, tokens, route = "subscription") =>
+        ({ start, end, tokens, model: "sol", route, status: "completed" });
+      const report = summarizeThroughput([{ kind: "delegate", status: "interrupted",
+        attempts: [{ start: 0, status: "running" }] }, { kind: "delegate", attempts: [
+        span(0, 5000, 100), span(1000, 2000, 20), span(3000, 4000, null),
+        span(5000, 6000, 25), span(6000, 7000, 40, "relay"),
+      ] }, { kind: "delegate", startedAt: new Date(7000).toISOString(), finishedAt: new Date(8000).toISOString(),
+        model: "sol", route: "subscription", tokenUsage: { outputTokens: 10 }, status: "timed_out" }]);
+      assert.equal(report.missingUsage, 1);
+      assert.deepEqual(report.groups.map(g => [g.source, g.peak, g.samples, g.tokensPerSec]), [
+        ["attempt", 2, 2, 20], ["attempt", 1, 1, 25], ["attempt", 1, 1, 40], ["job", 1, 1, 10],
+      ]);
+    });
+
+    await test("Reminder thresholds survive retries and rejected steer without changing deadlines", async () => {
+      const sent = new Set(), messages = [];
+      const controller = new AbortController();
+      for (const left of [29, 28, 14, 4, 3]) {
+        const stop = scheduleReminders({
+          deadlineAt: Date.now() + left * 1000, budgetMs: 100_000, sent, signal: controller.signal,
+          steer: async text => { messages.push(text); throw Error("not steerable"); }, log: () => {},
+        });
+        await Promise.resolve();
+        stop();
+      }
+      assert.deepEqual([...sent], [30, 15, 5]);
+      assert.equal(messages.length, 3);
+      assert.match(messages.at(-1), /Wrap up/);
+    });
+
+    await test("Delegate validation, cache environment, actual budget steer and persisted stats", async () => {
+      const base = { cwd: tmpGitDir, prompt: "[CACHE_CHECK]", sandbox: "workspace-write", model: "sol" };
+      for (const options of [
+        { verificationMode: "targeted" }, { verificationCommands: ["go test"] },
+        { verificationMode: "static", strictVerification: true },
+        { verificationMode: "deferred", preset: "tdd-hardening" },
+        { isolateCaches: ["go"], sandbox: "read-only" },
+      ]) {
+        const bad = await client.callTool("subagent_delegate", { ...base, ...options });
+        assert.equal(bad.isError, true, JSON.stringify(options));
+      }
+      assert.match(verificationInstructions({ verificationMode: "deferred" }), /Leave all verification/);
+      const result = await client.callTool("subagent_delegate", { ...base, isolateCaches: ["go"],
+        verificationMode: "targeted", verificationCommands: ["go test ./..."] });
+      assert.equal(result.isError, false, result.content[0].text);
+      const echo = JSON.parse(result.content[0].text.split("\n").at(-1));
+      assert.match(echo.echo, /go test/);
+      assert.equal(echo.cacheExists, true);
+      assert.equal(echo.networkAccess, false);
+      assert.ok(echo.writableRoots.includes(path.dirname(echo.goCache)));
+      assert.equal(path.dirname(echo.goCache), path.dirname(echo.goTmp));
+      assert.equal(fs.existsSync(path.dirname(echo.goCache)), false);
+      const steered = await client.callTool("subagent_delegate", { cwd: tmpGitDir, prompt: "[SILENT_HANG]",
+        timeoutSec: 3, budgetReminders: true, verificationMode: "static", waitMs: 5000 });
+      assert.equal(steered.isError, false, steered.content[0].text);
+      const reply = JSON.parse(steered.content[0].text.split("\n").at(-1));
+      assert.match(reply.steered, /Time budget/);
+      assert.match(reply.echo, /Do not build/);
+      const stats = await client.callTool("subagent_sessions", { throughputOnly: true });
+      assert.ok(JSON.parse(stats.content[0].text).groups.some(g => g.source === "attempt" && g.tokensPerSec > 0));
+    });
+
+    await test("Batch validates every verification plan before launch and forwards options", async () => {
+      const task = { id: "one", prompt: "inspect", verificationMode: "deferred" };
+      const invalid = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks: [
+        task, { id: "two", prompt: "inspect", verificationMode: "targeted" },
+      ] });
+      assert.match(invalid.content[0].text, /verificationCommands/);
+      const result = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks: [task], waitMs: 5000 });
+      assert.match(JSON.stringify(result), /Leave all verification/);
+    });
 
     await test("Host grants, blocked relay, compact schemas and single-step escalation", async () => {
       const grant = { projects: [{ cwd: tmpGitDir, networkAccess: true, extraWriteRoots: [tmpDataDir] }], dailyUsd: 0 };

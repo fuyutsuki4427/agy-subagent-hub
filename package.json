@@ -1,6 +1,6 @@
 {
   "name": "agy-subagent-hub",
-  "version": "4.1.1",
+  "version": "4.2.0",
   "description": "Multi-backend subagent orchestration plugin for Antigravity: Gemini orchestrator dispatching across Cloud OpenAI Codex (Plus-first + relay fallback) and Local Strata Qwen4 with SQLite WAL coordination, DAG batching, detached Git worktrees, and a three-character visual dispatch console.",
   "type": "module",
   "private": false,
