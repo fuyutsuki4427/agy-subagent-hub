@@ -21,6 +21,8 @@ export const UI_PROTECTED_PATTERNS = Object.freeze([
   "**/pages/**",
   "**/views/**",
   "**/ui/**",
+  "**/frontend/**",
+  "**/front-end/**",
 ]);
 
 export const ALLOWED_PRESETS = new Set(["default", "tdd-hardening", "audit-strict", "scout"]);
@@ -504,7 +506,7 @@ export function composeGuardedPrompt(
     const lines = ["[WRITE SCOPE & UI PROTECTION REDLINE]"];
     if (scopePolicy.protectUi) {
       lines.push(
-        "- UI PROTECTION ACTIVE: Do NOT edit, reformat, or 'improve' existing frontend UI components, markup, or styles (*.css/*.scss/*.html/*.svg/*.tsx/*.jsx/*.vue/*.svelte, components/, styles/, pages/, views/, ui/)."
+        "- UI PROTECTION ACTIVE: Gemini owns frontend implementation and testing. Do not create, edit, rename or delete frontend files, including client logic, markup, styles and tests. Report any required frontend change as an interface requirement."
       );
     }
     if (scopePolicy.rawAllowUi?.length > 0) {

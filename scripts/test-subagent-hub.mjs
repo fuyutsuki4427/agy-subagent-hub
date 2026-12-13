@@ -1763,6 +1763,15 @@ if (process.argv.includes("--mock-app-server")) {
     });
     assert.equal(rebased, "packages/api/src/private.ts");
 
+    const frontendFiles = [
+      "frontend/src/state.ts", "packages/front-end/tests/login.spec.js", "src/server/api.ts",
+    ].map(path => ({ status: "M", path }));
+    assert.deepEqual(
+      evaluatePathScope(frontendFiles, buildScopePolicy({ protectUi: true })).map(v => v.path),
+      frontendFiles.slice(0, 2).map(f => f.path)
+    );
+    assert.deepEqual(evaluatePathScope(frontendFiles, buildScopePolicy({ protectUi: false })), []);
+
     const exactLeadSpace = evaluatePathScope(
       [{ status: "??", path: " keep.css" }],
       buildScopePolicy({ protectUi: true })
@@ -2808,12 +2817,11 @@ if (process.argv.includes("--mock-app-server")) {
       assert.equal(noTestRes.isError, false);
       assert.match(noTestRes.content[0].text, /\[VerificationWarning\] tdd-hardening completed with 0 test commands/);
 
-      // 4. protectUi + onViolation: "warn" flags mid-turn & post-turn violations
+      // 4. Omitted protectUi still flags mid-turn & post-turn violations.
       const warnRes = await client.callTool("subagent_delegate", {
         prompt: "[EDIT_UI_AND_LOGIC] Touch UI and backend",
         cwd: tmpGitDir,
         sandbox: "workspace-write",
-        protectUi: true,
         onViolation: "warn",
         model: "sol",
         reasoningEffort: "low",

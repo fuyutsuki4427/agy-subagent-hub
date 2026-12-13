@@ -213,9 +213,9 @@ const TOOLS = [
         strictVerification: { type: "boolean", description: "Require successful test evidence, including a red-to-green pair for tdd-hardening, before integration." },
         protectUi: {
           type: "boolean",
-          default: false,
+          default: true,
           description:
-            "Protect common frontend paths on workspace-write turns. Injects a UI scope rule and checks Git diffs using onViolation.",
+            "Gemini owns frontend work. Protect common frontend paths on workspace-write turns by default. Use onViolation='fail' for strict Git checks.",
         },
         allowedPaths: {
           type: "array",
@@ -491,7 +491,7 @@ const TOOLS = [
               worktreePolicy: { type: "string", enum: ["required", "preferred", "off"] },
               strictVerification: { type: "boolean" },
               dependencyMode: { type: "string", enum: ["context", "snapshot", "review"] },
-              protectUi: { type: "boolean", default: false },
+              protectUi: { type: "boolean", default: true },
               allowedPaths: { type: "array", items: { type: "string" } },
               forbiddenPaths: { type: "array", items: { type: "string" } },
               allowUiPaths: { type: "array", items: { type: "string" } },
@@ -2694,8 +2694,9 @@ function createServer() {
     if (preset === "scout" && sandbox !== "read-only") {
       throw new Error("subagent_delegate: preset 'scout' requires sandbox: 'read-only'");
     }
+    const protectUi = sandbox === "workspace-write" && args.protectUi !== false;
     const initialScopePolicy = buildScopePolicy({
-      protectUi: args.protectUi,
+      protectUi,
       allowedPaths: args.allowedPaths,
       forbiddenPaths: args.forbiddenPaths,
       allowUiPaths: args.allowUiPaths,
@@ -2958,7 +2959,7 @@ function createServer() {
           scopeRepoRoot && runCwd ? path.relative(scopeRepoRoot, runCwd) : "";
         const effectiveScopePolicy = initialScopePolicy.active
           ? buildScopePolicy({
-              protectUi: args.protectUi,
+              protectUi,
               allowedPaths: args.allowedPaths,
               forbiddenPaths: args.forbiddenPaths,
               allowUiPaths: args.allowUiPaths,

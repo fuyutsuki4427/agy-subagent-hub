@@ -30,7 +30,8 @@
   - **Tier 3 · Cloud Audit & Escalation (`astra`)**：专用审计默认通道（`subagent_review` 与 `preset: "audit-strict"` 默认 `gpt-6.3-astra` + `medium` 思考强度）及顽固问题升级通道，支持 Plus 订阅优先并在额度不足时自动回退至 `my-codex/gpt-6.3-astra` 中转。
 - **DAG 并行编排与自动交接**：`subagent_batch` 支持 1–12 个任务。`dependsOn` 等待上游成功，`upstreamJobIds` 引用已完成的工件。文本交接会占用下游输入上下文，代码状态交接另用 `dependencyMode`。
 - **Git 工作树隔离**：多写者批次默认要求独立工作树。`subagent_worktree_integrate` 提供 `check` / `apply` / `cherry-pick`，分别返回合入、回执、清理状态。工作树从提交创建，不包含主仓未提交的改动。
-- **UI 与路径写范围守卫**：支持 `protectUi`、`allowUiPaths`、`allowedPaths`、`forbiddenPaths`、`contractFiles` 及 `onViolation: "warn" | "revert" | "fail"`。
+- **前端由 Gemini 独立完成**。设计、组件、交互、状态管理、客户端接口接入、调试、测试和视觉验收均由 Gemini 执行。纯前端任务不派单。混合任务先约定接口，前后端混写的文件留给 Gemini。允许上云的非前端任务默认交给 Sol 自主调查、制定方案、实现、测试和修复，疑难问题与独立审查交给 Astra，最后由 Gemini 验收。
+- **写入范围**。单任务和批量任务的 `workspace-write` 默认开启 `protectUi`，覆盖常见 UI 文件及 `frontend/`、`front-end/` 等目录。Gemini 派单时应同时指定后端 `allowedPaths`、项目特有的前端 `forbiddenPaths`、独立工作树和 `onViolation: "fail"`。直接调用 MCP 省略违规策略时仍为 `warn`。检查基于 Git 差异，无法拦截所有写入。兼容参数 `protectUi: false` 和 `allowUiPaths` 仍可显式调整范围。
 - **三角色可视化调度台 (`sidecars/subagent_viz`) + MCP App 伴侣卡 (`subagent_open_monitor`)**：
   - `Gemini` ⇄ `GPT` ⇄ `Qwen4` 三角色群聊流与 14 套状态表情
   - 并发瀑布图、执行轨迹、Token 与缓存统计。操作前先选择具体节点，核对工作目录和基准提交；预检和合入是两个动作

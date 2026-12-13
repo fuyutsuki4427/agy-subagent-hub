@@ -6,7 +6,9 @@ description: >-
 
 # Subagent Hub (Gemini Orchestrator → Local Qwen4 / Cloud Sol · Terra · Astra · v3.2.0)
 
-Use this skill when Gemini 4 plans work, delegates independent tasks, inspects results and makes the final acceptance decision. Choose a backend by verification effort, data boundaries and time to a correct result, not by token count alone. Pass the intended absolute `cwd`; an omitted `cwd` can refer to the server's launch directory.
+Gemini 4 owns user communication, frontend work and final acceptance. For frontend-only requests, work directly without dispatching Hub jobs. Gemini designs, implements, debugs, tests and visually verifies the frontend, including client state, API bindings, interactions and styling. Keep this ownership even when quota is low.
+
+For non-frontend work that may use cloud processing, give Sol the goal, constraints and acceptance checks in one assignment. Let Sol investigate, plan, implement, build, test and fix routine failures within the authorized scope. Request a short report with changes, test evidence, remaining risks and blockers. Escalate persistent technical problems and independent audits to Astra. Return decisions about requirements, permissions and final acceptance to Gemini. Pass the intended absolute `cwd`; an omitted `cwd` can refer to the server's launch directory.
 
 Load only the relevant reference: [models and quota](references/models-and-cache.md), [CLI and operations](references/cli-and-ops.md), or [existing Desktop thread](references/desktop-session-queue.md). The Desktop path requires an explicit request; it is not a Hub session.
 
@@ -47,13 +49,13 @@ Load only the relevant reference: [models and quota](references/models-and-cache
 
 ## Gemini + Subagent 4-Step Relay Workflow
 
-1. **Step 1 — Frontstage Architecture & UI (Gemini Only)**: Align requirements, boundaries, and frontend UI/styling directly with the user.
+1. **Step 1 — Split mixed work at the API boundary**: Gemini defines the interface and owns the client. Delegate server logic and server tests separately. Keep files that mix client and server code with Gemini. Ask workers to report interface gaps without patching the client.
 2. **Step 2 — Recon, Digestion & Contract Distillation (`SPEC.md` + `contractFiles`)**:
    - For large multi-module repos where cloud processing is allowed, use parallel read-only `terra` tasks (`preset: "scout"`) to map `file:line` anchors, call chains and existing tests; hand off small factual reports via `upstreamJobIds` / `dependsOn` or inspect their outputs directly.
    - Keep `SPEC.md` distillation, policy/clause precedence, and final architectural/security judgment with **Gemini 4** or **Cloud `sol`**. Use `subagent_direct` (`\$0`, `reasoningEffort: "none"`) only for deterministic-checked fixed-template extraction or offline rough pointers.
    - Lock schemas, invariants, and `Accepted Requirements` in `SPEC.md` via `contractFiles: ["SPEC.md"]`.
 3. **Step 3 — Scoped Execution, DAG Fan-Out & Verification**:
-   - Single writer: use `sandbox: "workspace-write"`, `worktreePolicy: "required"`, targeted `allowedPaths` or `protectUi`, and `onViolation: "fail"`. Scope checks are post-turn audits, not filesystem permissions. A shared directory is not automatically restored.
+    - For each writer, including batch steps, use `sandbox: "workspace-write"`, `worktreePolicy: "required"`, narrow backend `allowedPaths`, `protectUi: true` and `onViolation: "fail"`. Exclude project-specific client paths with `forbiddenPaths`. Do not use `allowUiPaths` to delegate frontend work. Scope checks audit Git changes after execution. A shared directory is not automatically restored.
    - Parallel / staged pipeline: `subagent_batch` + `subagent_wait({ jobIds, mode: "all" | "any" })`.
    - When `status: "running"` is returned, run the provided `waitCommand` and then claim via `subagent_wait(..., waitMs: 0)`. Do not substitute a fixed 600s timeout for a multi-stage batch.
    - Inspect the exact checkout with `subagent_review`. Custom prompts or upstream artifacts use a read-only execution with explicit Git scope; unprompted range reviews use the native review command.
