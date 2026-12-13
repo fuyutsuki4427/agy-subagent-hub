@@ -1,3 +1,4 @@
+import { loadPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -181,7 +182,18 @@ const WAIT_MS_PROPERTY = {
     "Synchronous wait window in ms before returning status='running' with jobId, live telemetry, and an event-driven waitCommand (default 15000, clamped to 0..150000; pass 0 for immediate async dispatch).",
 };
 
+const executionOptions = {
+  networkAccess: { type: "boolean", description: "L2 project grant required. No automatic replay." },
+  extraWriteRoots: { type: "array", items: { type: "string" }, description: "L2 exact preapproved absolute directories." },
+  autoEscalate: { type: "boolean", description: "One isolated strict test repair and one clean Sol to Astra escalation." },
+};
 const TOOLS = [
+  {
+    name: "subagent_maintenance",
+    description: "Verify and install one host-approved binary update by ticket. No shell or URL input.",
+    inputSchema: { type: "object", properties: { ticket: { type: "string" } }, required: ["ticket"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  },
   {
     name: "subagent_delegate",
     description: `Delegate a coding, scouting, analysis, or review task to Cloud OpenAI Codex (default 'sol': Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback; 'astra' for dedicated preset='audit-strict' audits with default effort='${DEFAULT_AUDIT_REASONING_EFFORT}' and deep escalation via Plus '${ASTRA_SUBSCRIPTION_MODEL}' first with auto '${ASTRA_RELAY_MODEL}' fallback; 'terra' for low-weight read-only codebase scouting and mechanical cloud batches) or opt-in Local Strata Qwen4 (model='local'/'qwen4' or route='local': $0 offline 1-slot — strictly for offline-only exploration or tightly scoped mechanical edits paired with executable tests; never use local Qwen4 for security audits, policy/spec adjudication, or routine coding). Supports UI/path write-scope guards (protectUi/allowedPaths/forbiddenPaths/onViolation), SPEC contract prefix locking, Fail-to-Pass TDD hardening, audit-strict & read-only scout presets, E-drive detached Git worktrees, frozen diffs, live telemetry + event-driven wait (subagent_wait), trace inspection (subagent_trace), compaction, branching, and cleanup.`,
@@ -196,6 +208,7 @@ const TOOLS = [
           type: "string",
           description: "Absolute local working directory for Codex. Defaults to current process directory.",
         },
+        ...executionOptions,
         sandbox: {
           type: "string",
           enum: ["read-only", "workspace-write"],
@@ -486,6 +499,7 @@ const TOOLS = [
               model: MODEL_PROPERTY,
               route: ROUTE_PROPERTY,
               reasoningEffort: REASONING_EFFORT_PROPERTY,
+              ...executionOptions,
               sandbox: { type: "string", enum: ["read-only", "workspace-write"], default: "read-only" },
               worktree: { type: "boolean" },
               worktreePolicy: { type: "string", enum: ["required", "preferred", "off"] },
@@ -727,6 +741,8 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        brief: { type: "boolean" },
+        includePolicy: { type: "boolean", description: "Show grants for cwd and recent host audit records." },
         model: MODEL_PROPERTY,
         route: ROUTE_PROPERTY,
         reasoningEffort: REASONING_EFFORT_PROPERTY,
@@ -763,7 +779,7 @@ const TOOLS = [
         },
         cwd: {
           type: "string",
-          description: "Optional working directory used only when resolving contractFiles.",
+          description: "Working directory for contract files and project permissions.",
         },
         imagesCount: {
           type: "number",
@@ -914,6 +930,28 @@ const TOOLS = [
     _meta: { ui: { visibility: ["app"] } },
   },
 ];
+
+// Keep the complete schema for validation and opt-in help. Avoid repeating model catalogs on every request.
+const shortHelp = {
+  subagent_delegate: "Execute Gemini's non-frontend plan. Sol default, Terra scout, Astra audit, local offline only. Pass absolute cwd.",
+  subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
+  subagent_batch: "Schedule up to 12 delegate/review steps. dependsOn uses step IDs.",
+  subagent_wait: "Collect, steer or cancel jobs. Follow waitCommand while running.",
+  subagent_sessions: "Inspect jobs, sessions and queue without inference.",
+  subagent_trace: "Page job events and evidence.",
+  subagent_worktree_integrate: "Check then apply a verified worktree. Inspect conflicts before cleanup.",
+  subagent_worktree_cleanup: "Remove an inspected worktree. Force may discard edits.",
+  subagent_review: "Read-only Astra review of a Git scope.",
+  subagent_quota: "Estimate routing and remaining quota. brief omits detailed telemetry.",
+  subagent_list_models: "List available Codex models.",
+  subagent_open_monitor: "Open the Hub monitor.",
+};
+const listedTools = process.env.SUBAGENT_VERBOSE_TOOLS === "1" ? TOOLS : TOOLS.map(tool => ({
+  ...tool,
+  description: shortHelp[tool.name] ?? tool.description,
+  inputSchema: JSON.parse(JSON.stringify(tool.inputSchema, (key, value) =>
+    key === "description" && value.length > 100 ? undefined : value)),
+}));
 
 function validateToolInput(value, schema, label) {
   const type = Array.isArray(value) ? "array" : value === null ? "null" : typeof value;
@@ -1222,6 +1260,7 @@ function formatCompletedTurnResult(
 }
 
 function createServer() {
+  const policy = loadPolicy();
   const dataDir = resolveDataDir();
   const stateStore = createStateStore({ dataDir });
   stateStore.recoverOrphanedJobs();
@@ -2265,6 +2304,8 @@ function createServer() {
 
   const handleDelegate = async (args, requestSignal, reportProgress, conversationId, internalOpts = {}) => {
     const action = args.action ?? "run";
+    if (action !== "run" && (args.networkAccess || args.extraWriteRoots?.length || args.autoEscalate))
+      throw Error("Extended execution requires action=run");
     if (!["run", "compact", "fork", "close"].includes(action)) {
       throw new Error(`subagent_delegate: unsupported action "${action}" (expected run, compact, fork, or close)`);
     }
@@ -2451,6 +2492,7 @@ function createServer() {
       if (sessions.resolve({ sessionKey: targetSessionKey })) {
         throw new Error(`subagent_delegate(fork): targetSessionKey "${targetSessionKey}" already exists`);
       }
+      executionAccess(policy, requestedCwd, {}, forkRouting.channel);
       const srcLock = acquireSession(stateStore, sessions, { sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId }, recheckSession);
       let dstLock;
       try {
@@ -2594,6 +2636,8 @@ function createServer() {
             localLease = await acquireStrataSlot(job.id, `compact:${compactRouting.model}`, signal);
             customArgv = await prepareLocalSessionAction("compact", signal, (message) => notifyProgress(job, message), compactRouting.model);
           }
+          executionAccess(policy, requestedCwd, {}, compactRouting.channel);
+          const compactHold = compactRouting.channel === "relay" ? reserveRelay(policy, dataDir, compactRouting.model) : null;
           const handle = await startCompactTurn({
             threadId: targetThreadId,
             cwd: effectiveCwd,
@@ -2612,6 +2656,7 @@ function createServer() {
           });
           job.activeHandle = handle;
           const res = await handle.result;
+          compactHold?.finish(res.usage);
           if (compactRouting.channel === "subscription") {
             quotaCache.invalidate();
             void quotaCache.refreshLive().catch(() => {});
@@ -2971,7 +3016,17 @@ function createServer() {
         job.scopeRepoRoot = scopeRepoRoot;
         job.repoRoot = scopeRepoRoot;
 
-        const effectivePrompt = composeGuardedPrompt(args.prompt, {
+        const access = executionAccess(policy, requestedCwd, args, activeRouting.channel);
+        if (access && existing?.originRepoRoot && path.relative(existing.originRepoRoot, requestedCwd)) {
+          throw Error("Extended access requires the original project cwd");
+        }
+        if (access) appendTrace(job, "permissions", JSON.stringify(access));
+        const escalate = args.autoEscalate && !persist && !access && !outputSchema &&
+          [DEFAULT_SUBSCRIPTION_MODEL, DEFAULT_RELAY_MODEL].includes(activeRouting.model);
+        const instructions = escalate
+          ? args.prompt + "\nFollow Gemini's detailed plan. Test and fix routine failures within scope. If a technical blocker remains before any change, reply with [NEEDS_ASTRA] followed by evidence. Do not request escalation for permission or policy errors."
+          : args.prompt;
+        const effectivePrompt = composeGuardedPrompt(instructions, {
           contractEntries,
           scopePolicy: effectiveScopePolicy,
           preset,
@@ -2981,34 +3036,56 @@ function createServer() {
 
         job.controller.signal.throwIfAborted();
         remainingTimeMs(deadlineAt);
-        const handle = await startAppServerTurn({
-          prompt: effectivePrompt,
-          images,
-          outputSchema,
-          cwd: runCwd,
-          sandbox,
-          model: activeRouting.model,
-          reasoningEffort: finalReasoningEffort,
-          ephemeral: !persist,
-          resumeThreadId: targetThreadId,
-          deadlineAt,
-          idleTimeoutMs,
-          signal: job.controller.signal,
-          warmPool,
-          onThreadKnown: (knownId) => {
-            job.threadId = knownId;
-            lock?.bindThread(knownId);
-          },
-          onDiagnostic: (evt) => recordTelemetry(job, evt),
-          customArgv: providerOverrides.length && config.customArgv ? localAppServerArgv(providerOverrides) : config.customArgv,
-          extraConfigOverrides: providerOverrides,
-          providerChannel: activeRouting.channel,
-          eofGraceMs: config.eofGraceMs,
-          disposeGraceMs: config.disposeGraceMs,
-          requestTimeoutMs: config.requestTimeoutMs,
-        });
-        job.activeHandle = handle;
-        let res = await handle.result;
+        let spent = 0;
+        const attempt = async (prompt, effort, resume = targetThreadId) => {
+          const relay = activeRouting.channel === "relay";
+          job.controller.signal.throwIfAborted();
+          remainingTimeMs(deadlineAt);
+          executionAccess(policy, requestedCwd, args, activeRouting.channel);
+          if (existing?.originRepoRoot) executionAccess(policy, existing.originRepoRoot, {}, activeRouting.channel);
+          const reservation = relay ? reserveRelay(policy, dataDir, activeRouting.model, spent) : null;
+          const handle = await startAppServerTurn({
+            access,
+            prompt,
+            images,
+            outputSchema,
+            cwd: runCwd,
+            sandbox,
+            model: activeRouting.model,
+            reasoningEffort: effort,
+            ephemeral: !persist,
+            resumeThreadId: resume,
+            deadlineAt,
+            idleTimeoutMs,
+            signal: job.controller.signal,
+            warmPool,
+            onThreadKnown: (knownId) => {
+              job.threadId = knownId;
+              lock?.bindThread(knownId);
+            },
+            onDiagnostic: (evt) => {
+              recordTelemetry(job, evt);
+              if (reservation && evt.type === "tokenUsage" &&
+                  estimateMagpieCostUsd(activeRouting.model, evt.usage) >= reservation.limit) {
+                job.controller.abort(new Error("Relay task budget reached"));
+              }
+            },
+            customArgv: providerOverrides.length && config.customArgv ? localAppServerArgv(providerOverrides) : config.customArgv,
+            extraConfigOverrides: providerOverrides,
+            providerChannel: activeRouting.channel,
+            eofGraceMs: config.eofGraceMs,
+            disposeGraceMs: config.disposeGraceMs,
+            requestTimeoutMs: config.requestTimeoutMs,
+          });
+          job.activeHandle = handle;
+          const result = await handle.result;
+          if (reservation) {
+            spent += reservation.finish(result.usage);
+            if (job.controller.signal.aborted) job.controller.signal.throwIfAborted();
+          }
+          return result;
+        };
+        let res = await attempt(effectivePrompt, finalReasoningEffort);
 
         // Post-turn quota cache refresh & smart mid-turn rate-limit failover to my-codex relay
         if (activeRouting.channel === "subscription") {
@@ -3033,7 +3110,7 @@ function createServer() {
                 canAutoFailover = Boolean(preFailoverGit) && preFailoverGit.headBefore === preFailoverGit.headAfter && changedCount === 0;
               }
             }
-            if (canAutoFailover) {
+            if (canAutoFailover && !access && !deniesRelay(policy, requestedCwd)) {
               job.controller.signal.throwIfAborted();
               remainingTimeMs(deadlineAt);
               const failedOfficialModel = activeRouting.model;
@@ -3056,35 +3133,10 @@ function createServer() {
                 "routing",
                 `usage limit hit on ${failedOfficialModel} with 0 file mutations; auto-retrying on relay ${failoverModel}`
               );
-              const retryHandle = await startAppServerTurn({
-                prompt: effectivePrompt,
-                images,
-                outputSchema,
-                cwd: runCwd,
-                sandbox,
-                model: failoverModel,
-                reasoningEffort,
-                ephemeral: !persist,
-                resumeThreadId: targetThreadId,
-                deadlineAt,
-                idleTimeoutMs,
-                signal: job.controller.signal,
-                warmPool,
-                onThreadKnown: (knownId) => {
-                  job.threadId = knownId;
-                  lock?.bindThread(knownId);
-                },
-                onDiagnostic: (evt) => recordTelemetry(job, evt),
-                customArgv: config.customArgv,
-                eofGraceMs: config.eofGraceMs,
-                disposeGraceMs: config.disposeGraceMs,
-                requestTimeoutMs: config.requestTimeoutMs,
-              });
-              job.activeHandle = retryHandle;
-              res = await retryHandle.result;
+              res = await attempt(effectivePrompt, finalReasoningEffort);
             } else {
               const skipNote =
-                "Plus usage limit reached. Relay retry requires a verified unchanged workspace. Quota cache refreshed.";
+                "Plus usage limit reached. Relay retry requires a verified unchanged workspace, no extended access and relay permission. Quota cache refreshed.";
               appendTrace(job, "routing", skipNote);
               res = {
                 ...res,
@@ -3093,6 +3145,43 @@ function createServer() {
             }
           } else {
             void captureMeasuredQuotaUsage(job, activeRouting.quota);
+          }
+        }
+
+        // Continue from a scoped isolated checkout, never replay the original write in a shared directory.
+        if (escalate && res.ok && job.strictVerification && createdFreshWorktree && job.worktreePath &&
+            beforeGitSnapshot?.head && job.verificationTracker?.snapshot().lastTestPassed === false &&
+            !job.controller.signal.aborted && Date.now() < deadlineAt && !job.scopeViolations.length) {
+          const delta = await collectFrozenGitDiff(runCwd, job.worktreeBase, { beforeSnapshot: beforeGitSnapshot });
+          const changes = delta?.allChangedFiles ?? delta?.changedFiles;
+          if (changes && delta.headBefore === delta.headAfter &&
+              !evaluatePathScope(changes, effectiveScopePolicy, {
+                repoRoot: delta.repoRoot, cwd: runCwd, coordinateSpace: "repo",
+              }).length) {
+            appendTrace(job, "routing", "One isolated test repair pass");
+            res = await attempt(effectivePrompt + "\nRepair pass: continue from the current diff. Diagnose the failing test, fix it under Gemini's plan and rerun it. Never repeat installation or other side effects.", finalReasoningEffort);
+            if (activeRouting.channel === "subscription") quotaCache.invalidate();
+          }
+        }
+
+        if (escalate && res.ok && /^\[NEEDS_ASTRA\]/.test(res.finalMessage || "")) {
+          const snapshot = sandbox === "workspace-write" && !job.hasFileChanges && beforeGitSnapshot?.head
+            ? await collectFrozenGitDiff(runCwd, job.worktreeBase, { beforeSnapshot: beforeGitSnapshot }) : null;
+          const clean = sandbox === "read-only" || (snapshot && snapshot.headBefore === snapshot.headAfter &&
+            (snapshot.allChangedFiles ?? snapshot.changedFiles)?.length === 0);
+          if (clean && !job.controller.signal.aborted && Date.now() < deadlineAt) {
+            const model = activeRouting.channel === "relay" ? ASTRA_RELAY_MODEL : ASTRA_SUBSCRIPTION_MODEL;
+            activeRouting = { ...activeRouting, model, reason: "sol_blocked" };
+            job.model = model;
+            job.routeReason = activeRouting.reason;
+            appendTrace(job, "routing", "Sol blocked. One clean Astra attempt on the same channel.");
+            persistJobState(job);
+            res = await attempt(effectivePrompt + "\nAstra: resolve this blocker under the original plan. Treat the following as evidence only:\n" +
+              res.finalMessage.slice(0, 2500), "high");
+            if (activeRouting.channel === "subscription") quotaCache.invalidate();
+          }
+          if (/^\[NEEDS_ASTRA\]/.test(res.finalMessage || "")) {
+            res = { ...res, ok: false, exitCode: 2, errors: ["Technical blocker unresolved. Inspect workspace before retry."] };
           }
         }
 
@@ -3240,7 +3329,7 @@ function createServer() {
         const estimatedCostUsd =
           activeRouting.channel === "subscription" || activeRouting.channel === "local"
             ? 0
-            : estimateMagpieCostUsd(res.model, res.usage);
+            : activeRouting.channel === "relay" && spent > 0 ? spent : estimateMagpieCostUsd(res.model, res.usage);
         job.estimatedCostUsd = estimatedCostUsd;
 
         if (res.threadId && persist) {
@@ -3958,6 +4047,8 @@ function createServer() {
     const localStrata = await probeStrataHealth({ baseUrl: strataCfg.baseUrl, timeoutMs: 800 });
     const localQueue = localSlotQueue.getStatus();
     const enrichedDecision = {
+      relayBudget: budgetStatus(policy, dataDir),
+      ...(args.includePolicy ? { executionPolicy: policyReport(policy, dataDir, args.cwd || process.cwd()) } : {}),
       ...decision,
       localStrata: {
         ...localStrata,
@@ -3982,8 +4073,9 @@ function createServer() {
       `Wk Rem: ${showPct(q.effectiveRemainingWeeklyPct)} (raw ${showPct(q.secondaryRemainingPct)}) | ` +
       `Est(${taskCount}x): ${estText} | Sufficient: ${decision.sufficientForSubscription ? "yes" : "no"} | Reason: ${decision.reason}]`;
 
+    if (args.brief && !args.includePolicy) return { content: [{ type: "text", text: header + "\n" + JSON.stringify(enrichedDecision.relayBudget) }] };
     return {
-      content: [{ type: "text", text: `${header}\n${JSON.stringify(enrichedDecision, null, 2)}` }],
+      content: [{ type: "text", text: header + "\n" + JSON.stringify(enrichedDecision, null, 2) }],
       structuredContent: boundStructuredContent(enrichedDecision),
     };
   };
@@ -4960,7 +5052,7 @@ function createServer() {
               recordTelemetry(job, { type: "heartbeat", phase: "streaming" });
             }
           };
-          const reviewTurn = async (options) => {
+          const runReview = async (options) => {
             if (!config.customArgv) return runCodexReview(options);
             const handle = await startAppServerTurn({
               ...options, prompt: planReview(options).instructions, customArgv: config.customArgv, sandbox: "read-only",
@@ -4969,6 +5061,16 @@ function createServer() {
             });
             job.activeHandle = handle;
             return handle.result;
+          };
+          const reviewTurn = async options => {
+            executionAccess(policy, cwd, {}, activeRouting.channel);
+            if (internalOpts.reviewSource?.originRepoRoot) {
+              executionAccess(policy, internalOpts.reviewSource.originRepoRoot, {}, activeRouting.channel);
+            }
+            const hold = activeRouting.channel === "relay" ? reserveRelay(policy, dataDir, options.model) : null;
+            const result = await runReview(options);
+            hold?.finish(result.usage);
+            return result;
           };
           let res = await reviewTurn({
             cwd,
@@ -5477,6 +5579,9 @@ function createServer() {
                 prompt: node.task.prompt,
                 cwd: node.taskCwd,
                 sandbox: node.task.sandbox,
+                networkAccess: node.task.networkAccess,
+                extraWriteRoots: node.task.extraWriteRoots,
+                autoEscalate: node.task.autoEscalate,
                 worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
                 strictVerification: node.task.strictVerification,
@@ -5657,7 +5762,7 @@ function createServer() {
         return;
       }
       case "tools/list": {
-        sendResult(id, { tools: TOOLS });
+        sendResult(id, { tools: listedTools });
         return;
       }
       case "resources/list": {
@@ -5718,7 +5823,10 @@ function createServer() {
         try {
           validateToolInput(args, tool.inputSchema, toolName);
           let result;
-          if (toolName === "subagent_delegate") {
+          if (toolName === "subagent_maintenance") {
+            const receipt = await maintain(policy, dataDir, args.ticket, controller.signal);
+            result = { content: [{ type: "text", text: JSON.stringify(receipt) }] };
+          } else if (toolName === "subagent_delegate") {
             result = await handleDelegate(args, controller.signal, reportProgress, conversationId, { scopeSource });
           } else if (toolName === "subagent_direct") {
             result = await handleDirect(args, controller.signal, reportProgress, conversationId, { scopeSource });

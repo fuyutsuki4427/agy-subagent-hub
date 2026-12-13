@@ -405,7 +405,7 @@ if (process.argv.includes("--mock-app-server")) {
             },
           });
         }
-        if (textInput.includes("[RUN_RED_GREEN_TESTS]")) {
+        if (textInput.includes("[RUN_RED_GREEN_TESTS]") || textInput.includes("[MOCK_REPAIR]")) {
           send({
             jsonrpc: "2.0",
             method: "item/completed",
@@ -421,7 +421,7 @@ if (process.argv.includes("--mock-app-server")) {
               },
             },
           });
-          send({
+          if (!textInput.includes("[MOCK_REPAIR]") || textInput.includes("Repair pass:")) send({
             jsonrpc: "2.0",
             method: "item/completed",
             params: {
@@ -495,7 +495,7 @@ if (process.argv.includes("--mock-app-server")) {
             .join("|");
           fs.writeFileSync(path.join(t.cwd, "diamond-join.txt"), joined);
         }
-        const reply = JSON.stringify({
+        const reply = textInput.includes("[MOCK_BLOCK]") && !textInput.includes("Astra: resolve") ? "[NEEDS_ASTRA] test evidence" : JSON.stringify({
           reviewedFile: textInput.endsWith("[SNAPSHOT_REVIEW]")
             ? fs.readFileSync(path.join(t.cwd, "derived.txt"), "utf8")
             : textInput.endsWith("[DIAMOND_JOIN]")
@@ -505,6 +505,7 @@ if (process.argv.includes("--mock-app-server")) {
           steered: steeredText,
           images: imageCount,
           sandbox: params.sandboxPolicy?.type ?? t.sandbox?.type,
+          networkAccess: params.sandboxPolicy?.networkAccess,
           writableRoots: params.sandboxPolicy?.writableRoots ?? [],
           cwd: t.cwd,
           hasSchema: Boolean(params.outputSchema),
@@ -1951,6 +1952,52 @@ if (process.argv.includes("--mock-app-server")) {
     };
     client = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
 
+    await test("Host grants, blocked relay, compact schemas and clean Astra escalation", async () => {
+      const grant = { projects: [{ cwd: tmpGitDir, networkAccess: true, extraWriteRoots: [tmpDataDir] }], dailyUsd: 0 };
+      const peer = createMcpClient({ ...mockEnv, SUBAGENT_POLICY_JSON: JSON.stringify(grant) }, ["--data-dir", tmpDataDir]);
+      try {
+        await peer.call("initialize", { protocolVersion: "2024-11-05" });
+        const base = { cwd: tmpGitDir, prompt: "inspect", sandbox: "workspace-write", networkAccess: true };
+        const denied = await client.callTool("subagent_delegate", base);
+        assert.equal(denied.isError, true);
+        const granted = await peer.callTool("subagent_delegate", { ...base, extraWriteRoots: [tmpDataDir] });
+        assert.equal(granted.isError, false, granted.content[0].text);
+        const echo = JSON.parse(granted.content[0].text.split("\n").at(-1));
+        assert.equal(echo.networkAccess, true);
+        assert.ok(echo.writableRoots.includes(fs.realpathSync.native(tmpDataDir)));
+        const noReplay = await peer.callTool("subagent_delegate", {
+          ...base, prompt: "[USAGE_LIMIT_ON_SUBSCRIPTION]", model: "sol",
+        });
+        assert.equal(noReplay.isError, true);
+        assert.match(noReplay.content[0].text, /no extended access/);
+        const refused = await peer.callTool("subagent_delegate", { ...base, extraWriteRoots: [integrationRoot] });
+        assert.equal(refused.isError, true);
+        const blocked = await peer.callTool("subagent_review", { cwd: tmpGitDir, route: "relay" });
+        assert.match(blocked.content[0].text, /budget exhausted/);
+        const upgrade = await peer.callTool("subagent_delegate", { cwd: tmpGitDir, model: "sol", prompt: "[MOCK_BLOCK]", autoEscalate: true });
+        assert.match(upgrade.content[0].text, /Model: gpt-6.3-astra/);
+        const paidRetry = await peer.callTool("subagent_delegate", {
+          cwd: tmpGitDir, model: "sol", prompt: "[USAGE_LIMIT_ON_SUBSCRIPTION]",
+        });
+        assert.match(paidRetry.content[0].text, /budget exhausted/);
+        const repaired = await peer.callTool("subagent_delegate", {
+          cwd: tmpGitDir, model: "sol", prompt: "[MOCK_REPAIR]", sandbox: "workspace-write",
+          worktree: true, autoEscalate: true, strictVerification: true, onViolation: "fail",
+        });
+        assert.equal(repaired.isError, false, repaired.content[0].text);
+        assert.match(repaired.content[0].text, /Repair pass:/);
+        const repairedId = /Job: ([0-9a-f-]+)/.exec(repaired.content[0].text)[1];
+        await peer.callTool("subagent_worktree_cleanup", { jobId: repairedId });
+        const report = await peer.callTool("subagent_quota", { cwd: tmpGitDir, includePolicy: true });
+        assert.equal(report.structuredContent.executionPolicy.networkAccess, true);
+        const brief = await peer.callTool("subagent_quota", { brief: true });
+        assert.match(brief.content[0].text, /"dailyUsd":0/);
+        assert.equal(brief.structuredContent, undefined);
+        const deniedTicket = await peer.callTool("subagent_maintenance", { ticket: "unapproved" });
+        assert.match(deniedTicket.content[0].text, /No host approval/);
+      } finally { await peer.close(); }
+    });
+
     const runWaitScript = (args) =>
       new Promise((resolve) => {
         const proc = spawn(process.execPath, [WAIT_SCRIPT_PATH, ...args], {
@@ -1987,6 +2034,7 @@ if (process.argv.includes("--mock-app-server")) {
         "subagent_delegate",
         "subagent_direct",
         "subagent_list_models",
+        "subagent_maintenance",
         "subagent_open_monitor",
         "subagent_quota",
         "subagent_review",

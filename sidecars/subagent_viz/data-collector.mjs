@@ -1,3 +1,4 @@
+import { deniesRelay, loadPolicy } from "../../scripts/execution-policy.mjs";
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1457,6 +1458,7 @@ function extractProjectName(cwd, originRepoRoot) {
 }
 
 export function createCodexVizCollector(env = process.env) {
+  const policy = loadPolicy(env);
   const paths = resolvePluginPaths(env);
   const defaultMultiplier = resolvePriceMultiplier(env);
   const strataConfig = resolveStrataConfig(env);
@@ -1469,6 +1471,8 @@ export function createCodexVizCollector(env = process.env) {
   });
   const translator = createTranslator({
     cacheFile: paths.translationCacheFile,
+    budgetDir: paths.codexDataDir,
+    policyEnv: env,
     gatewayUrl: env.MAGPIE_GATEWAY_URL || 'http://127.0.0.1:3425',
     apiKey: env.MAGPIE_API_KEY || 'magpie',
   });
@@ -2191,11 +2195,13 @@ export function createCodexVizCollector(env = process.env) {
       const roots = new Set(turns.map((turn) => turn.originRepoRoot || turn.cwd).filter(Boolean).map((root) => normalizeCwdKey(root)));
       const projectKey = roots.size === 1 ? createHash('sha256').update([...roots][0]).digest('hex').slice(0, 24) : null;
       const preferences = projectKey && projects[projectKey] || {};
+      const relayBlocked = turns.some(turn => deniesRelay(policy, turn.originRepoRoot || turn.cwd));
 
       threads.push({
         id: flowId,
         projectKey,
-        autoTranslate: !settings.metadataOnly && !settings.translationDisabled && !!projectKey &&
+        relayBlocked,
+        autoTranslate: !relayBlocked && !settings.metadataOnly && !settings.translationDisabled && !!projectKey &&
           (preferences.autoTranslate ?? settings.autoTranslate) === true,
         jobId: latest.jobId,
         jobIds: turns.map((t) => t.jobId),
@@ -2398,6 +2404,7 @@ export function createCodexVizCollector(env = process.env) {
       (jobId && overview.threads.find((t) => t.jobIds.includes(jobId))) ||
       null;
     if (!targetFlow) throw new Error('Job or thread not found');
+    if (targetFlow.relayBlocked) throw new Error('Project policy forbids relay translation');
     if (automatic && (!targetFlow.autoTranslate || overview.meta.settings.translationView === 'en')) {
       return { ok: true, skipped: true };
     }
@@ -2434,7 +2441,7 @@ export function createCodexVizCollector(env = process.env) {
     const overview = translationOverview(conversationId, scope);
     const selected = flowIds === undefined ? null : new Set(flowIds);
     const snippets = overview.threads
-      .filter((thread) => !selected || selected.has(thread.id))
+      .filter((thread) => !thread.relayBlocked && (!selected || selected.has(thread.id)))
       .slice(0, Math.max(0, Math.min(limit, 20)))
       .filter((thread) => thread.prompt && !thread.promptZh && !thread.snippetZh)
       .map((thread) => thread.prompt.replace(/\s+/g, ' ').slice(0, 120));

@@ -1,12 +1,19 @@
-# AGY Subagent Hub (`subagent-hub` v3.2.0)
+# AGY Subagent Hub (`subagent-hub` v4.0.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
 </p>
 
-**Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责拆分任务和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
+**Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、全部前端工作和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.0.0 升级要点
+
+- Gemini 编写详细实施方案、接口约定和验收标准。Sol 按方案负责非前端调查、实现、构建与排错。遇到需要改变方案的情况交回 Gemini。
+- 单次或批量委派可启用 `autoEscalate:true`。新的严格验证独立工作树在测试失败且范围核对通过后可再修复一次。Sol 报告技术阻塞时，只读或经检查无改动的任务可在原通道交给 Astra 一次。扩权任务不自动重放。
+- 默认只读或工作区写入。可信项目可按次申请联网下载、安装依赖或增写指定目录。主机二进制升级使用一次性授权、哈希核验、同目录备份和版本检查。按项目禁用中转并配置单任务和每日估算预算。详见[权限与费用配置](skills/subagent-hub/references/execution.md)。
+- 主说明只保留高频规则。MCP 默认精简长描述，保留所有参数与校验。设置 `SUBAGENT_VERBOSE_TOOLS=1` 可恢复完整描述。调用 `subagent_quota` 时传 `brief:true` 获取摘要，传 `cwd` 和 `includePolicy:true` 查看授权与维护记录。
 
 ## 3.2.0 升级要点
 
@@ -30,7 +37,7 @@
   - **Tier 3 · Cloud Audit & Escalation (`astra`)**：专用审计默认通道（`subagent_review` 与 `preset: "audit-strict"` 默认 `gpt-6.3-astra` + `medium` 思考强度）及顽固问题升级通道，支持 Plus 订阅优先并在额度不足时自动回退至 `my-codex/gpt-6.3-astra` 中转。
 - **DAG 并行编排与自动交接**：`subagent_batch` 支持 1–12 个任务。`dependsOn` 等待上游成功，`upstreamJobIds` 引用已完成的工件。文本交接会占用下游输入上下文，代码状态交接另用 `dependencyMode`。
 - **Git 工作树隔离**：多写者批次默认要求独立工作树。`subagent_worktree_integrate` 提供 `check` / `apply` / `cherry-pick`，分别返回合入、回执、清理状态。工作树从提交创建，不包含主仓未提交的改动。
-- **前端由 Gemini 独立完成**。设计、组件、交互、状态管理、客户端接口接入、调试、测试和视觉验收均由 Gemini 执行。纯前端任务不派单。混合任务先约定接口，前后端混写的文件留给 Gemini。允许上云的非前端任务默认交给 Sol 自主调查、制定方案、实现、测试和修复，疑难问题与独立审查交给 Astra，最后由 Gemini 验收。
+- **前端由 Gemini 独立完成**。设计、组件、交互、状态管理、客户端接口接入、调试、测试和视觉验收均由 Gemini 执行。纯前端任务不派单。混合任务先约定接口，前后端混写的文件留给 Gemini。允许上云的非前端任务默认交给 Sol 按 Gemini 的详细实施方案调查、实现、测试和修复，疑难问题与独立审查交给 Astra，最后由 Gemini 验收。
 - **写入范围**。单任务和批量任务的 `workspace-write` 默认开启 `protectUi`，覆盖常见 UI 文件及 `frontend/`、`front-end/` 等目录。Gemini 派单时应同时指定后端 `allowedPaths`、项目特有的前端 `forbiddenPaths`、独立工作树和 `onViolation: "fail"`。直接调用 MCP 省略违规策略时仍为 `warn`。检查基于 Git 差异，无法拦截所有写入。兼容参数 `protectUi: false` 和 `allowUiPaths` 仍可显式调整范围。
 - **三角色可视化调度台 (`sidecars/subagent_viz`) + MCP App 伴侣卡 (`subagent_open_monitor`)**：
   - `Gemini` ⇄ `GPT` ⇄ `Qwen4` 三角色群聊流与 14 套状态表情
@@ -50,7 +57,8 @@ agy-subagent-hub/
 ├── assets/
 │   └── logo.svg
 ├── scripts/
-│   ├── subagent-mcp-server.mjs        # 主 MCP Server（12 个常规工具 + 4 个 App 专用工具）
+│   ├── execution-policy.mjs           # 项目授权、中转预算与主机升级
+│   ├── subagent-mcp-server.mjs        # 主 MCP Server（13 个常规工具 + 4 个 App 专用工具）
 │   ├── job-protocol.mjs               # 会话租约、任务句柄、快照来源、等待预算及分页
 │   ├── version.mjs                    # 统一读取 plugin.json 版本
 │   ├── codex-app-client.mjs           # Codex app-server 客户端、额度与网关探测
@@ -180,6 +188,7 @@ MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT
 - `subagent_worktree_integrate`：Detached Git Worktree 冲突预检与合入
 - `subagent_worktree_cleanup`：安全清理托管 worktree（默认阻止丢失未合入提交）
 - `subagent_review`：非交互式 Git Diff 审查
+- `subagent_maintenance` 仅执行宿主预先批准的二进制更新，参数为 `ticket`。
 - `subagent_quota`：Plus 额度、可选本地网关与 Strata 实时状态查询及预检估算
 - `subagent_trace`：分页查看任务执行时间线
 - `subagent_sessions`：查看活跃/历史任务、持久会话与本地队列状态
@@ -197,7 +206,7 @@ MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT
 | `sessionKey` | 同一角色的多轮委派。`subagent_delegate` 支持 `run`、`compact`、`fork`、`close`；`fork` 另需 `targetSessionKey`。同一会话被占用时等上一轮结束 |
 | 直连 `sessionKey` | `subagent_direct` 的独立消息历史，不是 Codex 线程。最多 20 个会话、空闲期限 30 分钟；`resetSession:true` 在新请求前重置历史 |
 
-完整调度规则见 [Skill](skills/subagent-hub/SKILL.md)。仅当用户明确要求联系已有的桌面会话时，才使用[桌面线程排队说明](skills/subagent-hub/references/desktop-session-queue.md)；该流程不产生 Hub 的 `jobId`。
+[精简调度规则](skills/subagent-hub/SKILL.md)与[高级调度参考](skills/subagent-hub/references/dispatch.md)分开加载。仅当用户明确要求联系已有的桌面会话时，才使用[桌面线程排队说明](skills/subagent-hub/references/desktop-session-queue.md)；该流程不产生 Hub 的 `jobId`。
 
 ## 有代码依赖的批次
 
@@ -251,7 +260,7 @@ node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
-3.2.0 在 Windows / Node.js 24.14.1 的验收记录：Hub 48 项、Local 与 Sidecar 37 项，共 **85 项通过**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证；不等于反重力宿主、真实云端推理、账单或本地显存释放已经过验收。后续用例数以测试输出为准。
+4.0.0 在 Windows / Node.js 24.14.1 下通过 Hub 50 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **91 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证；不等于反重力宿主、真实云端推理、账单或本地显存释放已经过验收。后续用例数以测试输出为准。
 
 ---
 

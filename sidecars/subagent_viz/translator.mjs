@@ -1,3 +1,4 @@
+import { loadPolicy, reserveRelay } from "../../scripts/execution-policy.mjs";
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -150,6 +151,8 @@ export function buildTranslationBatches(items, { maxItems = 4, maxChars = 3500 }
 
 export function createTranslator({
   cacheFile,
+  budgetDir,
+  policyEnv,
   gatewayUrl = DEFAULT_GATEWAY_URL,
   apiKey = 'magpie',
   fetchImpl = fetch,
@@ -241,6 +244,8 @@ export function createTranslator({
     'Translate English technical logs/prompts into concise Simplified Chinese. Keep @@CODE_n@@ tokens, file paths, symbols, commands, and numbers unchanged. Return ONLY a JSON array of strings matching input length.';
 
   async function requestTranslation(texts) {
+    const policy = loadPolicy(policyEnv);
+    const hold = budgetDir ? reserveRelay(policy, budgetDir, TRANSLATION_MODEL) : null;
     const res = await fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/responses`, {
       method: 'POST',
       redirect: 'error',
@@ -276,6 +281,11 @@ export function createTranslator({
       json?.output?.find((o) => o.type === 'message')?.content?.map((c) => c.text || '').join('') ||
       '';
     const costInfo = computeTranslationCostUsd(json?.usage);
+    if (json?.usage) hold?.finish({
+      input_tokens: json.usage.input_tokens ?? json.usage.prompt_tokens,
+      output_tokens: json.usage.output_tokens ?? json.usage.completion_tokens,
+      cached_input_tokens: costInfo.cachedTokens,
+    });
     cacheData.stats.requests += 1;
     cacheData.stats.relayRequests += 1;
     cacheData.stats.promptTokens += costInfo.promptTokens;

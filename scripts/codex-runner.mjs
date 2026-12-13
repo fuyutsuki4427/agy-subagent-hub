@@ -776,7 +776,13 @@ if (isDirectCli) {
       });
       opts.reasoningEffort = normalizeLocalReasoningEffort(opts.reasoningEffort);
     }
+    const { loadPolicy, executionAccess, reserveRelay } = await import("./execution-policy.mjs");
+    const policy = loadPolicy();
+    executionAccess(policy, opts.cwd, {}, decision.channel);
+    const hold = decision.channel === "relay"
+      ? reserveRelay(policy, (await import("./state-store.mjs")).resolveDataDir(), opts.model) : null;
     const res = await fn(opts);
+    hold?.finish(res.usage);
     res.routing = {
       channel: decision.channel,
       reason: decision.reason,

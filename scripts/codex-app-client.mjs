@@ -665,6 +665,7 @@ export async function startAppServerTurn({
   spawnFn = spawnSubprocess,
   customArgv,
   extraConfigOverrides = [],
+  access = null,
   providerChannel = null,
   eofGraceMs = DEFAULT_EOF_GRACE_MS,
   disposeGraceMs = DEFAULT_DISPOSE_GRACE_MS,
@@ -692,6 +693,7 @@ export async function startAppServerTurn({
 
   const warmSignature = JSON.stringify({
     cwdNorm: cwdKey,
+    access,
     sandbox,
     model: resolvedModel,
     providerChannel: providerChannel || inferChannelFromModelId(resolvedModel),
@@ -823,6 +825,13 @@ export async function startAppServerTurn({
     throw new Error(tail ? `${msg}\n[Stderr]\n${tail}` : msg);
   }
 
+  if (access) {
+    confirmedSandboxPolicy = {
+      ...confirmedSandboxPolicy,
+      networkAccess: access.networkAccess,
+      writableRoots: [...new Set([canonicalCwd, ...access.roots])],
+    };
+  }
   let parked = false;
   const inputBlocks = [
     { type: "text", text: prompt },

@@ -1,4 +1,4 @@
-# Subagent Hub 3.2.0 · Models, routing and estimates
+# Subagent Hub 4.0.0 · Models, routing and estimates
 
 ## What the plugin requests
 
