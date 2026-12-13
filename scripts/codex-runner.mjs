@@ -24,7 +24,7 @@ import { createStderrTailBuffer, spawnSubprocess } from "./subprocess-utils.mjs"
 
 export const DEFAULT_MODEL = DEFAULT_SUBSCRIPTION_MODEL;
 export const DEFAULT_FALLBACK_MODEL = DEFAULT_RELAY_MODEL;
-export const DEFAULT_REASONING_EFFORT = "high";
+export const DEFAULT_REASONING_EFFORT = "medium";
 export { DEFAULT_AUDIT_MODEL, DEFAULT_AUDIT_RELAY_MODEL, DEFAULT_AUDIT_REASONING_EFFORT };
 // Backward-compatible aliases
 export const LOCKED_MODEL = DEFAULT_MODEL;
@@ -556,7 +556,7 @@ export function planReview({
 export function runCodexReview(options) {
   const {
     cwd = process.cwd(),
-    model = DEFAULT_AUDIT_MODEL,
+    model = DEFAULT_MODEL,
     reasoningEffort = DEFAULT_AUDIT_REASONING_EFFORT,
     extraConfigOverrides = [],
     timeoutMs = 300_000,
@@ -709,6 +709,8 @@ if (isDirectCli) {
       opts.sandbox = argv[++i];
     } else if ((arg === "--model" || arg === "-m") && argv[i + 1]) {
       opts.model = argv[++i];
+    } else if (arg === "--task-type" && argv[i + 1]) {
+      opts.taskType = argv[++i];
     } else if (arg === "--route" && argv[i + 1]) {
       opts.route = argv[++i];
     } else if ((arg === "--reasoning" || arg === "--reasoning-effort") && argv[i + 1]) {
@@ -736,12 +738,13 @@ if (isDirectCli) {
   const fn = mode === "review" ? runCodexReview : runCodexExec;
   (async () => {
     // Direct CLI fallback honors Plus-first routing, quota fallback, non-Plus relay-only, and audit defaults
-    const { decideTaskRoute, parseModelRequest, normalizeRoute, resolveRoutingConfig } = await import(
+    const { decideTaskRoute, parseModelRequest, normalizeRoute, resolveRoutingConfig, taskProfile } = await import(
       "./routing-policy.mjs"
     );
     const { readAppServerRateLimits } = await import("./codex-app-client.mjs");
     const route = normalizeRoute(opts.route);
-    const requestedModel = opts.model ?? (mode === "review" && route !== "local" ? "astra" : undefined);
+    const profile = taskProfile({ ...opts, route, kind: mode });
+    const requestedModel = profile.model;
     const spec = parseModelRequest(requestedModel);
     const needsQuota =
       !spec.isLocal &&
@@ -750,7 +753,7 @@ if (isDirectCli) {
       route !== "relay" &&
       !(route === "auto" && spec.explicitChannel === "relay");
     const quota = needsQuota ? await readAppServerRateLimits({ requestTimeoutMs: 12_000 }).catch(() => null) : null;
-    const defaultEffort = mode === "review" ? DEFAULT_AUDIT_REASONING_EFFORT : DEFAULT_REASONING_EFFORT;
+    const defaultEffort = profile.effort;
     const resolvedEffort = normalizeReasoningEffort(opts.reasoningEffort, defaultEffort);
     const decision = decideTaskRoute({
       model: requestedModel,

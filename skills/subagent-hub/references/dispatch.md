@@ -14,7 +14,7 @@
 | **Tier 0B · Local Agent Sandbox (Opt-In Offline Only)** | `subagent_delegate(model: "local", sandbox: "read-only" \| "workspace-write", reasoningEffort: "low")` | **Local `\$0`** · Offline · 1-slot serial · Freeform `apply_patch` | **Opt-in offline-only** exploration or tightly scoped local-only mechanical edits when data cannot leave the machine | **Do NOT use as a routine coding, refactor, or Plus-saving backend.** Small-expression accuracy does not generalize to autonomous multi-file edits. Keep `read-only` unless offline policy mandates local writes; any `workspace-write` requires strict `allowedPaths`/`protectUi: true` + `worktree: true` + independent executable tests. No parallel fan-out; no images. |
 | **Tier 1 · Cloud primary (`sol`)** | `subagent_delegate` with `model: "sol", route: "auto"` | Eligible subscription first, otherwise configured relay | Multi-file implementation, concurrency, independent checks and multimodal input | Check `subagent_quota` for large batches. Do not authorize an unapproved relay by assuming `auto` means subscription only. |
 | **Tier 2 · Cloud Scout & Batch (`terra`)** | `subagent_batch` / `subagent_delegate(model: "terra", sandbox: "read-only", preset: "scout", reasoningEffort: "low"\|"medium")` | Plus subscription with relay fallback | Parallel factual `file:line` inventories, references and impact analysis; isolated mechanical edits only with a precise spec | Keep small lookups in `fastsh`; Gemini owns decisions and the detailed implementation plan. Sol or Astra may investigate root causes. |
-| **Tier 3 · Cloud Audit & Escalation (`astra`)** | `subagent_review` / `subagent_delegate(preset: "audit-strict")` (default `gpt-6.3-astra`, `reasoningEffort: "medium"`) or explicit `model: "astra"` | Eligible subscription first (`gpt-6.3-astra`), otherwise configured relay (`my-codex/gpt-6.3-astra`) | Dedicated code review & strict audits (default `medium`), plus stubborn root-cause bugs or deep architectural knots (`high`/`xhigh`) | Use `preset: "audit-strict"` on a read-only **delegate**, not on `subagent_review`. Raise effort above `medium` only when warranted; check `subagent_quota` for large batches. |
+| **Tier 3 · Astra** | critical-review or audit-strict | Subscription first with approved relay fallback | Important reviews and strict audits | Automatic ceiling medium. Higher effort only by explicit user request. |
 
 ## Dispatch, wait and integrate
 
@@ -50,7 +50,7 @@
    - After independent verification use `subagent_worktree_integrate({ jobId, mode: "check" })` → `mode: "apply", cleanupAfter: false`.
 4. **Step 4 — Plain-Language Acceptance Reflow (Gemini Only)**: Verify `[Route: ...]`, `[GitDiffStat]`, `[ScopeViolation]`, `[VerificationSignal]`, and `[Tokens: ...]`, then report concisely to the user.
 
-## Primary MCP Tools (`subagent-hub` v4.0.0)
+## Primary MCP Tools (`subagent-hub` v4.1.0)
 
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.
 - `subagent_delegate`: sandboxed task with `worktreePolicy`, `strictVerification`, path guards, `contractFiles`, `upstreamJobIds`, `preset`, `route`, `reasoningEffort`, `images` (cloud only), `outputSchema`, `timeoutSec` and `idleTimeoutSec`. For a persistent `sessionKey`, `action` can be `run`, `compact`, `fork` (requires `targetSessionKey`) or `close`. A busy key must not be used concurrently.
@@ -58,7 +58,7 @@
 - `subagent_wait`: use `jobId` for one task, `jobIds` for 1–16 tasks with `mode: "any" | "all"`, or `jobId` plus `resultOffset` for an already paged result.
 - `subagent_worktree_integrate`: Conflict-check and integrate detached Git worktree edits (`jobId` or `sessionKey`, `mode: "check" | "apply" | "cherry-pick"`, `cleanupAfter`).
 - `subagent_worktree_cleanup`: Remove a managed detached Git worktree (`jobId` or `sessionKey`, `force`; blocks accidental loss of unintegrated commits when `force: false`).
-- `subagent_review`: Non-interactive Git diff review (dedicated audit default: `astra` → `gpt-6.3-astra` Plus-first / `my-codex/gpt-6.3-astra` fallback, `reasoningEffort: "medium"`; also accepts `"sol"`, `"terra"`, `"local"`, supports `upstreamJobIds`, `uncommitted`, `base`, `commit`).
+- `subagent_review` defaults to Sol medium. Pass `taskType: "critical-review"` for Astra medium. Supports upstreamJobIds, uncommitted, base and commit.
 - `subagent_quota`: Live Plus 5h/weekly quota (with cross-process SQLite reservation) + Magpie gateway + passive Local Strata health probe & preflight estimator.
 - `subagent_trace`: Paginated chronological execution trace (`jobId`, `types`, `offset`, `limit`).
 - `subagent_sessions`: Active/recent jobs, persistent sessions, persisted `directSessions`, warm workers, and local 1-slot queue state.

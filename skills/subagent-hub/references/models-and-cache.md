@@ -1,4 +1,4 @@
-# Subagent Hub 4.0.0 · Models, routing and estimates
+# Subagent Hub 4.1.0 · Models, routing and estimates
 
 ## What the plugin requests
 
@@ -9,13 +9,13 @@ These are plugin aliases and configured identifiers, not a guarantee that a prov
 | `local`, `qwen4`, `strata` | `SUBAGENT_LOCAL_MODEL`, default `qwen4-35b-a3b-compact` | None | Local Agent via Codex. For direct HTTP, use `subagent_direct` with the configured model or its actual server ID, not a cloud alias. |
 | `sol` | `gpt-6.2-sol` | `my-codex/gpt-6.2-sol` | Default cloud implementation, synthesis and independent checks |
 | `terra` | `gpt-6.1-terra` | `my-codex/gpt-6.1-terra` | Read-only repository mapping and specified mechanical edits |
-| `astra` | `gpt-6.3-astra` | `my-codex/gpt-6.3-astra` | Dedicated default for `subagent_review` and `preset: "audit-strict"` (`reasoningEffort: "medium"`), plus explicit deep escalation |
+| `astra` | `gpt-6.3-astra` | `my-codex/gpt-6.3-astra` | Dedicated default for `taskType: "critical-review"` and `preset: "audit-strict"` (`reasoningEffort: "medium"`), plus explicit deep escalation |
 | `luna` | `gpt-6-luna` | `my-codex/gpt-6-luna` | Explicit task choice; dashboard translation always uses the relay |
 
 - `route: "auto"` uses the eligibility and quota checks below for dual-route models. An explicit `my-codex/...` model under `auto` pins the relay. Use `route: "subscription"` when relay use is not authorized.
 - A forced subscription still requires a verified eligible account and permitted usage. It may override the reserve threshold or proceed with unverified windows. This is not evidence of sufficient quota. Explicit `relay` requires a configured provider.
 - Local models reject forced subscription or relay and image input. Astra is a dual-route cloud family (Plus subscription `gpt-6.3-astra` first, automatic `my-codex/gpt-6.3-astra` fallback) and rejects local routes (`route: "local"` or `local/` prefix). Other recognized custom provider IDs use `channel: "custom"` and cannot be forced through the subscription.
-- Hub exposes `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` and `ultra` for agent/review requests, defaulting to `high` on general cloud tasks and `medium` for dedicated audit/review tasks (`subagent_review` and `preset: "audit-strict"` on `gpt-6.3-astra`). This is the request schema, not a per-provider capability matrix.
+- Use taskType to select a profile. Default and routine Git reviews use Sol medium. Scout uses Sol low. Strict audit and critical-review use Astra medium. Higher manual tiers require an explicit user request. Model availability depends on the provider.
 
 ## Local Strata Qwen4 Operating Notes (`127.0.0.1:8080`)
 

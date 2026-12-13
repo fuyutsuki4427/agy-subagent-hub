@@ -495,7 +495,10 @@ if (process.argv.includes("--mock-app-server")) {
             .join("|");
           fs.writeFileSync(path.join(t.cwd, "diamond-join.txt"), joined);
         }
-        const reply = textInput.includes("[MOCK_BLOCK]") && !textInput.includes("Astra: resolve") ? "[NEEDS_ASTRA] test evidence" : JSON.stringify({
+        const reply = textInput.includes("[MOCK_REPAIR]") && !textInput.includes("Repair pass:") && !textInput.includes("[MISSING_DEP]")
+          ? "[TEST_REPAIR] assertion failed"
+          : textInput.includes("[MOCK_BLOCK]") && !textInput.includes("Resolve this blocker")
+          ? "[TECHNICAL_BLOCKER] test evidence" : JSON.stringify({
           reviewedFile: textInput.endsWith("[SNAPSHOT_REVIEW]")
             ? fs.readFileSync(path.join(t.cwd, "derived.txt"), "utf8")
             : textInput.endsWith("[DIAMOND_JOIN]")
@@ -1952,7 +1955,7 @@ if (process.argv.includes("--mock-app-server")) {
     };
     client = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
 
-    await test("Host grants, blocked relay, compact schemas and clean Astra escalation", async () => {
+    await test("Host grants, blocked relay, compact schemas and single-step escalation", async () => {
       const grant = { projects: [{ cwd: tmpGitDir, networkAccess: true, extraWriteRoots: [tmpDataDir] }], dailyUsd: 0 };
       const peer = createMcpClient({ ...mockEnv, SUBAGENT_POLICY_JSON: JSON.stringify(grant) }, ["--data-dir", tmpDataDir]);
       try {
@@ -1975,7 +1978,11 @@ if (process.argv.includes("--mock-app-server")) {
         const blocked = await peer.callTool("subagent_review", { cwd: tmpGitDir, route: "relay" });
         assert.match(blocked.content[0].text, /budget exhausted/);
         const upgrade = await peer.callTool("subagent_delegate", { cwd: tmpGitDir, model: "sol", prompt: "[MOCK_BLOCK]", autoEscalate: true });
-        assert.match(upgrade.content[0].text, /Model: gpt-6.3-astra/);
+        assert.match(upgrade.content[0].text, /Model: gpt-6\.2-sol \| Reasoning: high/);
+        for (const [taskType, expected] of [["routine", "gpt-6.2-sol | Reasoning: medium"], ["complex", "gpt-6.3-astra | Reasoning: medium"]]) {
+          const result = await peer.callTool("subagent_delegate", { cwd: tmpGitDir, taskType, prompt: "[MOCK_BLOCK]", autoEscalate: true });
+          assert.ok(result.content[0].text.includes(expected), result.content[0].text);
+        }
         const paidRetry = await peer.callTool("subagent_delegate", {
           cwd: tmpGitDir, model: "sol", prompt: "[USAGE_LIMIT_ON_SUBSCRIPTION]",
         });
@@ -1986,8 +1993,15 @@ if (process.argv.includes("--mock-app-server")) {
         });
         assert.equal(repaired.isError, false, repaired.content[0].text);
         assert.match(repaired.content[0].text, /Repair pass:/);
+        assert.match(repaired.content[0].text, /Reasoning: high/);
         const repairedId = /Job: ([0-9a-f-]+)/.exec(repaired.content[0].text)[1];
         await peer.callTool("subagent_worktree_cleanup", { jobId: repairedId });
+        const missingDep = await peer.callTool("subagent_delegate", {
+          cwd: tmpGitDir, prompt: "[MOCK_REPAIR] [MISSING_DEP]", sandbox: "workspace-write",
+          worktree: true, autoEscalate: true, strictVerification: true, onViolation: "fail",
+        });
+        assert.equal(missingDep.isError, true);
+        assert.doesNotMatch(missingDep.content[0].text, /Repair pass:/);
         const report = await peer.callTool("subagent_quota", { cwd: tmpGitDir, includePolicy: true });
         assert.equal(report.structuredContent.executionPolicy.networkAccess, true);
         const brief = await peer.callTool("subagent_quota", { brief: true });
@@ -3065,7 +3079,7 @@ if (process.argv.includes("--mock-app-server")) {
         prompt: "Audit default model check",
       });
       assert.equal(reviewDefaultRes.isError, false, reviewDefaultRes.content[0].text);
-      assert.match(reviewDefaultRes.content[0].text, /Model: gpt-6\.3-astra \| Reasoning: medium/);
+      assert.match(reviewDefaultRes.content[0].text, /Model: gpt-6\.2-sol \| Reasoning: medium/);
       assert.match(reviewDefaultRes.content[0].text, /\[Route: subscription \(plus\)/);
 
       const qReview = await client.callTool("subagent_quota", {
@@ -3073,9 +3087,30 @@ if (process.argv.includes("--mock-app-server")) {
       });
       assert.equal(qReview.isError ?? false, false);
       assert.equal(qReview.structuredContent.channel, "subscription");
-      assert.equal(qReview.structuredContent.model, "gpt-6.3-astra");
+      assert.equal(qReview.structuredContent.model, "gpt-6.2-sol");
       assert.equal(qReview.structuredContent.estimate.factors.reasoningEffort, "medium");
 
+      const important = await client.callTool("subagent_review", { cwd: tmpGitDir, taskType: "critical-review" });
+      assert.match(important.content[0].text, /Model: gpt-6\.3-astra \| Reasoning: medium/);
+      for (const [fields, model, effort] of [
+        [{}, "gpt-6.2-sol", "medium"],
+        [{ preset: "scout" }, "gpt-6.2-sol", "low"],
+        [{ taskType: "routine" }, "gpt-6.2-sol", "low"],
+        [{ taskType: "complex" }, "gpt-6.2-sol", "high"],
+        [{ taskType: "batch-scan" }, "gpt-6.1-terra", "low"],
+        [{ taskType: "document" }, "gpt-6.1-terra", "medium"],
+        [{ model: "astra", taskType: "complex" }, "gpt-6.3-astra", "medium"],
+      ]) {
+        const q = await client.callTool("subagent_quota", fields);
+        assert.equal(q.structuredContent.model, model);
+        assert.equal(q.structuredContent.estimate.factors.reasoningEffort, effort);
+        const r = await client.callTool("subagent_delegate", { ...fields, cwd: tmpGitDir, prompt: "check" });
+        assert.ok(r.content[0].text.includes(model + " | Reasoning: " + effort), r.content[0].text);
+      }
+      const relayed = await client.callTool("subagent_delegate", {
+        cwd: tmpGitDir, taskType: "complex", route: "relay", autoEscalate: true, prompt: "[MOCK_BLOCK]",
+      });
+      assert.match(relayed.content[0].text, /my-codex\/gpt-6\.3-astra \| Reasoning: medium/);
       const qAuditStrict = await client.callTool("subagent_quota", {
         preset: "audit-strict",
         sandbox: "read-only",
@@ -3281,6 +3316,21 @@ if (process.argv.includes("--mock-app-server")) {
       assert.match(followup.content[0].text, /Route: subscription/);
     });
 
+    await test("Batch delegates and reviews use the same task profiles", async () => {
+      const response = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir, waitMs: 90000, maxConcurrency: 1, tasks: [
+          { id: "facts", taskType: "batch-scan", prompt: "scan" },
+          { id: "small", taskType: "routine", prompt: "small" },
+          { id: "critical", taskType: "critical-review", kind: "review", prompt: "audit" },
+        ],
+      });
+      assert.equal(response.isError, false, response.content[0].text);
+      const tasks = response.structuredContent.tasks;
+      assert.match(tasks[0].output, /gpt-6\.1-terra \| Reasoning: low/);
+      assert.match(tasks[1].output, /gpt-6\.2-sol \| Reasoning: low/);
+      assert.match(tasks[2].output, /gpt-6\.3-astra \| Reasoning: medium/);
+    });
+
     await test("Snapshot DAG composes two isolated parents and reviews the exact downstream checkout", async () => {
       const response = await client.callTool("subagent_batch", {
         cwd: tmpGitDir, maxConcurrency: 2, waitMs: 90000,
@@ -3294,7 +3344,7 @@ if (process.argv.includes("--mock-app-server")) {
       const tasks = response.structuredContent.tasks;
       assert.equal(response.isError, false, JSON.stringify(tasks.map((task) => [task.id, task.status, task.ok ? "" : task.output])));
       const reviewed = JSON.parse(tasks[3].output.split("\n").at(-1));
-      assert.match(tasks[3].output, /Model: gpt-6\.3-astra \| Reasoning: medium/);
+      assert.match(tasks[3].output, /Model: gpt-6\.2-sol \| Reasoning: medium/);
       assert.equal(reviewed.reviewedFile, "parent+other");
       assert.equal(path.resolve(reviewed.cwd).toLowerCase(), path.resolve(tasks[2].worktreePath).toLowerCase());
       assert.equal(fs.existsSync(path.join(tmpGitDir, "derived.txt")), false);

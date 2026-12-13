@@ -1277,7 +1277,7 @@ const MAGPIE_SHORTHANDS = Object.freeze([
     relayModel: ASTRA_RELAY_MODEL,
     relayOnly: false,
     role: "audit_and_escalation",
-    note: "Dedicated audit default (subagent_review / preset='audit-strict', default effort='medium') & escalation: Plus subscription first (gpt-6.3-astra), auto-fallback to my-codex/gpt-6.3-astra",
+    note: "Strict audit default (critical-review / audit-strict, medium) & escalation: Plus subscription first (gpt-6.3-astra), auto-fallback to my-codex/gpt-6.3-astra",
   },
   {
     alias: "luna",

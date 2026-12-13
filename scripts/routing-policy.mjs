@@ -178,6 +178,38 @@ const KNOWN_ASTRA_ALIASES = new Set([
   "my-codex/gpt-6-astra",
 ]);
 
+export const TASK_TYPES = Object.freeze([
+  "routine", "batch-scan", "document", "standard", "complex", "critical-review",
+]);
+
+// Gemini classifies the task. Do not infer pricing decisions from untrusted prompt text.
+export function taskProfile({ taskType, kind = "delegate", preset, model, route } = {}) {
+  if (taskType !== undefined && !TASK_TYPES.includes(taskType)) throw Error("Unknown taskType: " + taskType);
+  const strict = preset === "audit-strict" || taskType === "critical-review";
+  const review = kind === "review" || strict;
+  const batch = !review && (taskType === "batch-scan" || taskType === "document");
+  const selected = model ?? (route === "local" ? undefined : strict ? "astra" : batch ? "terra" : "sol");
+  const spec = parseModelRequest(selected);
+  let effort = "medium";
+  if (!review && !spec.isAstra) {
+    if (spec.family === "terra") effort = taskType === "document" ? "medium" : "low";
+    else if (taskType === "complex") effort = "high";
+    else if (preset === "scout" || taskType === "routine" || taskType === "batch-scan") effort = "low";
+  }
+  return { model: selected, effort };
+}
+
+export function nextSolAttempt(channel, model, effort) {
+  if (!["subscription", "relay"].includes(channel) ||
+      model !== (channel === "relay" ? DEFAULT_RELAY_MODEL : DEFAULT_SUBSCRIPTION_MODEL)) return null;
+  if (effort === "low") return { model, effort: "medium" };
+  if (effort === "medium") return { model, effort: "high" };
+  if (effort === "high") return {
+    model: channel === "relay" ? ASTRA_RELAY_MODEL : ASTRA_SUBSCRIPTION_MODEL, effort: "medium",
+  };
+  return null;
+}
+
 /**
  * True when a task is a dedicated audit/review operation (`kind === "review"` or `preset === "audit-strict"`).
  */
@@ -463,7 +495,7 @@ export function evaluateSubscriptionStatus(quota, config = resolveRoutingConfig(
 export function estimateTaskQuotaCost(
   {
     family = "sol",
-    reasoningEffort = "high",
+    reasoningEffort,
     sandbox = "read-only",
     preset = "default",
     kind = "delegate",
@@ -477,7 +509,7 @@ export function estimateTaskQuotaCost(
 ) {
   const normalizedFamily = MODEL_WEIGHT_BY_FAMILY[family] !== undefined ? family : "other";
   const modelWeight = MODEL_WEIGHT_BY_FAMILY[normalizedFamily];
-  const effortKey = String(reasoningEffort || "high").trim().toLowerCase();
+  const effortKey = String(reasoningEffort || taskProfile({ model: family, preset, kind }).effort).trim().toLowerCase();
   const effortBase5hPct = EFFORT_BASE_5H_PCT[effortKey] ?? EFFORT_BASE_5H_PCT.high;
 
   const presetKey = String(preset || "default").trim().toLowerCase();
@@ -551,7 +583,8 @@ export function estimateTaskQuotaCost(
 export function decideTaskRoute({
   model,
   route = "auto",
-  reasoningEffort = "high",
+  reasoningEffort,
+  taskType,
   sandbox = "read-only",
   preset = "default",
   kind = "delegate",
@@ -565,7 +598,9 @@ export function decideTaskRoute({
   config = resolveRoutingConfig(),
 } = {}) {
   const requestedRoute = normalizeRoute(route);
-  const spec = parseModelRequest(model);
+  const profile = taskProfile({ model, taskType, kind, preset, route: requestedRoute });
+  reasoningEffort ??= profile.effort;
+  const spec = parseModelRequest(profile.model);
   const subStatus = evaluateSubscriptionStatus(quota, config);
 
   const inFlight5hPct = round1(Math.max(0, Number(inFlightReservation?.estimated5hPct) || 0));

@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.0.0)
+# AGY Subagent Hub (`subagent-hub` v4.1.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -8,10 +8,27 @@
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
 
+## 4.1.0 任务分档
+
+Gemini 制定方案后选择 `taskType`，无需重复填写模型和思考强度。单任务、批量步骤、审查、额度预检和 CLI 的 `--task-type` 使用相同分类。简单文件定位优先使用 fastsh。
+
+| taskType | 执行档位 | 任务 |
+|---|---|---|
+| routine | Sol low | 简单调查、安装、配置、小改动、编译、Git 操作 |
+| batch-scan | Terra low | 批量并行检索 |
+| document | Terra medium | 简单文档整理 |
+| standard（默认） | Sol medium | 调用链、开发、测试编写、排错、技术文档、普通审查 |
+| complex | Sol high | 复杂重构、算法、并发和顽固故障 |
+| critical-review | Astra medium | 重要独立审查、安全与发布审计 |
+
+普通审查默认 Sol medium。保留 `preset: "audit-strict"` 的 Astra medium 和 `preset: "scout"` 的 Sol low。显式模型、已有会话模型和手动强度优先。Astra high 及更高档位仅按用户明确要求选择。Luna 翻译保持 low。本地任务保持独立。
+
+开启 `autoEscalate` 后，每个符合条件的 Sol 任务最多前进一步。Sol low → Sol medium → Sol high → Astra medium。严格隔离测试修复和技术阻塞共用一次机会。保持当前通道、截止时间和预算，详情见[执行策略](skills/subagent-hub/references/execution.md)。
+
 ## 4.0.0 升级要点
 
 - Gemini 编写详细实施方案、接口约定和验收标准。Sol 按方案负责非前端调查、实现、构建与排错。遇到需要改变方案的情况交回 Gemini。
-- 单次或批量委派可启用 `autoEscalate:true`。新的严格验证独立工作树在测试失败且范围核对通过后可再修复一次。Sol 报告技术阻塞时，只读或经检查无改动的任务可在原通道交给 Astra 一次。扩权任务不自动重放。
+- 支持隔离工作树内的测试修复。扩权任务不自动重放。当前升级规则见上表。
 - 默认只读或工作区写入。可信项目可按次申请联网下载、安装依赖或增写指定目录。主机二进制升级使用一次性授权、哈希核验、同目录备份和版本检查。按项目禁用中转并配置单任务和每日估算预算。详见[权限与费用配置](skills/subagent-hub/references/execution.md)。
 - 主说明只保留高频规则。MCP 默认精简长描述，保留所有参数与校验。设置 `SUBAGENT_VERBOSE_TOOLS=1` 可恢复完整描述。调用 `subagent_quota` 时传 `brief:true` 获取摘要，传 `cwd` 和 `includePolicy:true` 查看授权与维护记录。
 
@@ -34,10 +51,10 @@
   - **Tier 0B · Local Agent (`subagent_delegate` + `model:"local"`)**：通过 Codex 执行器接入 Strata，按需使用工具；不自动回退至云模型。与直连共用单个推理槽位，面板翻译不占用该槽位。
   - **Tier 1 · Cloud Primary (`sol`)**：`auto` 先检查订阅资格、两个额度窗口和并发预占；不满足时改走 `my-codex` 中转。运行中触发限额时只对满足重试条件的任务回退，详见[路由与估算](skills/subagent-hub/references/models-and-cache.md)。
   - **Tier 2 · Cloud Scout & Batch (`terra`)**：低权重并行只读仓库侦察（`preset: "scout"`）与确定性批量改动。
-  - **Tier 3 · Cloud Audit & Escalation (`astra`)**：专用审计默认通道（`subagent_review` 与 `preset: "audit-strict"` 默认 `gpt-6.3-astra` + `medium` 思考强度）及顽固问题升级通道，支持 Plus 订阅优先并在额度不足时自动回退至 `my-codex/gpt-6.3-astra` 中转。
+  - **Tier 3 · Cloud Audit & Escalation (`astra`)**：专用审计默认通道（`critical-review` 与 `preset: "audit-strict"` 默认 `gpt-6.3-astra` + `medium` 思考强度）及顽固问题升级通道，支持 Plus 订阅优先并在额度不足时自动回退至 `my-codex/gpt-6.3-astra` 中转。
 - **DAG 并行编排与自动交接**：`subagent_batch` 支持 1–12 个任务。`dependsOn` 等待上游成功，`upstreamJobIds` 引用已完成的工件。文本交接会占用下游输入上下文，代码状态交接另用 `dependencyMode`。
 - **Git 工作树隔离**：多写者批次默认要求独立工作树。`subagent_worktree_integrate` 提供 `check` / `apply` / `cherry-pick`，分别返回合入、回执、清理状态。工作树从提交创建，不包含主仓未提交的改动。
-- **前端由 Gemini 独立完成**。设计、组件、交互、状态管理、客户端接口接入、调试、测试和视觉验收均由 Gemini 执行。纯前端任务不派单。混合任务先约定接口，前后端混写的文件留给 Gemini。允许上云的非前端任务默认交给 Sol 按 Gemini 的详细实施方案调查、实现、测试和修复，疑难问题与独立审查交给 Astra，最后由 Gemini 验收。
+- **前端由 Gemini 独立完成**。设计、组件、交互、状态管理、客户端接口接入、调试、测试和视觉验收均由 Gemini 执行。纯前端任务不派单。混合任务先约定接口，前后端混写的文件留给 Gemini。允许上云的非前端任务默认交给 Sol 按 Gemini 的详细实施方案调查、实现、测试和修复，疑难问题先由 Sol high 处理，重要独立审查交给 Astra medium，最后由 Gemini 验收。
 - **写入范围**。单任务和批量任务的 `workspace-write` 默认开启 `protectUi`，覆盖常见 UI 文件及 `frontend/`、`front-end/` 等目录。Gemini 派单时应同时指定后端 `allowedPaths`、项目特有的前端 `forbiddenPaths`、独立工作树和 `onViolation: "fail"`。直接调用 MCP 省略违规策略时仍为 `warn`。检查基于 Git 差异，无法拦截所有写入。兼容参数 `protectUi: false` 和 `allowUiPaths` 仍可显式调整范围。
 - **三角色可视化调度台 (`sidecars/subagent_viz`) + MCP App 伴侣卡 (`subagent_open_monitor`)**：
   - `Gemini` ⇄ `GPT` ⇄ `Qwen4` 三角色群聊流与 14 套状态表情

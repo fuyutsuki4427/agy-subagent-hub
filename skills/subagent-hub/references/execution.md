@@ -1,4 +1,4 @@
-# Execution policy · 4.0
+# Execution policy · 4.1
 
 ## Dispatch
 
@@ -10,7 +10,7 @@ Gemini writes the detailed plan and acceptance criteria before delegating. Keep 
 
 ## Failure handling
 
-Use `autoEscalate:true` for an ordinary fresh Sol assignment without a session, extended access or output schema. On a strict writer with a new isolated worktree, an observed failing final test can trigger one repair pass from the current checkout after scope checks. A leading `[NEEDS_ASTRA]` requests one high-effort Astra attempt on the same channel if read-only or verified unchanged. All attempts share the original deadline. A dirty checkout requires inspection. Never automatically repeat an install or bypass authorization. Use `subagent_review` for independent Astra review.
+For fresh ordinary Sol tasks use autoEscalate=true. Sessions, extended grants and output schemas are excluded. Only one step is available per job on its current channel, under the original deadline and budget. Sol low advances to Sol medium, Sol medium to Sol high, Sol high to Astra medium. A technical blocker requires read-only access or a verified clean baseline. A test failure explicitly reported as a code defect with [TEST_REPAIR] can instead use the same step for a scoped repair in a new strict detached worktree. Do not escalate permission, network, quota or missing dependency errors. Return unresolved issues to Gemini. Routine subagent_review uses Sol medium. Select critical-review for independent Astra medium review.
 
 ## Host configuration
 

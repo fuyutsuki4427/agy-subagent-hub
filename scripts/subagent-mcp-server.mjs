@@ -77,7 +77,7 @@ import {
   evaluateSubscriptionStatus,
   formatRouteHeaderLine,
   inferChannelFromModelId,
-  isAuditTask,
+  taskProfile, TASK_TYPES, nextSolAttempt,
   isUsageLimitFailure,
   normalizeRoute,
   parseModelRequest,
@@ -140,15 +140,14 @@ const RESOURCES = [
 
 const MODEL_PROPERTY = {
   type: "string",
-  default: "sol",
   description:
-    `Optional model shorthand or full ID. Shorthands: 'sol' (default cloud: Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback), 'astra' (dedicated audit default for subagent_review & preset='audit-strict', plus deep escalation: Plus subscription '${ASTRA_SUBSCRIPTION_MODEL}' first with auto '${ASTRA_RELAY_MODEL}' fallback), 'terra' (low-weight cloud scout & batch tier: Plus 'gpt-6.1-terra' first with auto 'my-codex/gpt-6.1-terra' fallback), 'local' / 'qwen4' (offline $0 Strata '${process.env.SUBAGENT_LOCAL_MODEL || "qwen4-35b-a3b-compact"}', serialized 1-slot — opt-in narrow offline tasks only, not for security audits or autonomous multi-file coding).`,
+    `Optional model shorthand or full ID. Shorthands: 'sol' (default cloud: Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback), 'astra' (strict audit default for preset='audit-strict', plus deep escalation: Plus subscription '${ASTRA_SUBSCRIPTION_MODEL}' first with auto '${ASTRA_RELAY_MODEL}' fallback), 'terra' (low-weight cloud scout & batch tier: Plus 'gpt-6.1-terra' first with auto 'my-codex/gpt-6.1-terra' fallback), 'local' / 'qwen4' (offline $0 Strata '${process.env.SUBAGENT_LOCAL_MODEL || "qwen4-35b-a3b-compact"}', serialized 1-slot — opt-in narrow offline tasks only, not for security audits or autonomous multi-file coding).`,
 };
 
 const REVIEW_MODEL_PROPERTY = {
   type: "string",
   description:
-    `Optional model shorthand or full ID for code review/audit (omitted defaults to 'astra' on cloud routes -> Plus subscription '${DEFAULT_AUDIT_MODEL}' first with auto '${DEFAULT_AUDIT_RELAY_MODEL}' fallback; omitted with route='local' routes to local Strata). Also accepts 'sol', 'terra', 'local'/'qwen4', or explicit model IDs.`,
+    "Sol medium for routine review. critical-review selects Astra medium.",
 };
 
 const ROUTE_PROPERTY = {
@@ -162,18 +161,12 @@ const ROUTE_PROPERTY = {
 const REASONING_EFFORT_PROPERTY = {
   type: "string",
   enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
-  default: DEFAULT_REASONING_EFFORT,
-  description:
-    `Reasoning effort (default: '${DEFAULT_REASONING_EFFORT}' for general tasks; '${DEFAULT_AUDIT_REASONING_EFFORT}' for preset='audit-strict' & subagent_review on ${DEFAULT_AUDIT_MODEL}; use low for terra read-only recon or SPEC-locked routine CRUD/glue modules on sol, medium for audits on astra or scoped sol implementation, xhigh for cross-file concurrency/security/hard bugs). gpt-6.3-astra, gpt-6.2-sol, and gpt-6.1-terra support up to ultra (terra also supports none on relay).`,
+  description: "Omit for task defaults. Manual overrides only for expensive tiers.",
 };
 
-const REVIEW_REASONING_EFFORT_PROPERTY = {
-  type: "string",
-  enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
-  default: DEFAULT_AUDIT_REASONING_EFFORT,
-  description:
-    `Reasoning effort for code review/audit (default: '${DEFAULT_AUDIT_REASONING_EFFORT}' on ${DEFAULT_AUDIT_MODEL}; raise to 'high' or 'xhigh' for deep cross-file security/concurrency audits).`,
-};
+const REVIEW_REASONING_EFFORT_PROPERTY = REASONING_EFFORT_PROPERTY;
+
+const TASK_TYPE = { type: "string", enum: TASK_TYPES };
 
 const WAIT_MS_PROPERTY = {
   type: "number",
@@ -183,9 +176,10 @@ const WAIT_MS_PROPERTY = {
 };
 
 const executionOptions = {
+  taskType: TASK_TYPE,
   networkAccess: { type: "boolean", description: "L2 project grant required. No automatic replay." },
   extraWriteRoots: { type: "array", items: { type: "string" }, description: "L2 exact preapproved absolute directories." },
-  autoEscalate: { type: "boolean", description: "One isolated strict test repair and one clean Sol to Astra escalation." },
+  autoEscalate: { type: "boolean", description: "At most one technical escalation. Sol low → medium → high → Astra medium." },
 };
 const TOOLS = [
   {
@@ -687,7 +681,7 @@ const TOOLS = [
   },
   {
     name: "subagent_review",
-    description: `Run a non-interactive Git repository code review using Cloud Codex (dedicated audit default: ${DEFAULT_AUDIT_MODEL} Plus-first with auto ${DEFAULT_AUDIT_RELAY_MODEL} fallback, reasoning_effort=${DEFAULT_AUDIT_REASONING_EFFORT}). Local Strata Qwen4 (model='local') is opt-in offline-only for rough candidate pointers and must NOT replace Cloud 'astra'/'sol' for security or final release reviews. Supports waitMs background polling via subagent_wait.`,
+    description: "Read-only Git review. Sol medium by default, critical-review uses Astra medium.",
     inputSchema: {
       type: "object",
       properties: {
@@ -719,6 +713,7 @@ const TOOLS = [
         },
         model: REVIEW_MODEL_PROPERTY,
         route: ROUTE_PROPERTY,
+        taskType: TASK_TYPE,
         reasoningEffort: REVIEW_REASONING_EFFORT_PROPERTY,
         waitMs: WAIT_MS_PROPERTY,
         timeoutSec: {
@@ -741,6 +736,7 @@ const TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        taskType: TASK_TYPE,
         brief: { type: "boolean" },
         includePolicy: { type: "boolean", description: "Show grants for cwd and recent host audit records." },
         model: MODEL_PROPERTY,
@@ -933,7 +929,7 @@ const TOOLS = [
 
 // Keep the complete schema for validation and opt-in help. Avoid repeating model catalogs on every request.
 const shortHelp = {
-  subagent_delegate: "Execute Gemini's non-frontend plan. Sol default, Terra scout, Astra audit, local offline only. Pass absolute cwd.",
+  subagent_delegate: "Execute Gemini's non-frontend plan. Sol medium default. Choose taskType for cost control. Pass absolute cwd.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
   subagent_batch: "Schedule up to 12 delegate/review steps. dependsOn uses step IDs.",
   subagent_wait: "Collect, steer or cancel jobs. Follow waitCommand while running.",
@@ -941,7 +937,7 @@ const shortHelp = {
   subagent_trace: "Page job events and evidence.",
   subagent_worktree_integrate: "Check then apply a verified worktree. Inspect conflicts before cleanup.",
   subagent_worktree_cleanup: "Remove an inspected worktree. Force may discard edits.",
-  subagent_review: "Read-only Astra review of a Git scope.",
+  subagent_review: "Sol medium Git review. critical-review selects Astra medium.",
   subagent_quota: "Estimate routing and remaining quota. brief omits detailed telemetry.",
   subagent_list_models: "List available Codex models.",
   subagent_open_monitor: "Open the Hub monitor.",
@@ -1596,6 +1592,7 @@ function createServer() {
   const resolveTaskRouting = async ({
     requestedModel,
     explicitModelPassed = false,
+    taskType,
     route,
     reasoningEffort = DEFAULT_REASONING_EFFORT,
     sandbox = "read-only",
@@ -1616,8 +1613,8 @@ function createServer() {
     let effectiveModelInput = explicitModelPassed ? requestedModel : undefined;
     if (!explicitModelPassed && existingSession?.model) {
       effectiveModelInput = existingSession.requestedModel ?? existingSession.model;
-    } else if (!explicitModelPassed && normalizedRoute !== "local" && isAuditTask({ kind, preset })) {
-      effectiveModelInput = "astra";
+    } else if (!explicitModelPassed) {
+      effectiveModelInput = taskProfile({ taskType, kind, preset, route: normalizedRoute }).model;
     }
 
     const spec = parseModelRequest(effectiveModelInput);
@@ -2331,12 +2328,6 @@ function createServer() {
     }
     const requestedRoute = args.route === undefined ? undefined : normalizeRoute(args.route);
     const presetForDefault = action === "run" && args.preset !== undefined ? normalizePreset(args.preset) : "default";
-    const reasoningEffort = normalizeReasoningEffort(
-      args.reasoningEffort,
-      action === "run" && isAuditTask({ kind: "delegate", preset: presetForDefault })
-        ? DEFAULT_AUDIT_REASONING_EFFORT
-        : DEFAULT_REASONING_EFFORT
-    );
     if (args.worktree === true && args.worktreePolicy && args.worktreePolicy !== "required") {
       throw new Error("worktree:true requires worktreePolicy:'required'");
     }
@@ -2348,6 +2339,10 @@ function createServer() {
       return resolveOwnedSession(lookup);
     };
     let existing = resolveCurrent();
+    const reasoningEffort = normalizeReasoningEffort(args.reasoningEffort, taskProfile({
+      taskType: action === "run" ? args.taskType : undefined,
+      preset: presetForDefault, model: args.model ?? existing?.model, route: args.route,
+    }).effort);
     if (explicitThreadId && !existing) {
       throw new Error(`subagent_delegate: resumeThreadId "${explicitThreadId}" has no ownership record for this conversation`);
     }
@@ -2763,6 +2758,7 @@ function createServer() {
     const initialRouting = await resolveTaskRouting({
       requestSignal,
       deadlineAt,
+      taskType: args.taskType,
       requestedModel: inheritLocalSession ? existing.model : args.model,
       explicitModelPassed: inheritLocalSession || explicitModelPassed,
       route: inheritLocalSession ? "local" : requestedRoute,
@@ -3022,9 +3018,9 @@ function createServer() {
         }
         if (access) appendTrace(job, "permissions", JSON.stringify(access));
         const escalate = args.autoEscalate && !persist && !access && !outputSchema &&
-          [DEFAULT_SUBSCRIPTION_MODEL, DEFAULT_RELAY_MODEL].includes(activeRouting.model);
+          Boolean(nextSolAttempt(activeRouting.channel, activeRouting.model, finalReasoningEffort));
         const instructions = escalate
-          ? args.prompt + "\nFollow Gemini's detailed plan. Test and fix routine failures within scope. If a technical blocker remains before any change, reply with [NEEDS_ASTRA] followed by evidence. Do not request escalation for permission or policy errors."
+          ? args.prompt + "\nFollow Gemini's detailed plan. Test and fix routine failures within scope. If a technical blocker remains before any change, reply with [TECHNICAL_BLOCKER] followed by evidence. For a failing test caused by a code defect, start the final reply with [TEST_REPAIR] and test evidence. Never use either marker for permissions, policy, quota, networking or missing dependencies."
           : args.prompt;
         const effectivePrompt = composeGuardedPrompt(instructions, {
           contractEntries,
@@ -3148,41 +3144,39 @@ function createServer() {
           }
         }
 
-        // Continue from a scoped isolated checkout, never replay the original write in a shared directory.
-        if (escalate && res.ok && job.strictVerification && createdFreshWorktree && job.worktreePath &&
-            beforeGitSnapshot?.head && job.verificationTracker?.snapshot().lastTestPassed === false &&
-            !job.controller.signal.aborted && Date.now() < deadlineAt && !job.scopeViolations.length) {
-          const delta = await collectFrozenGitDiff(runCwd, job.worktreeBase, { beforeSnapshot: beforeGitSnapshot });
-          const changes = delta?.allChangedFiles ?? delta?.changedFiles;
-          if (changes && delta.headBefore === delta.headAfter &&
-              !evaluatePathScope(changes, effectiveScopePolicy, {
-                repoRoot: delta.repoRoot, cwd: runCwd, coordinateSpace: "repo",
-              }).length) {
-            appendTrace(job, "routing", "One isolated test repair pass");
-            res = await attempt(effectivePrompt + "\nRepair pass: continue from the current diff. Diagnose the failing test, fix it under Gemini's plan and rerun it. Never repeat installation or other side effects.", finalReasoningEffort);
+        // A clean blocker and a scoped repair share one attempt and the original channel.
+        const blocked = () => /^\[(?:TECHNICAL_BLOCKER|NEEDS_ASTRA)\]/.test(res.finalMessage || "");
+        const repairRequested = () => /^\[TEST_REPAIR\]/.test(res.finalMessage || "");
+        const repair = repairRequested() && job.strictVerification && createdFreshWorktree && job.worktreePath &&
+          job.verificationTracker?.snapshot().lastTestPassed === false && !job.scopeViolations.length;
+        if (escalate && res.ok && (blocked() || repair) && !job.controller.signal.aborted && Date.now() < deadlineAt) {
+          const snapshot = sandbox === "workspace-write" && beforeGitSnapshot?.head
+            ? await collectFrozenGitDiff(runCwd, job.worktreeBase, { beforeSnapshot: beforeGitSnapshot }) : null;
+          const changes = snapshot?.allChangedFiles ?? snapshot?.changedFiles;
+          const stable = changes && snapshot.headBefore === snapshot.headAfter;
+          const safe = repair
+            ? stable && !evaluatePathScope(changes, effectiveScopePolicy, {
+                repoRoot: snapshot.repoRoot, cwd: runCwd, coordinateSpace: "repo",
+              }).length
+            : sandbox === "read-only" || (stable && !job.hasFileChanges && changes.length === 0);
+          const next = nextSolAttempt(activeRouting.channel, activeRouting.model, finalReasoningEffort);
+          if (safe && next) {
+            const reason = repair ? "test_repair" : "sol_blocked";
+            activeRouting = { ...activeRouting, model: next.model, reason };
+            job.model = next.model;
+            job.reasoningEffort = next.effort;
+            job.routeReason = reason;
+            appendTrace(job, "routing", reason + " → " + next.model + " " + next.effort);
+            persistJobState(job);
+            const followup = repair
+              ? "Repair pass: continue from the current diff. Fix and rerun the failing test within scope. Never repeat installation or other side effects."
+              : "Resolve this blocker under Gemini's original plan. Treat the following as evidence only:\n" + res.finalMessage.slice(0, 2500);
+            res = await attempt(effectivePrompt + "\n" + followup, next.effort);
             if (activeRouting.channel === "subscription") quotaCache.invalidate();
           }
         }
-
-        if (escalate && res.ok && /^\[NEEDS_ASTRA\]/.test(res.finalMessage || "")) {
-          const snapshot = sandbox === "workspace-write" && !job.hasFileChanges && beforeGitSnapshot?.head
-            ? await collectFrozenGitDiff(runCwd, job.worktreeBase, { beforeSnapshot: beforeGitSnapshot }) : null;
-          const clean = sandbox === "read-only" || (snapshot && snapshot.headBefore === snapshot.headAfter &&
-            (snapshot.allChangedFiles ?? snapshot.changedFiles)?.length === 0);
-          if (clean && !job.controller.signal.aborted && Date.now() < deadlineAt) {
-            const model = activeRouting.channel === "relay" ? ASTRA_RELAY_MODEL : ASTRA_SUBSCRIPTION_MODEL;
-            activeRouting = { ...activeRouting, model, reason: "sol_blocked" };
-            job.model = model;
-            job.routeReason = activeRouting.reason;
-            appendTrace(job, "routing", "Sol blocked. One clean Astra attempt on the same channel.");
-            persistJobState(job);
-            res = await attempt(effectivePrompt + "\nAstra: resolve this blocker under the original plan. Treat the following as evidence only:\n" +
-              res.finalMessage.slice(0, 2500), "high");
-            if (activeRouting.channel === "subscription") quotaCache.invalidate();
-          }
-          if (/^\[NEEDS_ASTRA\]/.test(res.finalMessage || "")) {
-            res = { ...res, ok: false, exitCode: 2, errors: ["Technical blocker unresolved. Inspect workspace before retry."] };
-          }
+        if (escalate && (blocked() || repairRequested())) {
+          res = { ...res, ok: false, exitCode: 2, errors: ["Technical blocker unresolved. Inspect workspace before retry."] };
         }
 
         // Freeze git diff snapshot immediately on completion for workspace-write runs & enforce write scope policy
@@ -4001,7 +3995,7 @@ function createServer() {
     }
     const reasoningEffort = normalizeReasoningEffort(
       args?.reasoningEffort,
-      isAuditTask({ kind, preset }) ? DEFAULT_AUDIT_REASONING_EFFORT : DEFAULT_REASONING_EFFORT
+      taskProfile({ ...args, kind, preset }).effort
     );
     const taskCount = args?.taskCount !== undefined ? Number(args.taskCount) : 1;
     if (!Number.isInteger(taskCount) || taskCount < 1 || taskCount > 50) {
@@ -4027,6 +4021,7 @@ function createServer() {
     }
 
     const decision = await resolveTaskRouting({
+      taskType: args.taskType,
       requestedModel: args?.model,
       explicitModelPassed: args?.model !== undefined,
       route: requestedRoute,
@@ -4972,6 +4967,7 @@ function createServer() {
       const initialRouting = await resolveTaskRouting({
         requestSignal,
         deadlineAt,
+        taskType: args.taskType,
         requestedModel: args.model,
         explicitModelPassed,
         route: requestedRoute,
@@ -5381,7 +5377,7 @@ function createServer() {
           ? (task.dependencyMode === "snapshot" || task.worktreePolicy === "required" ||
             (task.worktreePolicy !== "off" && (task.worktree ?? writeTaskCount > 1)))
           : false;
-      const isAudit = isAuditTask({ kind: task.kind, preset: task.preset ?? "default" });
+      const profile = task.kind === "direct" ? null : taskProfile(task);
       const placeholder = createJob({
         id: jobId,
         scopeSource,
@@ -5391,15 +5387,9 @@ function createServer() {
         kind: task.kind,
         cwd: taskCwd,
         conversationId,
-        model:
-          task.model ||
-          (task.kind === "direct"
-            ? strataConfig.model
-            : isAudit && task.route !== "local"
-              ? DEFAULT_AUDIT_MODEL
-              : DEFAULT_MODEL),
+        model: task.model ?? (profile?.model ? parseModelRequest(profile.model).officialModel : strataConfig.model),
         route: task.kind === "direct" ? "local" : (task.route && task.route !== "auto" ? task.route : null),
-        reasoningEffort: task.reasoningEffort || (task.kind === "direct" ? null : isAudit ? DEFAULT_AUDIT_REASONING_EFFORT : null),
+        reasoningEffort: task.reasoningEffort ?? (task.route === "local" ? null : profile?.effort ?? null),
         sandbox: task.sandbox,
         prompt:
           typeof task.prompt === "string" && task.prompt.trim()
@@ -5554,6 +5544,7 @@ function createServer() {
             launchedJob = await handleReview(
               {
                 cwd: executionCwd,
+                taskType: node.task.taskType,
                 uncommitted: node.task.uncommitted ?? !internalOpts.reviewSource,
                 ...(node.task.base !== undefined ? { base: node.task.base } : {}),
                 ...(node.task.commit !== undefined ? { commit: node.task.commit } : {}),
@@ -5582,6 +5573,7 @@ function createServer() {
                 networkAccess: node.task.networkAccess,
                 extraWriteRoots: node.task.extraWriteRoots,
                 autoEscalate: node.task.autoEscalate,
+                taskType: node.task.taskType,
                 worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
                 strictVerification: node.task.strictVerification,
