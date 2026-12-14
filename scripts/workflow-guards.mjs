@@ -728,6 +728,12 @@ export function classifyTestCommand(rawCmd) {
   return { isTest: true, ambiguousChained: chained, key: normalizedKey, subCwd };
 }
 
+export function isCargoBuild(command) {
+  const { cmd } = unwrapShellCommand(command);
+  return Boolean(cmd && !hasUnquotedShellChaining(cmd) &&
+    /^(?:"(?:[^"]*[\\/])?cargo(?:\.exe)?"|'(?:[^']*[\\/])?cargo(?:\.exe)?'|(?:\S*[\\/])?cargo(?:\.exe)?)\s+(?:\+\S+\s+)?(?:test|check|build)(?:\s|$)/i.test(cmd));
+}
+
 export function isTestLikeCommand(cmd) {
   const info = classifyTestCommand(cmd);
   return info.isTest && !info.ambiguousChained;

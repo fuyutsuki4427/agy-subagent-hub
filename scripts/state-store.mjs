@@ -378,6 +378,15 @@ const COORDINATOR_SCHEMA_SQL = `
     data_json TEXT NOT NULL
   );
 
+  CREATE TABLE IF NOT EXISTS scope_audits (
+    job_id TEXT PRIMARY KEY,
+    data_json TEXT NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS prune_scope_audit AFTER DELETE ON jobs
+  BEGIN
+    DELETE FROM scope_audits WHERE job_id = OLD.job_id;
+  END;
+
   CREATE TABLE IF NOT EXISTS job_artifacts (
     job_id TEXT PRIMARY KEY,
     conversation_id TEXT,
@@ -742,7 +751,7 @@ export function createStateStore({ dataDir }) {
     Boolean(db.prepare("SELECT 1 FROM pruned_jobs WHERE job_id = ?").get(jobId))
   );
 
-  const upsertJob = (jobRecord, { emitSignal = false, resultPayload = undefined } = {}) => {
+  const upsertJob = (jobRecord, { emitSignal = false, resultPayload = undefined, scopeAudit } = {}) => {
     const clean = sanitizePersistedJob(jobRecord);
     if (!clean) return null;
     const ts = Date.parse(clean.updatedAt || clean.startedAt) || Date.now();
@@ -765,6 +774,9 @@ export function createStateStore({ dataDir }) {
           clean.jobId,
           clean.jobId
         );
+        if (scopeAudit) {
+          db.prepare("INSERT OR REPLACE INTO scope_audits VALUES (?, ?)").run(clean.jobId, JSON.stringify(scopeAudit));
+        }
         pruneJobsInDb(db, false);
       });
     });

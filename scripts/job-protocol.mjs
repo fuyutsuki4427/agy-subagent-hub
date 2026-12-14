@@ -216,5 +216,7 @@ export function waitBudgetSec(jobs) {
     const remaining = job?.deadlineAt ? (job.deadlineAt - Date.now()) / 1000 : 900;
     return seconds + Math.max(1, remaining);
   }, 0);
-  return Math.min(2_147_483, Math.ceil(total) + 30);
+  const configured = Number(process.env.SUBAGENT_WAIT_SLICE_SEC ?? 240);
+  const slice = Number.isSafeInteger(configured) && configured >= 0 ? configured : 240;
+  return Math.min(slice || Infinity, 2_147_483, Math.ceil(total) + 30);
 }

@@ -5,7 +5,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { mock } from "node:test";
-import { createBuildCache, scheduleReminders, verificationInstructions } from "./delegate-policy.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { waitBudgetSec } from "./job-protocol.mjs";
+import { scopeSample, buildTools, createBuildCache, scheduleReminders, verificationInstructions } from "./delegate-policy.mjs";
 import { summarizeThroughput } from "./throughput.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCodexVizCollector, extractParentFollowups } from "../sidecars/subagent_viz/data-collector.mjs";
@@ -377,6 +379,18 @@ if (process.argv.includes("--mock-app-server")) {
               },
             },
           });
+        }
+        if (textInput.includes("[BUILD_TAURI]")) {
+          const out = process.env.CARGO_TARGET_DIR || path.join(t.cwd, "src-tauri/target");
+          fs.mkdirSync(out, { recursive: true });
+          fs.writeFileSync(path.join(out, "cache.bin"), "build");
+          for (const name of ["desktop", "windows"]) {
+            fs.writeFileSync(path.join(t.cwd, "src-tauri/gen/schemas", name + "-schema.json"), "{}");
+          }
+          send({ jsonrpc: "2.0", method: "item/completed", params: {
+            threadId: params.threadId, turnId, item: { id: "cargo_test", type: "commandExecution",
+              command: "cargo test --offline", exitCode: 0, status: "completed" },
+          }});
         }
         if (textInput.includes("[EDIT_CARD_ONLY]") && t.cwd) {
           fs.mkdirSync(path.join(t.cwd, "src", "components"), { recursive: true });
@@ -1995,6 +2009,57 @@ if (process.argv.includes("--mock-app-server")) {
       CODEX_DEFAULT_WAIT_MS: "20000",
     };
     client = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+
+    await test("Bound scope samples, override cache policy and slice waits independently", () => {
+      const sample = scopeSample(Array(6564).fill("x".repeat(400)), x => x);
+      assert.ok(sample.length < 2000 && sample.includes("scope_audits"));
+      assert.deepEqual(buildTools({ isolateCaches: [] }, tmpGitDir, "workspace-write"), []);
+      assert.deepEqual(buildTools({ verificationCommands: ["cargo test"] }, tmpGitDir, "read-only"), []);
+      const old = process.env.SUBAGENT_WAIT_SLICE_SEC;
+      try {
+        delete process.env.SUBAGENT_WAIT_SLICE_SEC;
+        assert.equal(waitBudgetSec([{}]), 240);
+        process.env.SUBAGENT_WAIT_SLICE_SEC = "0";
+        assert.equal(waitBudgetSec([{}]), 930);
+        process.env.SUBAGENT_WAIT_SLICE_SEC = "90";
+        assert.equal(waitBudgetSec([{}, {}]), 90);
+      } finally {
+        if (old === undefined) delete process.env.SUBAGENT_WAIT_SLICE_SEC;
+        else process.env.SUBAGENT_WAIT_SLICE_SEC = old;
+      }
+    });
+
+    await test("Isolated Cargo output, restored Tauri schemas, deny rules and audit retention", async () => {
+      const cwd = path.join(integrationRoot, "tauri");
+      const dir = path.join(cwd, "src-tauri");
+      fs.mkdirSync(path.join(dir, "gen/schemas"), { recursive: true });
+      for (const file of ["Cargo.toml", "build.rs", "tauri.conf.json", "gen/schemas/desktop-schema.json", "gen/schemas/windows-schema.json"]) {
+        fs.writeFileSync(path.join(dir, file), "baseline");
+      }
+      fs.writeFileSync(path.join(cwd, ".gitignore"), "src-tauri/target/\n");
+      git(["init"], { cwd });
+      git(["add", "."], { cwd });
+      git(["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "base"], { cwd });
+      const task = { cwd, prompt: "[BUILD_TAURI] [EDIT_FILE]", model: "sol", worktree: true,
+        sandbox: "workspace-write", strictVerification: true, allowedPaths: ["app.txt"], onViolation: "fail", waitMs: 15000 };
+      const result = await client.callTool("subagent_delegate", task);
+      const msg = result.content[0].text;
+      assert.equal(result.isError, false, msg);
+      assert.match(msg, /Restored and rechecked 2/);
+      const work = JSON.parse(msg.split("\n").at(-1)).cwd;
+      assert.equal(fs.readFileSync(path.join(work, "src-tauri/gen/schemas/desktop-schema.json"), "utf8"), "baseline");
+      assert.ok(!fs.existsSync(path.join(work, "src-tauri/target/cache.bin")));
+      const db = new DatabaseSync(path.join(tmpDataDir, "hub-state.sqlite"), { readOnly: true });
+      try {
+        const audit = JSON.parse(db.prepare("SELECT data_json FROM scope_audits WHERE job_id=?").get(msg.match(/Job: ([\w-]+)/)[1]).data_json);
+        assert.equal(audit.reverted.length, 2);
+      } finally { db.close(); }
+      for (const extra of [{ forbiddenPaths: ["src-tauri/gen/**"] }, { isolateCaches: [] }, { allowedPaths: ["other.txt"] }]) {
+        const denied = await client.callTool("subagent_delegate", { ...task, ...extra });
+        assert.equal(denied.isError, true, denied.content[0].text);
+        assert.match(denied.content[0].text, /Scope violation gate/);
+      }
+    });
 
     await test("Cache directories are unique, outside the project and independently disposable", async () => {
       const a = createBuildCache(["go", "gradle", "python", "cargo", "npm"], [tmpGitDir]);
@@ -3827,6 +3892,8 @@ if (process.argv.includes("--mock-app-server")) {
       assert.equal(dagRunning.status, "running");
       assert.equal(dagRunning.jobIds.length, 3);
       assert.match(dagRunning.waitCommand, /--jobs/);
+      assert.equal(dagRunning.mode, "any");
+      assert.ok(dagRunning.waitArgs.includes("any"));
 
       const dagWaitScript = await runWaitScript([
         "--data-dir",

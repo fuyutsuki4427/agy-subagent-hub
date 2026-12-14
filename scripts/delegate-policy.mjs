@@ -16,7 +16,7 @@ export const delegateOptions = {
   verificationCommands: { type: "array", items: { type: "string" },
     description: "Only for targeted. Up to 8 explicit verification commands for the worker." },
   isolateCaches: { type: "array", items: { type: "string", enum: Object.keys(cacheKeys) },
-    description: "Per-job temporary caches for selected tools. Requires workspace-write." },
+    description: "Override automatic build cache isolation. [] disables it. Requires workspace-write." },
   budgetReminders: { type: "boolean", description: "Best-effort steer at 30/15/5% remaining. Default on for turns of at least 300s." },
 };
 
@@ -47,6 +47,29 @@ export function verificationInstructions({ verificationMode: mode, verificationC
       " Do not build, compile, run tests, invoke compilers via scripts, install dependencies or create build caches.";
   return "\n\n[VERIFICATION: " + mode + "]\n" + rule +
     "\nDo not work around a blocked check. Report skipped or failed checks and never claim unverified success.";
+}
+
+// Decide before the worker starts. Never infer write access for read-only jobs.
+export function buildTools(args, cwd, sandbox) {
+  if (sandbox !== "workspace-write") return [];
+  if (args.isolateCaches !== undefined) return args.isolateCaches;
+  if (["static", "deferred"].includes(args.verificationMode)) return [];
+  const commands = (args.verificationCommands ?? []).join("\n");
+  const tools = new Set();
+  const markers = {
+    cargo: ["Cargo.toml", "src-tauri/Cargo.toml"],
+    go: ["go.mod", "go.work"],
+    python: ["pyproject.toml", "setup.py", "requirements.txt"],
+    npm: ["package.json"],
+    gradle: ["build.gradle", "build.gradle.kts", "gradlew"],
+  };
+  for (const [tool, names] of Object.entries(markers)) {
+    const explicit = new RegExp("\\b" + tool + (tool === "gradle" ? "w?" : "") + "\\b", "i").test(commands);
+    // A cold Gradle home or npm download cache can break offline builds.
+    if (["gradle", "npm"].includes(tool) && (!explicit || /--offline\b/.test(commands))) continue;
+    if (explicit || names.some(name => fs.existsSync(path.join(cwd, name)))) tools.add(tool);
+  }
+  return [...tools];
 }
 
 export function createBuildCache(tools, repoRoots) {
@@ -122,4 +145,29 @@ export function scheduleReminders({ deadlineAt, budgetMs, signal, steer, log, se
   signal.addEventListener("abort", stop, { once: true });
   void tick();
   return stop;
+}
+
+// A clean tracked file must have been restored by the guarded Git checkout.
+// Never exempt ignored files, deny rules, explicit edits, or stale snapshots.
+export function restoredSchemas({ violations, reverted, remaining, before, cargoSucceeded, edits }) {
+  const recovered = new Set();
+  if (!cargoSucceeded || !before?.head || !remaining) return recovered;
+  const restored = new Set(reverted.filter(x => x.action === "restored_from_base").map(x => x.path));
+  for (const v of violations) {
+    if (v.reason !== "outside_allowed" || v.status !== "M" || v.committedInTurn || v.oldPath ||
+        !restored.has(v.path) || before.entries.has(v.path) ||
+        remaining.some(x => x.path === v.path || x.oldPath === v.path) ||
+        edits.some(x => x.path === v.path)) continue;
+    if (!/^(?:(?:.*\/)?src-tauri\/)?gen\/schemas\/(?:windows|desktop)-schema\.json$/.test(v.path)) continue;
+    const dir = path.resolve(before.repoRoot, path.dirname(v.path), "../..");
+    if (["Cargo.toml", "tauri.conf.json", "build.rs"].every(name => fs.existsSync(path.join(dir, name)))) {
+      recovered.add(v.path);
+    }
+  }
+  return recovered;
+}
+
+export function scopeSample(items, format) {
+  const sample = items.slice(0, 8).map(x => format(x).slice(0, 240)).join(", ");
+  return sample + (items.length > 8 ? " … (see scope_audits)" : "");
 }

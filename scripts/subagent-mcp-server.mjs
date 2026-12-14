@@ -1,6 +1,6 @@
 import { loadPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { randomUUID } from "node:crypto";
-import { delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
+import { buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
 import { summarizeThroughput } from "./throughput.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -99,6 +99,7 @@ import { DEFAULT_DISPOSE_GRACE_MS, DEFAULT_EOF_GRACE_MS } from "./subprocess-uti
 import {
   buildScopePolicy,
   composeGuardedPrompt,
+  isCargoBuild,
   createVerificationTracker,
   estimateMagpieCostUsd,
   evaluatePathScope,
@@ -440,7 +441,7 @@ const TOOLS = [
         mode: {
           type: "string",
           enum: ["any", "all"],
-          default: "all",
+          default: "any",
           description: "When jobIds has multiple items: 'all' waits until every job settles (within waitMs); 'any' returns as soon as at least one job settles.",
         },
         waitMs: WAIT_MS_PROPERTY,
@@ -934,10 +935,10 @@ const TOOLS = [
 
 // Keep the complete schema for validation and opt-in help. Avoid repeating model catalogs on every request.
 const shortHelp = {
-  subagent_delegate: "Execute Gemini's non-frontend plan. Sol medium default. Choose taskType for cost control. Pass absolute cwd.",
+  subagent_delegate: "Execute one non-frontend unit. Prefer subagent_batch for independent units. Sol medium default. Choose taskType for cost control. Pass absolute cwd.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
-  subagent_batch: "Schedule up to 12 delegate/review steps. dependsOn uses step IDs.",
-  subagent_wait: "Collect, steer or cancel jobs. Follow waitCommand while running.",
+  subagent_batch: "Prefer 2-3 parallel independent backend steps with disjoint paths and separate worktrees. Up to 12 steps. Use dependsOn for real dependencies.",
+  subagent_wait: "Collect ready jobs (default any), steer or cancel. After waitCommand exit 0 or 2 use waitMs=0, then wait only on runningJobs.",
   subagent_sessions: "Inspect jobs, sessions and queue without inference.",
   subagent_trace: "Page job events and evidence.",
   subagent_worktree_integrate: "Check then apply a verified worktree. Inspect conflicts before cleanup.",
@@ -1215,6 +1216,7 @@ function formatCompletedTurnResult(
   }
   if (worktreeNote) metaLines.push(`[Worktree] ${worktreeNote}`);
   if (scopeNote) metaLines.push(`[ScopeGuard] ${scopeNote}`);
+  if (scopeReport?.schemas) metaLines.push("[Build] Restored and rechecked " + scopeReport.schemas + " generated Tauri schema(s).");
   if (scopeReport && scopeReport.violations?.length > 0) {
     const lines = [
       `[ScopeViolation] ${scopeReport.violations.length} out-of-scope file(s) detected (action=${scopeReport.action}):`,
@@ -1222,19 +1224,19 @@ function formatCompletedTurnResult(
     for (const v of scopeReport.violations.slice(0, 20)) {
       const detail = v.reason === "forbidden" ? `matched forbidden "${v.matchedPattern}"` : "outside allowedPaths";
       const pathLabel = v.oldPath ? `${v.path} <- ${v.oldPath}` : v.path;
-      lines.push(`- [${v.status}] ${pathLabel} (${detail})`);
+      lines.push(`- [${v.status}] ${pathLabel} (${detail})`.slice(0, 400));
     }
     if (scopeReport.violations.length > 20) {
       lines.push(`- ... and ${scopeReport.violations.length - 20} more out-of-scope file(s)`);
     }
     if (scopeReport.reverted?.length > 0) {
       lines.push(
-        `Reverted (${scopeReport.reverted.length}): ${scopeReport.reverted.map((r) => `${r.path} (${r.action})`).join(", ")}`
+        `Reverted (${scopeReport.reverted.length}): ${scopeSample(scopeReport.reverted, (r) => `${r.path} (${r.action})`)}`
       );
     }
     if (scopeReport.skipped?.length > 0) {
       lines.push(
-        `Unreverted (${scopeReport.skipped.length}): ${scopeReport.skipped.map((s) => `${s.path} (${s.reason})`).join(", ")}`
+        `Unreverted (${scopeReport.skipped.length}): ${scopeSample(scopeReport.skipped, (s) => `${s.path} (${s.reason})`)}`
       );
     }
     metaLines.push(lines.join("\n"));
@@ -1783,7 +1785,7 @@ function createServer() {
     jobHistory.set(snapshot.jobId, snapshot);
     pruneHistoryCache();
     try {
-      stateStore.upsertJob(snapshot, { emitSignal, resultPayload });
+      stateStore.upsertJob(snapshot, { emitSignal, resultPayload, scopeAudit: emitSignal ? job.scopeAudit : undefined });
     } catch (err) {
       if (required) {
         jobHistory.delete(snapshot.jobId);
@@ -1929,6 +1931,9 @@ function createServer() {
       appendTrace(job, traceType, traceText, nowIso);
       if (evt.kind === "commandExecution" && evt.phase === "completed" && job.verificationTracker) {
         if (evt.commandResult) {
+          if (evt.commandResult.outcome === "exit=0" && isCargoBuild(evt.commandResult.command)) {
+            job.cargoSucceeded = true;
+          }
           job.verificationTracker.recordCommandCompletion({ ...evt.commandResult, cwd: evt.itemCwd || job.cwd || "" });
         } else {
           job.verificationTracker.recordTraceText(traceText, evt.itemCwd || job.cwd || "");
@@ -2152,7 +2157,7 @@ function createServer() {
     }
   };
 
-  const buildRunningResponse = (job) => ({
+  const buildRunningResponse = (job, brief = false) => ({
     content: [
       {
         type: "text",
@@ -2173,14 +2178,14 @@ function createServer() {
             repoRoot: job.repoRoot,
             originRepoRoot: job.originRepoRoot,
             elapsedMs: Date.now() - job.startedAt,
-            telemetry: snapshotTelemetry(job),
+            telemetry: brief ? { phase: job.phase, lastActivityAt: job.lastActivityAt } : snapshotTelemetry(job),
             dataDir: config.dataDir,
             waitScript: WAIT_SCRIPT_PATH,
             waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--job", job.id, "--timeout", String(waitBudgetSec([job]))],
             waitCommand: buildWaitCommand(config.dataDir, job.id, waitBudgetSec([job])),
             waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
             message:
-              "The subagent job is still running in the background. For zero-token wakeup run waitCommand in background (PowerShell/POSIX quoting; or spawn node with waitArgs / combine multiple jobIds with --jobs id1,id2 --mode any|all), then call subagent_wait(jobId, waitMs: 0). Or call subagent_wait directly to poll live telemetry, steer mid-turn (steer), or cancel (cancel: true).",
+              "Run waitCommand. Exit 0 or 2: call subagent_wait(jobId, waitMs: 0). A slice ending does not cancel the job. Do not redispatch.",
           },
           null,
           2
@@ -3033,7 +3038,7 @@ function createServer() {
         const instructions = escalate && job.verificationMode === "auto"
           ? args.prompt + "\nFollow Gemini's detailed plan. Test and fix routine failures within scope. If a technical blocker remains before any change, reply with [TECHNICAL_BLOCKER] followed by evidence. For a failing test caused by a code defect, start the final reply with [TEST_REPAIR] and test evidence. Never use either marker for permissions, policy, quota, networking or missing dependencies."
           : args.prompt + (escalate ? "\nIf technically blocked before any change, reply with [TECHNICAL_BLOCKER] and evidence. Never use this marker for permissions, policy, quota, networking or missing dependencies." : "");
-        cache = createBuildCache(args.isolateCaches, [scopeRepoRoot, job.originRepoRoot, runCwd, requestedCwd]);
+        cache = createBuildCache(buildTools(args, runCwd, sandbox), [scopeRepoRoot, job.originRepoRoot, runCwd, requestedCwd]);
         if (cache) {
           if (targetThreadId) await warmPool.evict(targetThreadId);
           appendTrace(job, "cache", "Isolated " + Object.keys(cache.env).join(", "));
@@ -3247,13 +3252,14 @@ function createServer() {
                 scopeNote = "Pre-turn Git baseline capture failed; destructive revert disabled to protect existing workspace files.";
                 appendTrace(job, "scope_violation", scopeNote);
               }
-              const violations = evaluatePathScope(fullChangedInventory, effectiveScopePolicy, {
+              let violations = evaluatePathScope(fullChangedInventory, effectiveScopePolicy, {
                 repoRoot: gitInfo.repoRoot,
                 cwd: runCwd,
                 coordinateSpace: "repo",
               });
               if (violations.length > 0) {
-                job.scopeViolations = violations;
+                const detected = violations.slice();
+                let schemas = 0;
                 appendTrace(
                   job,
                   "scope_violation",
@@ -3290,7 +3296,26 @@ function createServer() {
                   const refreshed = await collectFrozenGitDiff(runCwd, job.worktreeBase, {
                     beforeSnapshot: beforeGitSnapshot,
                   });
-                  if (refreshed) {
+                  if (!refreshed?.snapshotBased) {
+                    scopeNote = "Could not verify the worktree after recovery.";
+                  } else {
+                    const remaining = refreshed.allChangedFiles;
+                    const restored = restoredSchemas({
+                      violations, reverted: revertResult.reverted, remaining, before: beforeGitSnapshot,
+                      cargoSucceeded: job.cargoSucceeded && !["static", "deferred"].includes(job.verificationMode),
+                      edits: job.midTurnScopeViolations,
+                    });
+                    schemas = restored.size;
+                    if (schemas) {
+                      appendTrace(job, "build", "Restored and verified: " + [...restored].join(", "));
+                      violations = violations.filter(v => !restored.has(v.path));
+                    }
+                    const known = new Set(violations.map(v => v.path));
+                    for (const v of evaluatePathScope(remaining, effectiveScopePolicy, {
+                      repoRoot: refreshed.repoRoot, cwd: runCwd, coordinateSpace: "repo",
+                    })) {
+                      if (!known.has(v.path)) violations.push(v);
+                    }
                     gitInfo = refreshed;
                     job.diffStat = refreshed.diffStat;
                     job.changedFiles = refreshed.changedFiles;
@@ -3300,14 +3325,17 @@ function createServer() {
                 } else if (effectiveScopePolicy.onViolation === "revert" || effectiveScopePolicy.onViolation === "fail") {
                   revertResult.skipped = violations.map(({ path }) => ({ path, reason: "skippedSharedWorkspace" }));
                 }
+                job.scopeViolations = violations;
+                job.scopeAudit = { detected, ...revertResult, schemas };
                 scopeReport = {
+                  schemas,
                   action: effectiveScopePolicy.onViolation,
                   violations,
                   reverted: revertResult.reverted,
                   skipped: revertResult.skipped,
                 };
-                if (effectiveScopePolicy.onViolation === "fail") {
-                  const failMsg = `Scope violation gate (onViolation="fail") triggered on ${violations.length} out-of-scope file(s): ${violations.slice(0, 8).map((v) => v.path).join(", ")}`;
+                if (violations.length && effectiveScopePolicy.onViolation === "fail") {
+                  const failMsg = `Scope violation gate (onViolation="fail") triggered on ${violations.length} out-of-scope file(s): ${scopeSample(violations, v => v.path)}`;
                   res = {
                     ...res,
                     ok: false,
@@ -3358,7 +3386,7 @@ function createServer() {
         }
         if (job.strictVerification && (!verificationSignal?.lastTestPassed || verificationSignal.warning ||
             job.scopeViolations.length || scopeNote)) {
-          res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []), "Strict verification failed: missing successful test evidence or unverified scope."] };
+          res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []), job.scopeViolations.length || scopeNote ? "Strict verification failed: unresolved scope violation or unavailable scope evidence." : "Strict verification failed: missing successful test evidence."] };
         }
         const estimatedCostUsd =
           activeRouting.channel === "subscription" || activeRouting.channel === "local"
@@ -3662,7 +3690,7 @@ function createServer() {
         }
         return waited.result;
       }
-      return buildRunningResponse(job);
+      return buildRunningResponse(job, true);
     } finally {
       detach();
     }
@@ -3711,7 +3739,7 @@ function createServer() {
       return singleResult(ids[0], await handleWaitSingle(ids[0], { cancel, steer, images: args.images, waitMs }, requestSignal, reportProgress, conversationId), stateStore.markPaged);
     }
 
-    const waitMode = args.mode === "any" ? "any" : "all";
+    const waitMode = args.mode === "all" ? "all" : "any";
 
     // Pre-verify existence and conversation ownership for every requested jobId before claiming or mutating
     for (const id of ids) {
@@ -3808,7 +3836,7 @@ function createServer() {
           model: live?.model ?? persisted?.model ?? null,
           route: live?.route ?? persisted?.route ?? null,
           worktreePath: live?.worktreePath ?? persisted?.worktreePath ?? null,
-          ...(live ? { elapsedMs: Date.now() - live.startedAt, telemetry: snapshotTelemetry(live) } : {}),
+          ...(live ? { elapsedMs: Date.now() - live.startedAt, phase: live.phase, lastActivityAt: live.lastActivityAt } : {}),
         });
       }
     }
@@ -5719,14 +5747,15 @@ function createServer() {
         maxConcurrency,
         failFast,
         jobIds: allJobIds,
+        mode: "any",
         tasks: taskSummaries,
         dataDir: config.dataDir,
         waitScript: WAIT_SCRIPT_PATH,
-        waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "all", "--timeout", String(batchBudget)],
-        waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "all", batchBudget),
+        waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "any", "--timeout", String(batchBudget)],
+        waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "any", batchBudget),
         waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
         message:
-          "Batch DAG is running in the background. Run waitCommand in background for zero-token wakeup, then call subagent_wait({ jobIds, mode: 'all', waitMs: 0 }) to retrieve all outputs.",
+          "Run waitCommand. On exit 0 or 2 call subagent_wait({jobIds, mode:'any', waitMs:0}). Continue only with runningJobs. Do not redispatch.",
       };
       return {
         content: [{ type: "text", text: JSON.stringify(runningPayload, null, 2) }],

@@ -69,7 +69,15 @@ These are estimates. Allow for setup, reasoning, tools, tests and retries. Use `
 - For trusted workspace writers choose only needed temporary caches, e.g. `isolateCaches:["go"]`. Options are go, gradle, cargo, python and npm. Each job gets a fresh writable temp directory and a cold worker. Never store deliverables there. Gradle user home isolation can require downloads. For Gradle project caches use an explicit external project-cache-dir under that temporary home if appropriate. Respect network policy.
 - At 30%, 15% and 5% remaining, Hub attempts to steer the worker toward completion. Enabled by default for budgets of 300s or more. Set `budgetReminders:false` to disable. Steering can fail or arrive late. The deadline and verification gates still apply.
 
-## Primary MCP Tools (`subagent-hub` v4.2.0)
+## Parallel backend example
+
+For a Rust application, Gemini defines the DTOs and IPC contract. If these are missing from the base, prepare a shared foundation first. Give database and parser modules to separate Sol writers on the same base with exclusive paths. Run isolated unit tests where possible. If a branch cannot compile alone, mark its checks deferred. Compose both outputs in a snapshot node that owns shared registration files and runs the complete offline tests with strict verification. Review and integrate the combined snapshot once. Reduce concurrency for shared hardware, limited quota, or competing builds. Never send a partial branch to final acceptance.
+
+Generated wait commands default to 240-second slices. A slice ending leaves execution and queue deadlines alone. Use mode=any for early collection and mode=all for explicit barriers. Do not send dummy prompts to refresh caches.
+
+For auto/targeted writers the Hub infers Cargo, Go and Python caches from manifests or targeted commands. npm and Gradle isolation is inferred only for targeted commands without --offline. An explicit isolateCaches array replaces inference, including [] to disable it. Keep the supplied environment. Do not widen allowedPaths to cover build trees. In an isolated Tauri checkout, the Hub can restore two tracked generated schemas after successful Cargo verification. Explicit deny rules still win.
+
+## Primary MCP Tools (`subagent-hub` v4.3.0)
 
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.
 - `subagent_delegate`: sandboxed task with `worktreePolicy`, `strictVerification`, path guards, `contractFiles`, `upstreamJobIds`, `preset`, `route`, `reasoningEffort`, `images` (cloud only), `outputSchema`, `timeoutSec` and `idleTimeoutSec`. For a persistent `sessionKey`, `action` can be `run`, `compact`, `fork` (requires `targetSessionKey`) or `close`. A busy key must not be used concurrently.

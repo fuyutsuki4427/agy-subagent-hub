@@ -1,12 +1,12 @@
 {
   "name": "subagent-hub",
   "displayName": "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
-  "version": "4.2.0",
+  "version": "4.3.0",
   "logo": "assets/logo.svg",
-  "description": "Gemini plans and owns frontend work. Delegate backend execution, tests, reviews and approved maintenance to Hub. Includes Plus-first routing, local Strata and isolated Git workflows.",
+  "description": "Gemini owns planning, frontend work and acceptance. Prefer parallel isolated Hub tasks for independent backend modules, tests and reviews. Includes Plus-first routing, local Strata and approved maintenance.",
   "suggestedPrompts": [
     "打开子代理调度台并检查当前 Plus 额度、Magpie 网关和本地 Strata Qwen4 的实时状态",
     "用本地 Qwen4 直连快通道从构建或引擎日志中按固定 JSON 模板提取关键字段，并做原文校验",
-    "把后端核心模块交给云端 Sol 做独立工作树 TDD 加固，完成后安全合入主分支"
+    "由 Gemini 确定接口，把独立后端模块并发交给 Sol，在独立工作树中开发，合并快照后统一测试和验收"
   ]
 }
