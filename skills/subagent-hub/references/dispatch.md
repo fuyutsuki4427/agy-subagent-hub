@@ -73,11 +73,11 @@ These are estimates. Allow for setup, reasoning, tools, tests and retries. Use `
 
 For a Rust application, Gemini defines the DTOs and IPC contract. If these are missing from the base, prepare a shared foundation first. Give database and parser modules to separate Sol writers on the same base with exclusive paths. Run isolated unit tests where possible. If a branch cannot compile alone, mark its checks deferred. Compose both outputs in a snapshot node that owns shared registration files and runs the complete offline tests with strict verification. Review and integrate the combined snapshot once. Reduce concurrency for shared hardware, limited quota, or competing builds. Never send a partial branch to final acceptance.
 
-Generated wait commands default to 240-second slices. A slice ending leaves execution and queue deadlines alone. Use mode=any for early collection and mode=all for explicit barriers. Do not send dummy prompts to refresh caches.
+Generated wait commands default to 150-second slices to leave headroom under the observed 180-second host timeout. A slice ending leaves execution and queue deadlines alone. Use mode=any for early collection and mode=all for explicit barriers. Do not send dummy prompts to refresh caches.
 
 For auto/targeted writers the Hub infers Cargo, Go and Python caches from manifests or targeted commands. npm and Gradle isolation is inferred only for targeted commands without --offline. An explicit isolateCaches array replaces inference, including [] to disable it. Keep the supplied environment. Do not widen allowedPaths to cover build trees. In an isolated Tauri checkout, the Hub can restore two tracked generated schemas after successful Cargo verification. Explicit deny rules still win.
 
-## Primary MCP Tools (`subagent-hub` v4.3.0)
+## Primary MCP Tools (`subagent-hub` v4.3.1)
 
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.
 - `subagent_delegate`: sandboxed task with `worktreePolicy`, `strictVerification`, path guards, `contractFiles`, `upstreamJobIds`, `preset`, `route`, `reasoningEffort`, `images` (cloud only), `outputSchema`, `timeoutSec` and `idleTimeoutSec`. For a persistent `sessionKey`, `action` can be `run`, `compact`, `fork` (requires `targetSessionKey`) or `close`. A busy key must not be used concurrently.

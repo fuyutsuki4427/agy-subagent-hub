@@ -2018,7 +2018,11 @@ if (process.argv.includes("--mock-app-server")) {
       const old = process.env.SUBAGENT_WAIT_SLICE_SEC;
       try {
         delete process.env.SUBAGENT_WAIT_SLICE_SEC;
-        assert.equal(waitBudgetSec([{}]), 240);
+        assert.equal(waitBudgetSec([{}]), 150);
+        assert.equal(waitBudgetSec([{}, {}]), 150);
+        assert.equal(waitBudgetSec([{ deadlineAt: Date.now() - 1000 }]), 31);
+        process.env.SUBAGENT_WAIT_SLICE_SEC = "invalid";
+        assert.equal(waitBudgetSec([{}]), 150);
         process.env.SUBAGENT_WAIT_SLICE_SEC = "0";
         assert.equal(waitBudgetSec([{}]), 930);
         process.env.SUBAGENT_WAIT_SLICE_SEC = "90";

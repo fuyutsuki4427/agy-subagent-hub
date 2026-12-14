@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.3.0)
+# AGY Subagent Hub (`subagent-hub` v4.3.1)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -8,10 +8,10 @@
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
 
-## 4.3.0 并发派单、构建隔离与分段等待
+## 4.3.1 并发派单、构建隔离与分段等待
 
 - Gemini 先确定接口和验收条件，优先把独立后端模块交给 2–3 个并发步骤。每个写入任务使用独立工作树，安排一个后续步骤用 `dependencyMode: "snapshot"` 合并代码并统一验证。共享文件由单个步骤负责。小任务、强依赖任务和额度紧张时保持串行。
-- 多任务 `subagent_wait` 默认改为 `any`，需要全部结束时显式传 `mode: "all"`。后台批次首次等待任一任务完成。每次只对 `runningJobs` 继续等待。生成的等待命令默认最多等待 240 秒，退出码 2 后以 `waitMs: 0` 查询原任务。分段等待不会延长执行预算，也不能保证 Gemini 缓存命中。
+- 多任务 `subagent_wait` 默认改为 `any`，需要全部结束时显式传 `mode: "all"`。后台批次首次等待任一任务完成。每次只对 `runningJobs` 继续等待。生成的等待命令默认最多等待 150 秒，退出码 2 后以 `waitMs: 0` 查询原任务。分段等待不会延长执行预算，也不能保证 Gemini 缓存命中。
 - 写入任务在 auto 或 targeted 验证下根据工作目录的 Cargo、Go、Python 项目标记或指定命令隔离缓存，支持 `src-tauri/Cargo.toml`。npm 和 Gradle 仅在指定验证命令涉及该工具且未带 `--offline` 时自动隔离。显式数组覆盖推断，空数组关闭。
 - 独立工作树中，成功执行 Cargo test、check 或 build 后，Hub 只对 Tauri 已跟踪且基线干净的 `gen/schemas/{desktop,windows}-schema.json` 做特殊处理。需由原有回滚流程恢复并复查通过。显式禁止、直接编辑记录、提交、恢复失败和其他越界仍按原策略处理。不能用 `.gitignore` 绕过检查。
 - 返回结果仅展示有限的回滚样本。完整路径和动作按 job_id 存入本机 `hub-state.sqlite` 的 `scope_audits` 表，随任务记录删除。
@@ -196,7 +196,7 @@ git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\c
 | `ANTIGRAVITY_CONVERSATION_ID` | *(空)* | 宿主未传会话元数据时的备用标识；只适用于按对话独立启动的进程，切勿跨窗口写死同一个值 |
 | `CODEX_EXE_PATH` | 自动探测 | 显式指定 `codex` 可执行文件路径 |
 | `CODEX_DEFAULT_WAIT_MS` | `15000` | MCP 工具默认等待毫秒数，超时返回 `jobId` 与 `waitCommand` 避免 RPC 超时 |
-| `SUBAGENT_WAIT_SLICE_SEC` | `240` | 生成的等待命令每次最多等待的秒数。设为 0 恢复按剩余执行预算等待 |
+| `SUBAGENT_WAIT_SLICE_SEC` | `150` | 生成的等待命令每次最多等待的秒数。设为 0 恢复按剩余执行预算等待 |
 | `CODEX_DEFAULT_IDLE_TIMEOUT_SEC` | `300` | 委派任务无活动超时，`0` 禁用空闲超时，不取消任务总时限 |
 | `CODEX_WARM_IDLE_MS` | `180000` | 常驻热启动 worker 空闲保活时间（ms） |
 | `STRATA_BASE_URL` | `http://127.0.0.1:8080` | 本地 Strata OpenAI 兼容服务地址 |
@@ -321,7 +321,7 @@ node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
-4.3.0 在 Windows / Node.js 24.14.1 下通过 Hub 60 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **101 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
+4.3.1 在 Windows / Node.js 24.14.1 下通过 Hub 60 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **101 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
 
 ---
 
