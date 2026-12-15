@@ -1,5 +1,18 @@
 # Advanced dispatch
 
+## Implementation and background jobs
+
+**Prefer parallel delivery.** Before dispatch, identify independent backend modules, tests and factual checks. For background delivery, when at least two can proceed from the same base and quota permits, use one subagent_batch with 2–3 concurrent steps, waitMs=0 and separate required worktrees for writers. Give each step a short contract, exclusive write paths and an acceptance check. Gemini can do independent frontend work while they run. Keep small or tightly coupled changes together. Never duplicate work or relax permissions to increase concurrency.
+
+For a large backend, freeze interfaces first. Split independent implementations by module. Assign shared entry points to one later owner. Use dependsOn plus dependencyMode=snapshot to compose code and run one integrated build/test pass before acceptance. Use context only for text. Avoid running a full cold build on every branch. Inspect failures before retrying and reuse successful outputs. See [dispatch](references/dispatch.md).
+
+1. For missing facts use fastsh first or a read-only scout. Gemini sets steps, paths, constraints and acceptance tests. Send Sol the plan once with absolute cwd. Choose verificationMode before dispatch. Use auto for routine build/test/fix, targeted with verificationCommands for bounded checks, static for source inspection or deferred for Gemini-run checks. Return evidence, blockers and plan changes to Gemini.
+2. Set taskType and omit model/effort. routine = lookup, setup, builds, small edits or Git (Sol low). batch-scan = parallel facts (Terra medium). document = simple docs (Terra medium). standard = development, debugging, technical docs and normal reviews (Sol medium, default). complex outside scout = difficult engineering (Sol high). critical-review or audit-strict = Astra medium. Never select Astra high or higher tiers without an explicit user request.
+   Use route=auto only if relay is allowed. Otherwise pin subscription or stay offline. For fresh ordinary Sol tasks set autoEscalate=true for at most one technical step. Return unresolved issues to Gemini. Local Qwen is opt-in for narrow verified extraction or offline work only.
+3. Writers use sandbox=workspace-write, worktreePolicy=required, narrow backend allowedPaths, protectUi=true and onViolation=fail. Use forbiddenPaths for client folders. Require a Git baseline. Never silently widen access. For trusted installs or maintenance read [permissions](references/execution.md).
+4. Use subagent_quota with brief=true only when needed. Execute waitCommand when idle. Exit 0 or 2 means call subagent_wait with waitMs=0. Exit 2 only ends a wait slice. Collect ready results with mode=any and continue only with runningJobs using the new waitCommand. Never resubmit on a wait timeout. Check scope, diff and test evidence before subagent_worktree_integrate check then apply. Keep the worktree until verified.
+5. Size tasks by feature and expected output. Allow time for setup and tests. Delegate timeoutSec defaults to 900. For large jobs, sandbox cache issues or repeated timeouts read [budgets and verification](references/dispatch.md#budgets-and-verification). Keep parallelism and splitting under Gemini's control.
+
 ## Primary Visual Command Center (`subagent_viz` Sidecar)
 
 - **Primary panel**: [子代理调度台](sidecar://subagent-hub/subagent_viz/) — inspect batch status, select a job, then verify its path and base before any mutation. The Sidecar cannot integrate, clean or start/stop Strata without MCP. Translation always uses `my-codex/gpt-6-luna`, including for local and mixed groups. Automatic translation is opt-in per project. Set `SUBAGENT_DISABLE_TRANSLATION=true` to prevent translation requests for offline-only work.
@@ -18,7 +31,7 @@
 
 ## Dispatch, wait and integrate
 
-1. **Dispatch**: the default `waitMs` is 15,000 (maximum 150,000). Use `waitMs: 0` for background dispatch. If still running, save the returned `jobId` or `jobIds` and `waitCommand`. A disconnected RPC does not cancel already-started work. Use `subagent_wait({ jobId, cancel: true })` to request cancellation, then confirm termination. `steer` requires a single active, steerable job on its owning MCP instance.
+1. **Dispatch**: the default `waitMs` is 15,000 (maximum 150,000). For short Scout/review work pass `waitMs: 60000` to return results inline. Use `waitMs: 0` for background dispatch. If still running, save the returned `jobId` or `jobIds` and `waitCommand`. A disconnected RPC does not cancel already-started work. Use `subagent_wait({ jobId, cancel: true })` to request cancellation, then confirm termination. `steer` requires a single active, steerable job on its owning MCP instance.
 2. **DAG**: `subagent_batch` accepts 1–12 tasks. Use unique step IDs (1–64 letters, digits, `_` or `-`); `dependsOn` takes these IDs, not job UUIDs. `maxConcurrency` is 1–8 (default 3). `failFast` defaults to false; failed dependencies stop descendants. Enabling it requests cancellation of other tasks, not rollback.
    - `worktree: true` and multi-writer defaults require isolation. Use `worktreePolicy: "required"` for a single writer as well. Do not opt into `preferred` (direct fallback without Git/HEAD) or `off` (no new checkout) without authorization. Start from a committed base. Strict path checks and strict verification require a usable baseline.
    - `dependsOn` and `upstreamJobIds` copy successful, complete artifacts into model context (12 upstream IDs and 512 KiB total). This costs input tokens and is not independent verification. Do not forward local-only material to a cloud task.
@@ -47,7 +60,7 @@ Before step 1, scout large repositories with focused read-only questions. Fronte
 3. **Step 3 — Scoped Execution, DAG Fan-Out & Verification**:
     - For each writer, including batch steps, use `sandbox: "workspace-write"`, `worktreePolicy: "required"`, narrow backend `allowedPaths`, `protectUi: true` and `onViolation: "fail"`. Exclude project-specific client paths with `forbiddenPaths`. Do not use `allowUiPaths` to delegate frontend work. Scope checks audit Git changes after execution. A shared directory is not automatically restored.
    - Parallel / staged pipeline: `subagent_batch` + `subagent_wait({ jobIds, mode: "all" | "any" })`.
-   - When `status: "running"` is returned, run the provided `waitCommand` and then claim via `subagent_wait(..., waitMs: 0)`. Do not substitute a fixed 600s timeout for a multi-stage batch.
+   - For long background jobs returning `status: "running"`, run the provided `waitCommand` and then claim via `subagent_wait(..., waitMs: 0)`. Do not substitute a fixed 600s timeout for a multi-stage batch.
    - Inspect the exact checkout with `subagent_review`. All reviews use read-only execution with explicit scope and the [shared audit policy](audit.md). Pass auditContext on each recheck, including batch steps.
    - After independent verification use `subagent_worktree_integrate({ jobId, mode: "check" })` → `mode: "apply", cleanupAfter: false`.
 4. **Step 4 — Plain-Language Acceptance Reflow (Gemini Only)**: Verify `[Route: ...]`, `[GitDiffStat]`, `[ScopeViolation]`, `[VerificationSignal]`, and `[Tokens: ...]`, then report concisely to the user.
@@ -83,7 +96,7 @@ For auto/targeted writers the Hub infers Cargo, Go and Python caches from manife
 
 Gemini retains the decision on every proposed integration and review finding. Check the actual patch, scope, compatibility, relevant tests and failure paths. For an audit claim, locate the cited code in the intended revision and check the trigger and impact. A passing report alone cannot prove acceptance. A severity label alone cannot justify a fix. Accept supported changes, adapt partial ones, reject false positives and flag missing evidence. Explain consequential choices and remaining risks to the user.
 
-## Primary MCP Tools (`subagent-hub` v4.5.0)
+## Primary MCP Tools (`subagent-hub` v4.5.1)
 
 - `subagent_scout`: supply absolute `cwd`, `prompt` and optionally `route`, `waitMs`, `taskType` (standard → Terra medium, complex → Terra high). For parallel scans use `preset: "scout"` on each read-only delegate step. Read a further page only when necessary via `subagent_wait` with jobId and nextOffset as resultOffset, or use the batch entry's readWith.
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.

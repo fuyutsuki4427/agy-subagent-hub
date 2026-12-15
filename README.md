@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.5.0)
+# AGY Subagent Hub (`subagent-hub` v4.5.1)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,13 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.5.1 短任务读取和审计统计
+
+- 技能首页给出常用参数，按需查看单个工具定义。后台开发和长任务流程见 [dispatch](skills/subagent-hub/references/dispatch.md)。
+- 用户要求解释未识别的状态、枚举或错误码时，在授权范围内对项目字典或配置做一次精确补查。仅在允许时检查已知被忽略的业务文件，跳过敏感文件、构建产物和依赖。明确的目录限制优先，无法证实就保留未知。
+- 短调查与已请求的独立审计建议在同一批次显式传 waitMs=60000。同步完成时直接检查各项结果。仍在运行可用 subagent_wait({jobIds, mode:"all", waitMs:60000}) 合并等待和领取，之后只继续等待剩余任务。后台任务仍可传 0。服务器默认等待和任务预算保持不变。
+- 普通 Git 审计从最终执行结果保存输入、缓存、输出和推理 Token，与报告口径一致。推理量属于输出的一部分。未提供用量时保留未知，旧记录不回填。缓存和真实消耗需在宿主中实测。
 
 ## 4.5.0 审计证据与收敛
 
@@ -359,7 +366,7 @@ node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
-4.5.0 在 Windows / Node.js 24.14.1 下通过 Hub 63 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **104 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
+4.5.1 在 Windows / Node.js 24.14.1 下通过 Hub 64 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **105 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
 
 ---
 

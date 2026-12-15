@@ -1757,6 +1757,8 @@ if (process.argv.includes("--mock-app-server")) {
         sandbox: "read-only",
       });
       const idxScoutContract = scoutComposed.indexOf("[CONTRACT LOCK");
+      assert.match(scoutComposed, /one bounded exact definition search/);
+      assert.match(scoutComposed, /Respect explicit path limits/);
       const idxScoutPreset = scoutComposed.indexOf("[WORKFLOW PRESET: SCOUT — READ-ONLY FACT-GATHERING RECON]");
       const idxScoutPrompt = scoutComposed.indexOf("Map auth entry points");
       assert.equal(scoutComposed.indexOf("[WRITE SCOPE & UI PROTECTION REDLINE]"), -1);
@@ -3521,6 +3523,34 @@ if (process.argv.includes("--mock-app-server")) {
       assert.match(retry.content[0].text, /Route: relay/);
       const followup = await client.callTool("subagent_delegate", { ...args, prompt: "return to primary" });
       assert.match(followup.content[0].text, /Route: subscription/);
+    });
+
+    await test("Short scout + review returns both reports inline and persists review usage", async () => {
+      const result = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir, waitMs: 60000, tasks: [
+          { id: "lookup", preset: "scout", prompt: "trace a status code" },
+          { id: "audit", kind: "review", prompt: "check diff" },
+        ],
+      });
+      const batch = result.structuredContent;
+      assert.equal(batch?.status, "completed", result.content[0].text.slice(0, 250));
+      assert.equal(batch.waitCommand, undefined);
+      assert.match(batch.tasks[0].output, /one bounded exact definition search/);
+      const audit = batch.tasks[1];
+      const single = await client.callTool("subagent_review", { cwd: tmpGitDir, waitMs: 60000 });
+      const output = single.content[0].text;
+      const db = new DatabaseSync(path.join(tmpDataDir, "hub-state.sqlite"), { readOnly: true });
+      try {
+        for (const [id, report] of [[audit.jobId, audit.output], [/Job: ([\w-]+)/.exec(output)?.[1], output]]) {
+          assert.ok(id);
+          const row = db.prepare("SELECT data_json FROM jobs WHERE job_id=?").get(id);
+          const usage = JSON.parse(row.data_json).tokenUsage;
+          const match = /Tokens: input=(\d+).*cached=(\d+) .*output=(\d+), reasoning=(\d+)/.exec(report);
+          assert.ok(match && usage?.inputTokens > 0, report.slice(0, 380));
+          assert.deepEqual([usage.inputTokens, usage.cachedInputTokens, usage.outputTokens, usage.reasoningOutputTokens],
+            match.slice(1).map(Number));
+        }
+      } finally { db.close(); }
     });
 
     await test("Review, strict delegate and batch apply the same incremental policy exactly once", async () => {

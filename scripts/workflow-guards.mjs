@@ -548,6 +548,7 @@ export function composeGuardedPrompt(
         "[WORKFLOW PRESET: SCOUT — READ-ONLY FACT-GATHERING RECON]",
         "- Role boundary: Gather verified codebase facts ONLY. Do NOT edit files, speculate beyond inspected evidence, or perform deep security/policy adjudication.",
         "- Inspect only the requested scope. Frontend facts are allowed. Leave design, plans, frontend changes and acceptance to Gemini.",
+        "- If a material error code, enum or status remains unexplained, make one bounded exact definition search in permitted project dictionaries/configs (including known ignored business data only when allowed). Respect explicit path limits, skip secrets, dependencies and builds. Cite file:line or mark unknown. Never guess or dump files.",
         "- Aim for at most 1500 tokens. No source dumps, long logs or repeated context. Return only relevant evidence:",
         "  1. Relevant files & key symbols with exact `file:line` anchors.",
         "  2. Entry points, call chains, data/config flow, and change impact surface.",

@@ -172,6 +172,17 @@ const REVIEW_REASONING_EFFORT_PROPERTY = REASONING_EFFORT_PROPERTY;
 
 const TASK_TYPE = { type: "string", enum: TASK_TYPES };
 
+function jobTokenUsage(usage) {
+  return {
+    inputTokens: usage.input_tokens ?? 0,
+    cachedInputTokens: usage.cached_input_tokens ?? 0,
+    outputTokens: usage.output_tokens ?? 0,
+    reasoningOutputTokens: usage.reasoning_output_tokens ?? 0,
+    contextUsed: usage.context_used ?? null,
+    contextWindow: usage.context_window ?? null,
+  };
+}
+
 const WAIT_MS_PROPERTY = {
   type: "number",
   default: DEFAULT_WAIT_MS,
@@ -955,8 +966,8 @@ const TOOLS = [
 const shortHelp = {
   subagent_delegate: "Use subagent_scout before bulk reads. Execute one backend unit with absolute cwd. Sol medium default.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
-  subagent_batch: "Use 2-3 read-only preset=scout steps before bulk reads (Terra medium, complex high). Separate worktrees for independent backend writers.",
-  subagent_wait: "Collect ready jobs (default any), steer or cancel. After waitCommand exit 0 or 2 use waitMs=0, then wait only on runningJobs.",
+  subagent_batch: "Short reads: {cwd,waitMs:60000,tasks:[{id,preset:\"scout\",prompt},{id,kind:\"review\",prompt}]}. Only requested steps. Separate writer worktrees.",
+  subagent_wait: "Wait and collect by jobId or jobIds. For short groups use mode=all, waitMs=60000. Continue only runningJobs. Also steer or cancel.",
   subagent_sessions: "Inspect jobs, sessions and queue without inference.",
   subagent_trace: "Page job events and evidence.",
   subagent_worktree_integrate: "Check then apply a verified worktree. Inspect conflicts before cleanup.",
@@ -1960,13 +1971,7 @@ function createServer() {
       }
       touch(`${evt.kind}:${evt.phase}`);
     } else if (evt.type === "tokenUsage" && evt.usage) {
-      job.tokenUsage = {
-        inputTokens: evt.usage.input_tokens ?? 0,
-        cachedInputTokens: evt.usage.cached_input_tokens ?? 0,
-        outputTokens: evt.usage.output_tokens ?? 0,
-        contextUsed: evt.usage.context_used ?? null,
-        contextWindow: evt.usage.context_window ?? null,
-      };
+      job.tokenUsage = jobTokenUsage(evt.usage);
       touch(`tokens=${job.tokenUsage.contextUsed ?? job.tokenUsage.inputTokens}`);
     } else if (evt.type === "unattended-decision") {
       appendTrace(job, "unattended", `${evt.request} -> ${evt.decision}: ${evt.reason ?? ""}`, nowIso);
@@ -5164,6 +5169,8 @@ function createServer() {
             }
             const hold = activeRouting.channel === "relay" ? reserveRelay(policy, dataDir, options.model) : null;
             const result = await runReview(options);
+            // CLI reviews report aggregate usage at completion without live token events.
+            if (result.usage) job.tokenUsage = jobTokenUsage(result.usage);
             hold?.finish(result.usage);
             return result;
           };
@@ -5783,7 +5790,7 @@ function createServer() {
         waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "any", batchBudget),
         waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
         message:
-          "Run waitCommand. On exit 0 or 2 call subagent_wait({jobIds, mode:'any', waitMs:0}). Continue only with runningJobs. Do not redispatch.",
+          "For short groups use subagent_wait({jobIds, mode:'all', waitMs:60000}). For background work run waitCommand then collect with waitMs:0 on exit 0 or 2. Continue only runningJobs. Do not redispatch.",
       };
       return {
         content: [{ type: "text", text: JSON.stringify(runningPayload, null, 2) }],

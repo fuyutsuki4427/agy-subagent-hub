@@ -1,7 +1,7 @@
 {
   "name": "subagent-hub",
   "displayName": "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
-  "version": "4.5.0",
+  "version": "4.5.1",
   "logo": "assets/logo.svg",
   "description": "Use read-only Terra scouts before bulk reads. The Gemini model selected in Antigravity owns planning, frontend work and acceptance. Prefer parallel isolated Hub tasks for independent backend modules, tests and reviews. Includes Plus-first routing, local Strata and approved maintenance.",
   "suggestedPrompts": [
