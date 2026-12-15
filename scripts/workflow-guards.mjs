@@ -1,3 +1,4 @@
+import { auditInstructions } from "./audit-policy.mjs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { readValidatedLocalContractFiles } from "./local-path-guard.mjs";
@@ -485,7 +486,7 @@ export function loadContractFiles(rawPaths, cwd, opts = {}) {
  */
 export function composeGuardedPrompt(
   userPrompt,
-  { contractEntries = [], scopePolicy = null, preset = "default", sandbox = "read-only", upstreamArtifacts = [] } = {}
+  { contractEntries = [], scopePolicy = null, preset = "default", sandbox = "read-only", auditContext, upstreamArtifacts = [] } = {}
 ) {
   const sections = [];
 
@@ -540,14 +541,7 @@ export function composeGuardedPrompt(
       ].join("\n")
     );
   } else if (preset === "audit-strict") {
-    sections.push(
-      [
-        "[WORKFLOW PRESET: AUDIT-STRICT — HIGH-SIGNAL REVIEW]",
-        "- Report ONLY concrete defects, invariant violations, security/race bugs, or missing edge-case handling backed by exact `file:line` references and a concrete trigger scenario.",
-        "- Treat Accepted Requirements as fixed premises and report concrete implementation deviations.",
-        "- Keep shell inspection lean (<= 4 batched read/diff commands) and stay offline/local unless explicitly asked otherwise.",
-      ].join("\n")
-    );
+    sections.push(auditInstructions(auditContext));
   } else if (preset === "scout") {
     sections.push(
       [

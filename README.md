@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.4.0)
+# AGY Subagent Hub (`subagent-hub` v4.5.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,16 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.5.0 审计证据与收敛
+
+用户显式调用 Hub 后，普通 Git 审查、重要审查、严格审计、批量审查和 CLI 使用[同一套规则](scripts/audit-policy.mjs)。普通审查仍为 Sol medium，重要审查仍为 Astra medium。审计只读，修复单独派单。Gemini 沿用反重力模型选择器里的模型，独立决定是否采纳、调整、驳回或暂缓，不凭 GPT 结论直接修改或合入。
+
+- **先反证再认定**。确认缺陷需要代码位置、完整可达路径、真实环境条件、保护机制失效证据、预期与实际影响，以及复现步骤、失败测试或充分静态证明。排除不可达假设、单纯风格偏好及已被保护机制阻断的路径。
+- **分类独立于严重度**。仅采纳的 Confirmed Bug 进入授权范围内的修复候选。P0/P1 优先，P2 通常处理，P3 权衡收益和回归风险。Potential Risk 优先核实高影响项，Hardening Suggestion 最多两项，False Positive 默认不展示。
+- **允许零缺陷**。覆盖完成即可停止。执行失败或必要范围未覆盖时标明未完成，不能当作通过。不按轮数或问题数量追补。
+- **按需复审**。第 2 轮起必须携带 `focus` 和 `prior`，仅检查原触发路径、修复和直接回归。第 3 轮起还需 Gemini 提供 `reason`。默认不追加轮次，停止时保留未解决的重要问题。以模块或符号、根因和违反的约束识别同一问题。跨轮由 Gemini 带回已有裁决，只有实质变化才重开。插件不从其他会话自动抓取历史，也不自动审批或修复。
+- [复审示例与裁决说明](skills/subagent-hub/references/audit.md) 适用于 `subagent_review`、`audit-strict`、`critical-review` 和批量步骤。`auditContext` 不传时按首轮处理，轮次和既往裁决由调用方提供。
 
 ## 4.4.0 低成本只读侦察与独立验收
 
@@ -319,7 +329,7 @@ MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT
 
 - `context` 仅把上游输出、路径清单、差异统计及验证信号复制到提示词，不会同步代码。显式与依赖上游合计最多 12 个，序列化工件总计不超过 512 KiB。缺失、失败、截断、无法验证的工件不满足依赖。`direct` 的 `length`、损坏数据帧和缺少终止证据均为失败。
 - `snapshot` 仅用于隔离写者。来自同仓、同一提交的工作树在新工作树中合成；上游指纹变化、暂存歧义或补丁冲突即停止。`review` 要求一个有效上游工作树；多个独立写者先合成再审查。有代码父节点时写者和审查分别默认使用这两种模式，其他情形默认 `context`。手工 `upstreamJobIds` 本身不指定工作目录。
-- 原生 Git 范围审查使用未提交改动、`base` 或 `commit`。有自定义提示词或上游时切到包含明确范围的只读执行，不把原生范围参数与提示词混传。`base` 与 `commit` 互斥。
+- Git 审查统一使用包含明确范围和审计规则的只读执行，支持未提交改动、`base` 或 `commit`。`base` 与 `commit` 互斥。
 ### 等待、认领与续读
 
 1. `waitMs` 控制本次调用等待多久（默认 15,000 毫秒，最大 150,000 毫秒）；`timeoutSec` 控制任务执行预算（委派默认 900 秒，直连与审查默认 300 秒）。等待结束不等于任务超时。排队时间还可能拉长批次总耗时。
@@ -349,7 +359,7 @@ node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
-4.4.0 在 Windows / Node.js 24.14.1 下通过 Hub 61 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **102 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
+4.5.0 在 Windows / Node.js 24.14.1 下通过 Hub 63 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **104 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
 
 ---
 

@@ -48,7 +48,7 @@ Before step 1, scout large repositories with focused read-only questions. Fronte
     - For each writer, including batch steps, use `sandbox: "workspace-write"`, `worktreePolicy: "required"`, narrow backend `allowedPaths`, `protectUi: true` and `onViolation: "fail"`. Exclude project-specific client paths with `forbiddenPaths`. Do not use `allowUiPaths` to delegate frontend work. Scope checks audit Git changes after execution. A shared directory is not automatically restored.
    - Parallel / staged pipeline: `subagent_batch` + `subagent_wait({ jobIds, mode: "all" | "any" })`.
    - When `status: "running"` is returned, run the provided `waitCommand` and then claim via `subagent_wait(..., waitMs: 0)`. Do not substitute a fixed 600s timeout for a multi-stage batch.
-   - Inspect the exact checkout with `subagent_review`. Custom prompts or upstream artifacts use a read-only execution with explicit Git scope; unprompted range reviews use the native review command.
+   - Inspect the exact checkout with `subagent_review`. All reviews use read-only execution with explicit scope and the [shared audit policy](audit.md). Pass auditContext on each recheck, including batch steps.
    - After independent verification use `subagent_worktree_integrate({ jobId, mode: "check" })` → `mode: "apply", cleanupAfter: false`.
 4. **Step 4 — Plain-Language Acceptance Reflow (Gemini Only)**: Verify `[Route: ...]`, `[GitDiffStat]`, `[ScopeViolation]`, `[VerificationSignal]`, and `[Tokens: ...]`, then report concisely to the user.
 
@@ -83,7 +83,7 @@ For auto/targeted writers the Hub infers Cargo, Go and Python caches from manife
 
 Gemini retains the decision on every proposed integration and review finding. Check the actual patch, scope, compatibility, relevant tests and failure paths. For an audit claim, locate the cited code in the intended revision and check the trigger and impact. A passing report alone cannot prove acceptance. A severity label alone cannot justify a fix. Accept supported changes, adapt partial ones, reject false positives and flag missing evidence. Explain consequential choices and remaining risks to the user.
 
-## Primary MCP Tools (`subagent-hub` v4.4.0)
+## Primary MCP Tools (`subagent-hub` v4.5.0)
 
 - `subagent_scout`: supply absolute `cwd`, `prompt` and optionally `route`, `waitMs`, `taskType` (standard → Terra medium, complex → Terra high). For parallel scans use `preset: "scout"` on each read-only delegate step. Read a further page only when necessary via `subagent_wait` with jobId and nextOffset as resultOffset, or use the batch entry's readWith.
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.
@@ -92,7 +92,7 @@ Gemini retains the decision on every proposed integration and review finding. Ch
 - `subagent_wait`: use `jobId` for one task, `jobIds` for 1–16 tasks with `mode: "any" | "all"`, or `jobId` plus `resultOffset` for an already paged result.
 - `subagent_worktree_integrate`: Conflict-check and integrate detached Git worktree edits (`jobId` or `sessionKey`, `mode: "check" | "apply" | "cherry-pick"`, `cleanupAfter`).
 - `subagent_worktree_cleanup`: Remove a managed detached Git worktree (`jobId` or `sessionKey`, `force`; blocks accidental loss of unintegrated commits when `force: false`).
-- `subagent_review` defaults to Sol medium. Pass `taskType: "critical-review"` for Astra medium. Supports upstreamJobIds, uncommitted, base and commit.
+- `subagent_review` defaults to Sol medium. Pass `taskType: "critical-review"` for Astra medium. Supports auditContext, upstreamJobIds, uncommitted, base and commit.
 - `subagent_quota`: Live Plus 5h/weekly quota (with cross-process SQLite reservation) + Magpie gateway + passive Local Strata health probe & preflight estimator.
 - `subagent_trace`: Paginated chronological execution trace (`jobId`, `types`, `offset`, `limit`).
 - `subagent_sessions`: Active/recent jobs, persistent sessions, persisted `directSessions`, warm workers, and local 1-slot queue state.

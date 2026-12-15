@@ -1,3 +1,4 @@
+import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
 import { loadPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { randomUUID } from "node:crypto";
 import { buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
@@ -179,6 +180,7 @@ const WAIT_MS_PROPERTY = {
 };
 
 const executionOptions = {
+  auditContext: AUDIT_CONTEXT,
   taskType: TASK_TYPE,
   networkAccess: { type: "boolean", description: "L2 project grant required. No automatic replay." },
   extraWriteRoots: { type: "array", items: { type: "string" }, description: "L2 exact preapproved absolute directories." },
@@ -735,6 +737,7 @@ const TOOLS = [
         model: REVIEW_MODEL_PROPERTY,
         route: ROUTE_PROPERTY,
         taskType: TASK_TYPE,
+        auditContext: AUDIT_CONTEXT,
         reasoningEffort: REVIEW_REASONING_EFFORT_PROPERTY,
         waitMs: WAIT_MS_PROPERTY,
         timeoutSec: {
@@ -958,7 +961,7 @@ const shortHelp = {
   subagent_trace: "Page job events and evidence.",
   subagent_worktree_integrate: "Check then apply a verified worktree. Inspect conflicts before cleanup.",
   subagent_worktree_cleanup: "Remove an inspected worktree. Force may discard edits.",
-  subagent_review: "Sol medium Git review. critical-review selects Astra medium.",
+  subagent_review: "Read-only Git audit. Zero bugs is valid. Use auditContext for focused rechecks. Sol medium, critical-review Astra medium.",
   subagent_quota: "Estimate routing and remaining quota. brief omits detailed telemetry.",
   subagent_list_models: "List available Codex models.",
   subagent_open_monitor: "Open the Hub monitor.",
@@ -2329,6 +2332,7 @@ function createServer() {
 
   const handleDelegate = async (args, requestSignal, reportProgress, conversationId, internalOpts = {}) => {
     const action = args.action ?? "run";
+    validateAuditRequest(args);
     validateDelegateOptions(args, action === "run");
     if (action !== "run" && (args.networkAccess || args.extraWriteRoots?.length || args.autoEscalate))
       throw Error("Extended execution requires action=run");
@@ -2753,7 +2757,7 @@ function createServer() {
     if (typeof args.prompt !== "string" || !args.prompt.trim()) {
       throw new Error("subagent_delegate: prompt is required when action is 'run'");
     }
-    const preset = normalizePreset(args.preset);
+    const preset = args.taskType === "critical-review" ? "audit-strict" : normalizePreset(args.preset);
     if (args.strictVerification && sandbox !== "workspace-write") {
       throw new Error("subagent_delegate: strictVerification requires sandbox: 'workspace-write'");
     }
@@ -3049,7 +3053,7 @@ function createServer() {
           throw Error("Extended access requires the original project cwd");
         }
         if (access) appendTrace(job, "permissions", JSON.stringify(access));
-        const escalate = args.autoEscalate && !persist && !access && !outputSchema &&
+        const escalate = preset !== "audit-strict" && args.autoEscalate && !persist && !access && !outputSchema &&
           Boolean(nextSolAttempt(activeRouting.channel, activeRouting.model, finalReasoningEffort));
         const instructions = escalate && job.verificationMode === "auto"
           ? args.prompt + "\nFollow Gemini's detailed plan. Test and fix routine failures within scope. If a technical blocker remains before any change, reply with [TECHNICAL_BLOCKER] followed by evidence. For a failing test caused by a code defect, start the final reply with [TEST_REPAIR] and test evidence. Never use either marker for permissions, policy, quota, networking or missing dependencies."
@@ -3062,6 +3066,7 @@ function createServer() {
         const effectivePrompt = composeGuardedPrompt(instructions, {
           contractEntries,
           scopePolicy: effectiveScopePolicy,
+          auditContext: args.auditContext,
           preset,
           sandbox,
           upstreamArtifacts,
@@ -4081,6 +4086,7 @@ function createServer() {
       throw new Error("subagent_quota: preset 'scout' requires sandbox: 'read-only'");
     }
     const kind = args?.kind ?? "delegate";
+    validateAuditRequest(args, kind);
     if (!["delegate", "review", "compact"].includes(kind)) {
       throw new Error(`subagent_quota: unsupported kind "${kind}" (expected delegate, review, or compact)`);
     }
@@ -5029,6 +5035,7 @@ function createServer() {
   };
 
   const handleReview = async (args, requestSignal, reportProgress, conversationId, internalOpts = {}) => {
+    validateAuditRequest(args, "review");
     const cwd = assertUsableCwd(args.cwd || process.cwd(), "cwd");
     const waitMs = clampWaitMs(args.waitMs, config.defaultWaitMs);
     const timeoutSec = args.timeoutSec ?? 300;
@@ -5140,6 +5147,7 @@ function createServer() {
             }
           };
           const runReview = async (options) => {
+            options = { ...options, auditContext: args.auditContext };
             if (!config.customArgv) return runCodexReview(options);
             const handle = await startAppServerTurn({
               ...options, prompt: planReview(options).instructions, customArgv: config.customArgv, sandbox: "read-only",
@@ -5338,6 +5346,7 @@ function createServer() {
           `subagent_batch: task "${stepId}" (kind=${kind}) does not support preset '${normalizedPreset}' (supported for kind='delegate' only)`
         );
       }
+      validateAuditRequest(t, kind);
       if (normalizedPreset === "tdd-hardening" && sandbox !== "workspace-write") {
         throw new Error(`subagent_batch: task "${stepId}" preset 'tdd-hardening' requires sandbox: 'workspace-write'`);
       }
@@ -5637,11 +5646,12 @@ function createServer() {
               {
                 cwd: executionCwd,
                 taskType: node.task.taskType,
+                auditContext: node.task.auditContext,
                 uncommitted: node.task.uncommitted ?? !internalOpts.reviewSource,
                 ...(node.task.base !== undefined ? { base: node.task.base } : {}),
                 ...(node.task.commit !== undefined ? { commit: node.task.commit } : {}),
                 ...(internalOpts.reviewSource
-                  ? { prompt: `Inspect the complete upstream worktree against base ${internalOpts.reviewSource.worktreeBase}, including committed and untracked changes.\n${node.task.prompt ?? ""}` }
+                  ? { prompt: `Inspect the upstream worktree within the audit scope against base ${internalOpts.reviewSource.worktreeBase}, including committed and untracked changes.\n${node.task.prompt ?? ""}` }
                   : node.task.prompt !== undefined ? { prompt: node.task.prompt } : {}),
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.model !== undefined ? { model: node.task.model } : {}),
@@ -5666,6 +5676,7 @@ function createServer() {
                 extraWriteRoots: node.task.extraWriteRoots,
                 autoEscalate: node.task.autoEscalate,
                 taskType: node.task.taskType,
+                auditContext: node.task.auditContext,
                 worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
                 strictVerification: node.task.strictVerification,

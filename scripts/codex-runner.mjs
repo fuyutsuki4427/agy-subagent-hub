@@ -1,3 +1,4 @@
+import { auditInstructions, validateAuditRequest } from "./audit-policy.mjs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -519,13 +520,14 @@ export function runCodexExec({
 }
 
 /**
- * Execute a non-interactive code review via `codex exec review`.
+ * Use one scope-aware prompt even without a custom focus.
  */
 export function planReview({
   uncommitted = true,
   base,
   commit,
   prompt,
+  auditContext,
 }) {
   const hasBase = base !== undefined && base !== null && String(base).trim() !== "";
   const hasCommit = commit !== undefined && commit !== null && String(commit).trim() !== "";
@@ -544,13 +546,12 @@ export function planReview({
   const scope = cleanBase ? `changes relative to the merge base with ${JSON.stringify(cleanBase)}`
     : cleanCommit ? `changes introduced by commit ${JSON.stringify(cleanCommit)}`
     : uncommitted ? "all staged, unstaged and untracked changes against HEAD" : "the requested repository scope";
-  const target = cleanBase ? ["--base", cleanBase] : cleanCommit ? ["--commit", cleanCommit] : uncommitted ? ["--uncommitted"] : [];
   const instructions = [
     `Perform a read-only Git code review of ${scope} in the current working directory.`,
-    "Inspect the actual changes. Report prioritized actionable findings with file and line, evidence, and any unverified areas. Do not edit files.",
+    auditInstructions(auditContext),
     prompt?.trim(),
   ].filter(Boolean).join("\n\n");
-  return { target, instructions, focused: Boolean(prompt?.trim()) || !target.length };
+  return { instructions };
 }
 
 export function runCodexReview(options) {
@@ -563,27 +564,10 @@ export function runCodexReview(options) {
     signal,
     onEvent,
   } = options;
-  const plan = planReview(options);
-  if (plan.focused) {
-    return runCodexExec({
-      cwd, model, reasoningEffort, extraConfigOverrides, timeoutMs, signal, onEvent,
-      prompt: plan.instructions, sandbox: "read-only", ephemeral: true,
-    });
-  }
-  const codexExe = resolveCodexExecutable();
-  const resolvedCwd = path.resolve(cwd);
-  const resolvedModel = normalizeModel(model);
-  const resolvedEffort = normalizeReasoningEffort(reasoningEffort, DEFAULT_AUDIT_REASONING_EFFORT);
-  const args = buildBaseExecArgs(resolvedModel, resolvedEffort, extraConfigOverrides);
-  args.push("--ephemeral", "--skip-git-repo-check", "-C", resolvedCwd, "--json", "review");
-  args.push(...plan.target);
-  return spawnCodex(codexExe, args, "", timeoutMs, {
-    cwd: resolvedCwd,
-    model: resolvedModel,
-    reasoningEffort: resolvedEffort,
-    sandbox: "read-only",
-    signal,
-    onEvent,
+  validateAuditRequest(options, "review");
+  return runCodexExec({
+    cwd, model, reasoningEffort, extraConfigOverrides, timeoutMs, signal, onEvent,
+    prompt: planReview(options).instructions, sandbox: "read-only", ephemeral: true,
   });
 }
 
@@ -719,6 +703,11 @@ if (isDirectCli) {
       opts.images.push(argv[++i]);
     } else if (arg === "--prompt" && argv[i + 1]) {
       opts.prompt = argv[++i];
+    } else if (["--round", "--focus", "--prior", "--reason"].includes(arg)) {
+      const key = arg.slice(2);
+      const value = argv[++i];
+      if (!value || value.startsWith("--")) throw Error("Missing value for " + arg);
+      (opts.auditContext ??= {})[key] = key === "round" ? Number(value) : value;
     } else if (arg === "--base" && argv[i + 1]) {
       opts.base = argv[++i];
     } else if (arg === "--commit" && argv[i + 1]) {
@@ -735,8 +724,10 @@ if (isDirectCli) {
     }
   }
 
-  const fn = mode === "review" ? runCodexReview : runCodexExec;
+  const reviewing = mode === "review" || opts.taskType === "critical-review";
+  const fn = reviewing ? runCodexReview : runCodexExec;
   (async () => {
+    validateAuditRequest(opts, reviewing ? "review" : "delegate");
     // Direct CLI fallback honors Plus-first routing, quota fallback, non-Plus relay-only, and audit defaults
     const { decideTaskRoute, parseModelRequest, normalizeRoute, resolveRoutingConfig, taskProfile } = await import(
       "./routing-policy.mjs"
@@ -759,8 +750,8 @@ if (isDirectCli) {
       model: requestedModel,
       route,
       reasoningEffort: resolvedEffort,
-      sandbox: mode === "review" ? "read-only" : opts.sandbox,
-      kind: mode === "review" ? "review" : "delegate",
+      sandbox: reviewing ? "read-only" : opts.sandbox,
+      kind: reviewing ? "review" : "delegate",
       promptChars: typeof opts.prompt === "string" ? opts.prompt.length : 0,
       imagesCount: Array.isArray(opts.images) ? opts.images.length : 0,
       quota,

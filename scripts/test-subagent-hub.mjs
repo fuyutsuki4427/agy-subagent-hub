@@ -1881,15 +1881,21 @@ if (process.argv.includes("--mock-app-server")) {
   // --- Mock MCP Server Integration Tests ---
   console.log("\n[2/2] Mock MCP Server Integration Tests");
 
-  await test("Review plans separate native selectors from focused read-only review", () => {
-    for (const [options, target] of [[{}, "--uncommitted"], [{ base: "main" }, "--base"], [{ commit: "cafe123" }, "--commit"]]) {
-      const plain = planReview(options);
-      assert.equal(plain.focused, false);
-      assert.equal(plain.target[0], target);
-      const custom = planReview({ ...options, prompt: "extra focus" });
-      assert.equal(custom.focused, true);
-      assert.match(custom.instructions, /extra focus/);
-      assert.ok(custom.instructions.includes(options.base || options.commit || "untracked"));
+  await test("All Git selectors and strict audits share the same evidence rules", () => {
+    const marker = "[HUB AUDIT";
+    const strict = composeGuardedPrompt("focus", { preset: "audit-strict" });
+    assert.ok(strict.includes(marker));
+    assert.ok(!composeGuardedPrompt("ordinary work").includes(marker));
+    for (const [options, target] of [[{}, "untracked"], [{ base: "main" }, "main"], [{ commit: "cafe123" }, "cafe123"]]) {
+      for (const prompt of [undefined, "extra focus"]) {
+        const { instructions } = planReview({ ...options, prompt });
+        assert.ok(instructions.includes(target));
+        if (prompt) assert.ok(instructions.includes(prompt));
+        for (const rule of ["Confirmed Bug", "Potential Risk", "False Positive", "Hardening Suggestion",
+          "INCOMPLETE", "Zero findings", "Gemini independently", "Try to disprove", "static proof"]) {
+          assert.ok(instructions.includes(rule) && strict.includes(rule), rule);
+        }
+      }
     }
     assert.throws(() => planReview({ commit: "HEAD", base: "main" }), /both/);
   });
@@ -3515,6 +3521,46 @@ if (process.argv.includes("--mock-app-server")) {
       assert.match(retry.content[0].text, /Route: relay/);
       const followup = await client.callTool("subagent_delegate", { ...args, prompt: "return to primary" });
       assert.match(followup.content[0].text, /Route: subscription/);
+    });
+
+    await test("Review, strict delegate and batch apply the same incremental policy exactly once", async () => {
+      const auditContext = { round: 2, focus: "changed caller only", prior: "B17 fixed" };
+      const args = { cwd: tmpGitDir, prompt: "verify", auditContext };
+      const check = output => {
+        assert.equal(output.split("[HUB AUDIT").length, 2, output.slice(0, 180));
+        for (const text of ["Incremental recheck ONLY", "B17 fixed", "changed caller only", "Sandbox: read-only"])
+          assert.ok(output.includes(text), text);
+      };
+      for (const [name, extra] of [["subagent_review", {}], ["subagent_delegate", { preset: "audit-strict" }],
+        ["subagent_delegate", { taskType: "critical-review" }]]) {
+        const res = await client.callTool(name, { ...args, ...extra });
+        check(res.content[0].text);
+      }
+      const batch = await client.callTool("subagent_batch", { cwd: tmpGitDir, waitMs: 90000, tasks: [
+        { id: "git", kind: "review", auditContext },
+        { id: "strict", preset: "audit-strict", prompt: "verify", auditContext },
+      ] });
+      assert.equal(batch.isError, false, batch.content[0].text.slice(0, 250));
+      for (const item of batch.structuredContent.tasks) check(item.output);
+      const third = await client.callTool("subagent_review", { ...args,
+        auditContext: { ...auditContext, round: 3, reason: "remaining regression" } });
+      assert.match(third.content[0].text, /remaining regression/);
+    });
+
+    await test("Reject ambiguous rechecks and write-capable audit tasks before dispatch", async () => {
+      for (const auditContext of [{ round: 0 }, { round: 2 }, { round: 2.5 },
+        { round: 3, focus: "caller", prior: "B17" }]) {
+        const bad = await client.callTool("subagent_review", { cwd: tmpGitDir, auditContext });
+        assert.equal(bad.isError, true);
+        assert.match(bad.content[0].text, /auditContext/);
+      }
+      for (const fields of [{ preset: "audit-strict" }, { taskType: "critical-review" }]) {
+        const task = { prompt: "inspect", sandbox: "workspace-write", ...fields };
+        const bad = await client.callTool("subagent_delegate", { ...task, cwd: tmpGitDir });
+        assert.match(bad.content[0].text, /Audits require read-only/);
+        const batch = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks: [{ id: "bad", ...task }] });
+        assert.match(batch.content[0].text, /Audits require read-only/);
+      }
     });
 
     await test("Scout limits access, uses Terra and pages oversized reports without losing evidence", async () => {

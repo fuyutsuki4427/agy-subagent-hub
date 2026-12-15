@@ -3,7 +3,7 @@ name: subagent-hub
 description: Before large repo reads, use read-only Terra scouts. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.4
+# Subagent Hub 4.5
 
 Use the Gemini model selected in Antigravity. Never pin or switch it. Gemini alone owns requirements, the detailed plan, SPEC, interfaces, frontend design, implementation, debugging, tests (including client logic and mixed files), and final acceptance.
 
@@ -12,6 +12,10 @@ Use the Gemini model selected in Antigravity. Never pin or switch it. Gemini alo
 Scout defaults to Terra medium. Use taskType=complex for hidden dependencies, migrations or difficult compatibility analysis (Terra high). Send paths and questions, never bulk source. Inspect decisive file:line slices. Reassess at ~15K new discovery tokens and stop broad reads around 30K. Resolve uncertainties with focused follow-ups.
 
 **Independent acceptance.** Gemini decides whether to integrate GPT code or act on GPT audits. Compare actual diffs and findings against user requirements, surrounding code and tests. Verify triggers and reproduce material concerns when feasible. Accept, adapt, reject or defer each material claim. Explain important disagreements and unknowns. Never apply fixes or approve a change solely on GPT's verdict.
+
+**Audit convergence.** Use subagent_review or read-only audit-strict/critical-review. Zero confirmed defects is valid. Separate incomplete inspection from a clean result. Before accepting a bug, check reachable triggers, guards, impact and reproduction or static proof. Prioritize P0/P1, normally address P2 and weigh P3 benefit against regression risk. Only accepted Confirmed Bugs are repair candidates within authorization. Verify material risks separately. Never turn suggestions into an automatic repair queue.
+
+Stop after coverage. No automatic review loops. After a fix, pass auditContext={round:2,focus:"fix and direct regressions",prior:"stable issue IDs, triggers, decisions"} for a scoped recheck if needed. Round 3+ requires Gemini's reason for continuing. Do not repeat settled issues without material change. Preserve unresolved findings. See [audit policy](references/audit.md).
 
 **Prefer parallel delivery.** Before dispatch, identify independent backend modules, tests and factual checks. When at least two can proceed from the same base and quota permits, use one subagent_batch with 2–3 concurrent steps, waitMs=0 and separate required worktrees for writers. Give each step a short contract, exclusive write paths and an acceptance check. Gemini can do independent frontend work while they run. Keep small or tightly coupled changes together. Never duplicate work or relax permissions to increase concurrency.
 

@@ -10,7 +10,7 @@
  *   relay models are used.
  * - Astra (`gpt-6.3-astra` / `my-codex/gpt-6.3-astra`) is a dual-route cloud family
  *   (Plus subscription first with automatic my-codex relay fallback) and is the dedicated
- *   default for `subagent_review` and `preset: "audit-strict"` (default effort: `medium`).
+ *   default for `critical-review` and `preset: "audit-strict"` (default effort: `medium`).
  */
 
 export const RELAY_PREFIX = "my-codex/";
@@ -216,8 +216,8 @@ export function nextSolAttempt(channel, model, effort) {
 /**
  * True when a task is a dedicated audit/review operation (`kind === "review"` or `preset === "audit-strict"`).
  */
-export function isAuditTask({ kind = "delegate", preset = "default" } = {}) {
-  return kind === "review" || String(preset || "default").trim().toLowerCase() === "audit-strict";
+export function isAuditTask({ kind = "delegate", preset = "default", taskType } = {}) {
+  return kind === "review" || taskType === "critical-review" || String(preset || "default").trim().toLowerCase() === "audit-strict";
 }
 
 function round1(value) {
