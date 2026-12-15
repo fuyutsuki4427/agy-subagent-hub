@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.5.1)
+# AGY Subagent Hub (`subagent-hub` v4.6.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,15 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.6.0 自主并行调查
+
+显式使用插件时，Gemini 根据需求、额度和已有证据决定调查数量、范围、并发、思考强度与补查次数。优先复用已有调查，前端与后端都可以只读定位。架构、接口、前端实现和最终验收仍由反重力模型选择器选定的 Gemini 负责。
+
+- 简单查找可以直接完成。小型任务可用 1–2 个 Scout，中型 2–5 个，大型 4–8 个，超大任务分批。数量仅供参考。Batch 每批最多 12 步，同时运行上限由 maxConcurrency 控制，默认 3，可设 1–8。详见[四路只读调查示例](skills/subagent-hub/references/dispatch.md#parallel-investigation)。
+- 按独立问题划分，例如旧库迁移、渲染、前端状态、接口。每个共享边界只交给一个调查者。普通调查用 Terra medium，复杂依赖用 Terra high。疑难根因可在委派或批次中指定 preset=scout 和 model=sol，默认从 low 调整为 medium，complex 为 high，显式指定强度优先。专用 subagent_scout 继续使用 Terra。
+- 复用有出处的证据，对高影响决策、冲突和缺口核对关键行或按需补查。准备亲自修改的文件可在实施时再完整读取。调查不触发审计。失败或未覆盖的部分保留未知。
+- 规划阶段新增上下文约 15K 时检查重复，30K 时停止广泛扫描，50K 时明确继续读取的工程理由。可以自主继续，无需额外审批。编码、调试、测试和验收单独考虑。宿主原生工具不受 MCP 强制拦截。
 
 ## 4.5.1 短任务读取和审计统计
 
@@ -47,7 +56,7 @@ Gemini 始终沿用用户在 Antigravity 模型选择器里的选择。跨模块
 ```
 
 - 专用入口固定 Terra 只读。默认 auto 允许 Plus 不足时回退到中转，禁止中转时指定 subscription。沿用普通任务的 jobId 和等待机制。
-- 每份 Scout 报告目标为 1500 Token 以内，回传正文每页最多 4000 个 UTF-16 代码单元。单次返回用 `jobId` 与 `nextOffset` 作为 `subagent_wait` 的 `jobId` 与 `resultOffset`，批量返回可直接用各条 `readWith`。只在需要时续读。普通 `batch-scan` 只选择档位，强制只读和分页须选 Scout。
+- 每份 Scout 报告通常控制在 800–1500 Token 或更短，复杂证据可适当放宽，回传正文每页最多 4000 个 UTF-16 代码单元。单次返回用 `jobId` 与 `nextOffset` 作为 `subagent_wait` 的 `jobId` 与 `resultOffset`，批量返回可直接用各条 `readWith`。只在需要时续读。普通 `batch-scan` 只选择档位，强制只读和分页须选 Scout。
 - 发现阶段新增输入约 15K 时复核范围，约 30K 时停止广泛读取。两者是给宿主的操作建议，Hub 无法拦截宿主原生读文件操作。
 - **Gemini 独立验收**。对 GPT 实现和审计意见，核对原始需求、实际差异、相关代码、触发条件和测试证据。逐项决定采纳、调整、驳回或待验证，说明重要分歧和剩余风险。禁止仅凭 GPT 结论合入或修改代码。
 - [常驻规则模板](rules/subagent-hub.md) 供部署时合并到 `~/.gemini/config/rules/subagent-hub.md`，保留已有用户约束。仅更新仓库不会改变正在运行的宿主。
@@ -366,7 +375,7 @@ node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
-4.5.1 在 Windows / Node.js 24.14.1 下通过 Hub 64 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **105 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
+4.6.0 在 Windows / Node.js 24.14.1 下通过 Hub 65 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **106 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
 
 ---
 

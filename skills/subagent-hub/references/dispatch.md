@@ -1,8 +1,28 @@
 # Advanced dispatch
 
+## Parallel investigation
+
+Gemini owns scope, concurrency, reasoning effort and follow-ups. Use a focused question per step and reuse prior evidence. Example for a medium change, with relay excluded:
+
+~~~json
+{
+  "cwd": "E:/example",
+  "maxConcurrency": 4,
+  "waitMs": 60000,
+  "tasks": [
+    {"id":"storage","preset":"scout","route":"subscription","taskType":"complex","prompt":"Trace schema migration and old database invariants in db/. Cite tests."},
+    {"id":"render","preset":"scout","route":"subscription","prompt":"Map render entry points, binding lookup and warning conditions in renderer/."},
+    {"id":"ui","preset":"scout","route":"subscription","prompt":"Trace client state and event flow in components/. Facts only."},
+    {"id":"api","preset":"scout","route":"subscription","prompt":"Map wire fields and validation at the IPC boundary. Cite both declarations."}
+  ]
+}
+~~~
+
+Assign one owner per shared contract. Keep reports short, usually 800–1500 tokens or less. Check each status and keep useful partial results. Follow up only on missing decisions. A timed-out wait leaves the job running. A failed or incomplete scout is not evidence of absence. Avoid duplicate submissions. Use a named delegate session only if one exists for that scope; otherwise send a narrow new question. For difficult root causes use a Sol scout with medium or complex/high effort. Reserve review calls for requested audits.
+
 ## Implementation and background jobs
 
-**Prefer parallel delivery.** Before dispatch, identify independent backend modules, tests and factual checks. For background delivery, when at least two can proceed from the same base and quota permits, use one subagent_batch with 2–3 concurrent steps, waitMs=0 and separate required worktrees for writers. Give each step a short contract, exclusive write paths and an acceptance check. Gemini can do independent frontend work while they run. Keep small or tightly coupled changes together. Never duplicate work or relax permissions to increase concurrency.
+**Prefer parallel delivery.** Before dispatch, identify independent backend modules and tests. For background implementation, when at least two can proceed from the same base and quota permits, use one subagent_batch with 2–3 concurrent steps, waitMs=0 and separate required worktrees for writers. Give each step a short contract, exclusive write paths and an acceptance check. Gemini can do independent frontend work while they run. Keep small or tightly coupled changes together. Never duplicate work or relax permissions to increase concurrency.
 
 For a large backend, freeze interfaces first. Split independent implementations by module. Assign shared entry points to one later owner. Use dependsOn plus dependencyMode=snapshot to compose code and run one integrated build/test pass before acceptance. Use context only for text. Avoid running a full cold build on every branch. Inspect failures before retrying and reuse successful outputs. See [dispatch](references/dispatch.md).
 
@@ -96,7 +116,7 @@ For auto/targeted writers the Hub infers Cargo, Go and Python caches from manife
 
 Gemini retains the decision on every proposed integration and review finding. Check the actual patch, scope, compatibility, relevant tests and failure paths. For an audit claim, locate the cited code in the intended revision and check the trigger and impact. A passing report alone cannot prove acceptance. A severity label alone cannot justify a fix. Accept supported changes, adapt partial ones, reject false positives and flag missing evidence. Explain consequential choices and remaining risks to the user.
 
-## Primary MCP Tools (`subagent-hub` v4.5.1)
+## Primary MCP Tools (`subagent-hub` v4.6.0)
 
 - `subagent_scout`: supply absolute `cwd`, `prompt` and optionally `route`, `waitMs`, `taskType` (standard → Terra medium, complex → Terra high). For parallel scans use `preset: "scout"` on each read-only delegate step. Read a further page only when necessary via `subagent_wait` with jobId and nextOffset as resultOffset, or use the batch entry's readWith.
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.

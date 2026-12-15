@@ -200,7 +200,7 @@ const executionOptions = {
 const TOOLS = [
   {
     name: "subagent_scout",
-    description: "Before bulk reading or planning, map a repository read-only. Terra medium for facts, complex for Terra high. Return file:line evidence. For parallel scopes use subagent_batch with preset=scout.",
+    description: "One read-only scope, frontend or backend. Terra medium, complex high. Split independent questions via subagent_batch with preset=scout. Reuse citations and check gaps selectively.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["cwd", "prompt"],
       properties: {
@@ -966,7 +966,7 @@ const TOOLS = [
 const shortHelp = {
   subagent_delegate: "Use subagent_scout before bulk reads. Execute one backend unit with absolute cwd. Sol medium default.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
-  subagent_batch: "Short reads: {cwd,waitMs:60000,tasks:[{id,preset:\"scout\",prompt},{id,kind:\"review\",prompt}]}. Only requested steps. Separate writer worktrees.",
+  subagent_batch: "Gemini chooses 1-8 concurrent scopes. Use {cwd,maxConcurrency,waitMs:60000,tasks:[{id,preset:\"scout\",prompt}]} for independent facts. Review only on request. Isolate writers.",
   subagent_wait: "Wait and collect by jobId or jobIds. For short groups use mode=all, waitMs=60000. Continue only runningJobs. Also steer or cancel.",
   subagent_sessions: "Inspect jobs, sessions and queue without inference.",
   subagent_trace: "Page job events and evidence.",
@@ -1236,6 +1236,9 @@ function formatCompletedTurnResult(
   const routeLine = formatRouteHeaderLine(routing);
   if (routeLine) metaLines.push(routeLine);
   if (tokenLine) metaLines.push(tokenLine);
+  if (preset === "scout" && res.ok) {
+    metaLines.push("[Scout] Gemini: reuse cited facts. Verify critical or disputed lines; delegate gaps before broad rereads. Discovery checkpoints: 15K/30K/50K.");
+  }
   if (t?.context_warning) metaLines.push(t.context_warning);
   if (Array.isArray(contractLabels) && contractLabels.length > 0) {
     metaLines.push(`[ContractLock] ${contractLabels.join(", ")}`);
@@ -3071,6 +3074,7 @@ function createServer() {
         const effectivePrompt = composeGuardedPrompt(instructions, {
           contractEntries,
           scopePolicy: effectiveScopePolicy,
+          scoutStep: job.stepId,
           auditContext: args.auditContext,
           preset,
           sandbox,

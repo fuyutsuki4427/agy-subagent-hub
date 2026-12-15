@@ -1,23 +1,30 @@
 ---
 name: subagent-hub
-description: Before large repo reads, use read-only Terra scouts. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
+description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.5.1
+# Subagent Hub 4.6.0
 
-Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, all frontend work (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
+Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
 
-## Short read-only work
+## Autonomous discovery
 
-Use the call shapes below directly. Avoid preloading tool schemas, reference files, quota or sessions. If needed inspect only the selected tool's missing fields. Use absolute cwd. Send focused questions and paths, never source dumps.
+Gemini chooses whether, how many, how deep and when to follow up. Use the shapes below directly and inspect only missing tool fields. No schema preload. Use absolute cwd, paths and questions, never bulk source.
 
-- Before broad reads (>5 files, cross-module or client/server), take a bounded inventory and use subagent_scout({cwd,prompt,waitMs:60000}). Terra medium, taskType="complex" for difficult dependencies (high). Frontend facts only. Use narrow local searches/slices for small or offline lookups. Reassess at ~15K new discovery tokens, stop broad reads around 30K.
+1. Start with a bounded inventory. For tiny or offline tasks search and slice locally. Before broad reads, split independent questions by module or interface, including frontend state, backend, migration, tests. Give each boundary one owner. Avoid one omnibus scout followed by a manual repo sweep.
+2. One scope: subagent_scout({cwd,prompt,waitMs:60000}). Multiple: subagent_batch({cwd,maxConcurrency:n,waitMs:60000,tasks:[{id:"ui",preset:"scout",prompt:uiFacts},{id:"storage",preset:"scout",taskType:"complex",prompt:migrationFacts}]}). Each step read-only. Pick n=1–8 (default 3), considering quota, overlap and total report size. Typical counts: local 0–1, small 1–2, medium 2–5, large 4–8; use waves for larger scopes. No minimum or automatic expansion.
+3. Terra medium by default; choose taskType="complex" for high on difficult dependencies or compatibility. Hard root cause: read-only delegate or batch step with preset="scout", model="sol" (medium, complex high). Facts only, no implicit review.
+4. Merge cited findings once. Plan from verified contracts and pass relevant facts to implementers. Check decisive slices for high-impact decisions, gaps, conflicts or stale facts. Ask a focused follow-up, reuse an available session or raise effort as needed. Independent judgment does not require replaying every investigation. Defer full reads for your own edits until implementation.
+5. Track approximate new planning context across all scopes. At 15K check duplication; at 30K stop broad scans and delegate gaps; at 50K identify a concrete engineering reason before further reads. Continue autonomously when justified. These checkpoints exclude implementation, debugging, testing and acceptance.
+
+## Calls and verification
+
 - Requested Git audit only: subagent_review({cwd,uncommitted:true,prompt,waitMs:60000}) for working changes. Sol medium. Use the requested revision.
-- For 2–3 independent checks use one subagent_batch({cwd,waitMs:60000,tasks:[{id:"facts",preset:"scout",prompt:question},{id:"audit",kind:"review",uncommitted:true,prompt:scope}]}). Include only requested steps. No automatic audit.
+- For an independently requested review alongside discovery, add {id:"audit",kind:"review",uncommitted:true,prompt:scope} to the batch. Never schedule an audit just for discovery.
 - Completed results are already claimed. Check each status. For a running short batch use subagent_wait({jobIds,mode:"all",waitMs:60000}) with returned IDs, then only runningJobs IDs. Single: use jobId. Never redispatch on timeout. Read further pages only if needed via readWith or resultOffset=nextOffset. Avoid progress-only turns.
 - When the user asks why, include one targeted definition lookup for unexplained codes/enums in permitted project dictionaries, even known ignored business files if allowed. Pass that scope to Scout. If still unresolved and not searched, verify once locally. Respect explicit boundaries, exclude secrets/builds/dependencies, cite file:line or mark unknown.
 
-**Independent acceptance.** Gemini decides whether to integrate GPT code or act on GPT audits. Compare actual diffs and findings against user requirements, surrounding code and tests. Verify triggers and reproduce material concerns when feasible. Accept, adapt, reject or defer each material claim. Explain important disagreements and unknowns. Never apply fixes or approve a change solely on GPT's verdict.
+**Independent acceptance.** Use evidence according to risk. Keep or overturn conclusions independently. Gemini decides whether to integrate GPT code or act on GPT audits. Compare actual diffs and findings against user requirements, surrounding code and tests. Verify triggers and reproduce material concerns when feasible. Accept, adapt, reject or defer each material claim. Explain important disagreements and unknowns. Never apply fixes or approve a change solely on GPT's verdict.
 
 **Audit convergence.** Use subagent_review or read-only audit-strict/critical-review. Zero confirmed defects is valid. Separate incomplete inspection from a clean result. Before accepting a bug, check reachable triggers, guards, impact and reproduction or static proof. Prioritize P0/P1, normally address P2 and weigh P3 benefit against regression risk. Only accepted Confirmed Bugs are repair candidates within authorization. Verify material risks separately. Never turn suggestions into an automatic repair queue.
 

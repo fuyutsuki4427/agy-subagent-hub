@@ -3303,7 +3303,8 @@ if (process.argv.includes("--mock-app-server")) {
         [{ preset: "scout" }, "gpt-6.1-terra", "medium"],
         [{ preset: "scout", taskType: "complex" }, "gpt-6.1-terra", "high"],
         [{ preset: "scout", reasoningEffort: "low" }, "gpt-6.1-terra", "low"],
-        [{ preset: "scout", model: "sol" }, "gpt-6.2-sol", "low"],
+        [{ preset: "scout", model: "sol" }, "gpt-6.2-sol", "medium"],
+        [{ preset: "scout", model: "sol", taskType: "complex" }, "gpt-6.2-sol", "high"],
         [{ taskType: "routine" }, "gpt-6.2-sol", "low"],
         [{ taskType: "complex" }, "gpt-6.2-sol", "high"],
         [{ taskType: "batch-scan" }, "gpt-6.1-terra", "medium"],
@@ -3615,6 +3616,28 @@ if (process.argv.includes("--mock-app-server")) {
       assert.equal(entry.output.length, 4000);
       const rest = await client.callTool("subagent_wait", entry.readWith);
       assert.match(JSON.parse(rest.content[0].text).output, /END-SCOUT/);
+    });
+
+    await test("Gemini can split eight independent read-only scopes with separate evidence and no audit", async () => {
+      const tasks = Array.from({ length: 8 }, (_, i) => ({
+        id: "scope" + i, preset: "scout", prompt: "map component " + i,
+        ...(i >= 6 ? { model: "sol" } : {}),
+        ...(i % 2 ? { taskType: "complex" } : {}),
+      }));
+      const batch = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks, maxConcurrency: 8, waitMs: 60000 });
+      assert.equal(batch.isError, false, batch.content[0].text.slice(0, 400));
+      assert.equal(batch.structuredContent.tasks.length, 8);
+      for (const [i, item] of batch.structuredContent.tasks.entries()) {
+        assert.equal(item.id, tasks[i].id);
+        assert.ok(item.output.includes(i >= 6 ? "gpt-6.2-sol" : "gpt-6.1-terra"));
+        assert.ok(item.output.includes("Reasoning: " + (i % 2 ? "high" : "medium") + " | Sandbox: read-only"));
+        assert.ok(item.output.includes("Batch scope " + item.id + ":"));
+        assert.match(item.output, /reuse cited facts/);
+        assert.match(item.output, /smallest decisive line ranges/);
+        assert.doesNotMatch(item.output, /\[HUB AUDIT/);
+      }
+      const blocked = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks, maxConcurrency: 9 });
+      assert.equal(blocked.isError, true);
     });
 
     await test("Batch delegates and reviews use the same task profiles", async () => {

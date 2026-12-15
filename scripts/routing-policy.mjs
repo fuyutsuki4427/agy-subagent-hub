@@ -193,7 +193,7 @@ export function taskProfile({ taskType, kind = "delegate", preset, model, route 
   const spec = parseModelRequest(selected);
   let effort = "medium";
   if (!review && !spec.isAstra) {
-    if (spec.family === "terra" && (scout || taskType === "batch-scan")) {
+    if ((scout && spec.family === "sol") || (spec.family === "terra" && (scout || taskType === "batch-scan"))) {
       effort = taskType === "complex" ? "high" : "medium";
     } else if (spec.family === "terra") effort = taskType === "document" ? "medium" : "low";
     else if (taskType === "complex") effort = "high";

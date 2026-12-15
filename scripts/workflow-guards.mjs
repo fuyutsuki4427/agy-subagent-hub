@@ -486,7 +486,7 @@ export function loadContractFiles(rawPaths, cwd, opts = {}) {
  */
 export function composeGuardedPrompt(
   userPrompt,
-  { contractEntries = [], scopePolicy = null, preset = "default", sandbox = "read-only", auditContext, upstreamArtifacts = [] } = {}
+  { contractEntries = [], scopePolicy = null, preset = "default", sandbox = "read-only", auditContext, scoutStep, upstreamArtifacts = [] } = {}
 ) {
   const sections = [];
 
@@ -547,13 +547,12 @@ export function composeGuardedPrompt(
       [
         "[WORKFLOW PRESET: SCOUT — READ-ONLY FACT-GATHERING RECON]",
         "- Role boundary: Gather verified codebase facts ONLY. Do NOT edit files, speculate beyond inspected evidence, or perform deep security/policy adjudication.",
-        "- Inspect only the requested scope. Frontend facts are allowed. Leave design, plans, frontend changes and acceptance to Gemini.",
+        ...(scoutStep ? ["Batch scope " + scoutStep + ": stay within your assigned question. Cite cross-module boundaries and leave adjacent investigations to their owners."] : []),
+        "- Inspect only the requested scope, including frontend facts. Gemini owns decisions, design, frontend changes and acceptance. Do not initiate audits, hunt unrelated bugs or suggest refactors.",
         "- If a material error code, enum or status remains unexplained, make one bounded exact definition search in permitted project dictionaries/configs (including known ignored business data only when allowed). Respect explicit path limits, skip secrets, dependencies and builds. Cite file:line or mark unknown. Never guess or dump files.",
-        "- Aim for at most 1500 tokens. No source dumps, long logs or repeated context. Return only relevant evidence:",
-        "  1. Relevant files & key symbols with exact `file:line` anchors.",
-        "  2. Entry points, call chains, data/config flow, and change impact surface.",
-        "  3. Existing tests and runnable verification commands discovered.",
-        "  4. Explicit `Unknowns / Needs Verification` for anything unconfirmed or outside inspected scope.",
+        "- Lead with the answer and decisive file:line anchors. Aim for 800-1500 tokens or less; exceed only for essential complex evidence. No dumps or repeated context.",
+        "- Summarize relevant symbols, call/data flow, existing guards and contracts, affected interfaces, tests or checks. Skip irrelevant sections.",
+        "- Explicit Unknowns / Needs Verification: distinguish unverified facts. Point Gemini to the smallest decisive line ranges for critical decisions and unresolved gaps.",
         "- Keep shell inspection lean and batched (prefer targeted search/slice/git status/log; avoid noisy full-file dumps) and stay offline/local unless explicitly asked otherwise.",
       ].join("\n")
     );
