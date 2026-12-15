@@ -1,4 +1,4 @@
-# Subagent Hub 4.3.1 · Models, routing and estimates
+# Subagent Hub 4.4.0 · Models, routing and estimates
 
 ## What the plugin requests
 
@@ -15,7 +15,7 @@ These are plugin aliases and configured identifiers, not a guarantee that a prov
 - `route: "auto"` uses the eligibility and quota checks below for dual-route models. An explicit `my-codex/...` model under `auto` pins the relay. Use `route: "subscription"` when relay use is not authorized.
 - A forced subscription still requires a verified eligible account and permitted usage. It may override the reserve threshold or proceed with unverified windows. This is not evidence of sufficient quota. Explicit `relay` requires a configured provider.
 - Local models reject forced subscription or relay and image input. Astra is a dual-route cloud family (Plus subscription `gpt-6.3-astra` first, automatic `my-codex/gpt-6.3-astra` fallback) and rejects local routes (`route: "local"` or `local/` prefix). Other recognized custom provider IDs use `channel: "custom"` and cannot be forced through the subscription.
-- Use taskType to select a profile. Default and routine Git reviews use Sol medium. Scout uses Sol low. Strict audit and critical-review use Astra medium. Higher manual tiers require an explicit user request. Model availability depends on the provider.
+- Use taskType to select a profile. Default and routine Git reviews use Sol medium. Scout and batch-scan default to Terra medium. Scout with taskType=complex uses Terra high. Explicit model and effort overrides on delegate take precedence. Strict audit and critical-review use Astra medium. Higher Astra tiers require an explicit user request. Model availability depends on the provider.
 
 ## Local Strata Qwen4 Operating Notes (`127.0.0.1:8080`)
 

@@ -2,6 +2,9 @@ import { Buffer } from "node:buffer";
 
 export const MAX_RESPONSE_BYTES = 512 * 1024;
 
+// Keep the persisted report intact. Only bound the text returned to the host.
+const SCOUT_PAGE_CHARS = 4000;
+
 function size(value) {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
@@ -12,7 +15,7 @@ export function pagedResult(jobId, result, offset = 0) {
       (offset > 0 && /[\uDC00-\uDFFF]/.test(output.charAt(offset)))) {
     throw new Error("resultOffset must be a valid character boundary in the result");
   }
-  let end = Math.min(output.length, offset + 48_000);
+  let end = Math.min(output.length, offset + (result?._meta?.scout ? SCOUT_PAGE_CHARS : 48_000));
   if (end < output.length && /[\uD800-\uDBFF]/.test(output.charAt(end - 1))) end--;
   const page = {
     jobId,
@@ -26,7 +29,8 @@ export function pagedResult(jobId, result, offset = 0) {
 }
 
 export function singleResult(jobId, result, markPaged) {
-  if (size(result) <= MAX_RESPONSE_BYTES) return result;
+  const oversizedScout = result?._meta?.scout && result.content?.[0]?.text?.length > SCOUT_PAGE_CHARS;
+  if (!oversizedScout && size(result) <= MAX_RESPONSE_BYTES) return result;
   markPaged(jobId);
   return pagedResult(jobId, result);
 }
@@ -37,12 +41,21 @@ export function batchResult(payload, markPaged) {
     content: [{ type: "text", text: JSON.stringify(payload) }],
     structuredContent: payload,
   });
+  const entries = payload.tasks ?? payload.results;
+  for (const entry of entries) {
+    if (entry.preset !== "scout" || entry.unavailable || !(entry.output?.length > SCOUT_PAGE_CHARS)) continue;
+    markPaged(entry.jobId);
+    const end = /[\uD800-\uDBFF]/.test(entry.output[SCOUT_PAGE_CHARS - 1]) ? SCOUT_PAGE_CHARS - 1 : SCOUT_PAGE_CHARS;
+    entry.outputChars = entry.output.length;
+    entry.output = entry.output.slice(0, end);
+    entry.paged = true;
+    entry.readWith = { jobId: entry.jobId, resultOffset: end };
+  }
   let response = build();
   if (size(response) <= MAX_RESPONSE_BYTES) return response;
-  const entries = payload.tasks ?? payload.results;
   for (const entry of entries.filter((item) => item.output && !item.unavailable).sort((left, right) => size(right.output) - size(left.output))) {
-    markPaged(entry.jobId);
-    entry.outputChars = entry.output.length;
+    if (!entry.paged) markPaged(entry.jobId);
+    entry.outputChars ??= entry.output.length;
     entry.paged = true;
     entry.readWith = { jobId: entry.jobId, resultOffset: 0 };
     delete entry.output;

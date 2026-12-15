@@ -186,6 +186,21 @@ const executionOptions = {
 };
 const TOOLS = [
   {
+    name: "subagent_scout",
+    description: "Before bulk reading or planning, map a repository read-only. Terra medium for facts, complex for Terra high. Return file:line evidence. For parallel scopes use subagent_batch with preset=scout.",
+    inputSchema: {
+      type: "object", additionalProperties: false, required: ["cwd", "prompt"],
+      properties: {
+        cwd: { type: "string", description: "Absolute repository path" },
+        prompt: { type: "string", description: "Narrow factual questions and paths. Do not paste source." },
+        taskType: { type: "string", enum: ["standard", "complex"], default: "standard" },
+        route: { ...ROUTE_PROPERTY, enum: ["auto", "subscription", "relay"], description: "Use subscription to forbid relay fallback." },
+        waitMs: WAIT_MS_PROPERTY,
+      },
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
+  },
+  {
     name: "subagent_maintenance",
     description: "Verify and install one host-approved binary update by ticket. No shell or URL input.",
     inputSchema: { type: "object", properties: { ticket: { type: "string" } }, required: ["ticket"], additionalProperties: false },
@@ -270,7 +285,7 @@ const TOOLS = [
           enum: ["default", "tdd-hardening", "audit-strict", "scout"],
           default: "default",
           description:
-            `Optional workflow preset: 'tdd-hardening' (with workspace-write for reproducing tests and Red-to-Green evidence), 'audit-strict' (concrete findings with file:line evidence and triggers; defaults to model='astra' [${DEFAULT_AUDIT_MODEL} Plus-first / ${DEFAULT_AUDIT_RELAY_MODEL} fallback] and reasoningEffort='${DEFAULT_AUDIT_REASONING_EFFORT}'), or 'scout' (strictly read-only codebase recon returning file:line anchors, call chains, tests, and explicit unknowns; pairs well with model='terra').`,
+            `Optional workflow preset: 'tdd-hardening' (with workspace-write for reproducing tests and Red-to-Green evidence), 'audit-strict' (concrete findings with file:line evidence and triggers; defaults to model='astra' [${DEFAULT_AUDIT_MODEL} Plus-first / ${DEFAULT_AUDIT_RELAY_MODEL} fallback] and reasoningEffort='${DEFAULT_AUDIT_REASONING_EFFORT}'), or 'scout' (strictly read-only codebase recon returning file:line anchors, call chains, tests, and explicit unknowns; Terra medium by default or high with taskType=complex).`,
         },
         model: MODEL_PROPERTY,
         route: ROUTE_PROPERTY,
@@ -430,7 +445,7 @@ const TOOLS = [
       properties: {
         jobId: {
           type: "string",
-          description: "Single jobId returned by subagent_delegate, subagent_direct, subagent_review, or subagent_batch.",
+          description: "Single jobId returned by subagent_scout, subagent_delegate, subagent_direct, subagent_review, or subagent_batch.",
         },
         resultOffset: { type: "number", description: "Read an already claimed large result by UTF-16 offset. Start at 0 and follow nextOffset until null." },
         jobIds: {
@@ -935,9 +950,9 @@ const TOOLS = [
 
 // Keep the complete schema for validation and opt-in help. Avoid repeating model catalogs on every request.
 const shortHelp = {
-  subagent_delegate: "Execute one non-frontend unit. Prefer subagent_batch for independent units. Sol medium default. Choose taskType for cost control. Pass absolute cwd.",
+  subagent_delegate: "Use subagent_scout before bulk reads. Execute one backend unit with absolute cwd. Sol medium default.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
-  subagent_batch: "Prefer 2-3 parallel independent backend steps with disjoint paths and separate worktrees. Up to 12 steps. Use dependsOn for real dependencies.",
+  subagent_batch: "Use 2-3 read-only preset=scout steps before bulk reads (Terra medium, complex high). Separate worktrees for independent backend writers.",
   subagent_wait: "Collect ready jobs (default any), steer or cancel. After waitCommand exit 0 or 2 use waitMs=0, then wait only on runningJobs.",
   subagent_sessions: "Inspect jobs, sessions and queue without inference.",
   subagent_trace: "Page job events and evidence.",
@@ -1257,6 +1272,7 @@ function formatCompletedTurnResult(
   }
 
   return {
+    ...(preset === "scout" ? { _meta: { scout: true } } : {}),
     content: [{ type: "text", text: bodyParts.join("\n").trim() }],
     isError: !res.ok,
   };
@@ -3821,6 +3837,7 @@ function createServer() {
           ok: !res.isError,
           isError: Boolean(res.isError),
           ...(res.isError && /^(Job already claimed|Job result expired|Unknown or already claimed)/.test(res.content?.[0]?.text) ? { unavailable: true } : {}),
+          ...(res._meta?.scout ? { preset: "scout" } : {}),
           model: jobMeta?.model ?? null,
           route: jobMeta?.route ?? null,
           worktreePath: jobMeta?.worktreePath ?? null,
@@ -5779,6 +5796,7 @@ function createServer() {
         status: outcome.status,
         ok: available && outcome.ok,
         ...(!available ? { unavailable: true } : {}),
+        ...(outcome.mcpResult?._meta?.scout ? { preset: "scout" } : {}),
         model: hist?.model ?? null,
         route: hist?.route ?? null,
         worktreePath: hist?.worktreePath ?? null,
@@ -5898,6 +5916,11 @@ function createServer() {
           if (toolName === "subagent_maintenance") {
             const receipt = await maintain(policy, dataDir, args.ticket, controller.signal);
             result = { content: [{ type: "text", text: JSON.stringify(receipt) }] };
+          } else if (toolName === "subagent_scout") {
+            if (!path.isAbsolute(args.cwd)) throw new Error("subagent_scout requires an absolute cwd");
+            result = await handleDelegate({
+              ...args, model: "terra", preset: "scout", sandbox: "read-only",
+            }, controller.signal, reportProgress, conversationId, { scopeSource });
           } else if (toolName === "subagent_delegate") {
             result = await handleDelegate(args, controller.signal, reportProgress, conversationId, { scopeSource });
           } else if (toolName === "subagent_direct") {

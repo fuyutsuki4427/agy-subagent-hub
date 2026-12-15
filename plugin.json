@@ -1,9 +1,9 @@
 {
   "name": "subagent-hub",
   "displayName": "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
-  "version": "4.3.1",
+  "version": "4.4.0",
   "logo": "assets/logo.svg",
-  "description": "Gemini owns planning, frontend work and acceptance. Prefer parallel isolated Hub tasks for independent backend modules, tests and reviews. Includes Plus-first routing, local Strata and approved maintenance.",
+  "description": "Use read-only Terra scouts before bulk reads. The Gemini model selected in Antigravity owns planning, frontend work and acceptance. Prefer parallel isolated Hub tasks for independent backend modules, tests and reviews. Includes Plus-first routing, local Strata and approved maintenance.",
   "suggestedPrompts": [
     "打开子代理调度台并检查当前 Plus 额度、Magpie 网关和本地 Strata Qwen4 的实时状态",
     "用本地 Qwen4 直连快通道从构建或引擎日志中按固定 JSON 模板提取关键字段，并做原文校验",

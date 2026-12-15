@@ -2249,6 +2249,7 @@ if (process.argv.includes("--mock-app-server")) {
         "subagent_open_monitor",
         "subagent_quota",
         "subagent_review",
+        "subagent_scout",
         "subagent_sessions",
         "subagent_trace",
         "subagent_wait",
@@ -3291,10 +3292,13 @@ if (process.argv.includes("--mock-app-server")) {
       assert.match(important.content[0].text, /Model: gpt-6\.3-astra \| Reasoning: medium/);
       for (const [fields, model, effort] of [
         [{}, "gpt-6.2-sol", "medium"],
-        [{ preset: "scout" }, "gpt-6.2-sol", "low"],
+        [{ preset: "scout" }, "gpt-6.1-terra", "medium"],
+        [{ preset: "scout", taskType: "complex" }, "gpt-6.1-terra", "high"],
+        [{ preset: "scout", reasoningEffort: "low" }, "gpt-6.1-terra", "low"],
+        [{ preset: "scout", model: "sol" }, "gpt-6.2-sol", "low"],
         [{ taskType: "routine" }, "gpt-6.2-sol", "low"],
         [{ taskType: "complex" }, "gpt-6.2-sol", "high"],
-        [{ taskType: "batch-scan" }, "gpt-6.1-terra", "low"],
+        [{ taskType: "batch-scan" }, "gpt-6.1-terra", "medium"],
         [{ taskType: "document" }, "gpt-6.1-terra", "medium"],
         [{ model: "astra", taskType: "complex" }, "gpt-6.3-astra", "medium"],
       ]) {
@@ -3513,19 +3517,45 @@ if (process.argv.includes("--mock-app-server")) {
       assert.match(followup.content[0].text, /Route: subscription/);
     });
 
+    await test("Scout limits access, uses Terra and pages oversized reports without losing evidence", async () => {
+      const args = { cwd: tmpGitDir, prompt: "Map imports" };
+      for (const extra of [{ sandbox: "workspace-write" }, { route: "local" }, { model: "sol" }, { cwd: "." }]) {
+        const invalid = await client.callTool("subagent_scout", { ...args, ...extra });
+        assert.equal(invalid.isError, true);
+      }
+      const standard = await client.callTool("subagent_scout", args);
+      assert.match(standard.content[0].text, /gpt-6\.1-terra \| Reasoning: medium \| Sandbox: read-only/);
+      const long = "x".repeat(5500) + "END-SCOUT";
+      const deep = await client.callTool("subagent_scout", { ...args, prompt: long, taskType: "complex", route: "relay" });
+      const first = JSON.parse(deep.content[0].text);
+      assert.match(first.output, /my-codex\/gpt-6\.1-terra \| Reasoning: high/);
+      assert.equal(first.nextOffset, 4000);
+      const tail = await client.callTool("subagent_wait", { jobId: first.jobId, resultOffset: first.nextOffset });
+      assert.match(JSON.parse(tail.content[0].text).output, /END-SCOUT/);
+      const batch = await client.callTool("subagent_batch", {
+        cwd: tmpGitDir, waitMs: 90000, tasks: [{ id: "map", preset: "scout", prompt: long }],
+      });
+      const entry = batch.structuredContent.tasks[0];
+      assert.equal(entry.output.length, 4000);
+      const rest = await client.callTool("subagent_wait", entry.readWith);
+      assert.match(JSON.parse(rest.content[0].text).output, /END-SCOUT/);
+    });
+
     await test("Batch delegates and reviews use the same task profiles", async () => {
       const response = await client.callTool("subagent_batch", {
         cwd: tmpGitDir, waitMs: 90000, maxConcurrency: 1, tasks: [
           { id: "facts", taskType: "batch-scan", prompt: "scan" },
           { id: "small", taskType: "routine", prompt: "small" },
+          { id: "deep", preset: "scout", taskType: "complex", prompt: "trace" },
           { id: "critical", taskType: "critical-review", kind: "review", prompt: "audit" },
         ],
       });
       assert.equal(response.isError, false, response.content[0].text);
       const tasks = response.structuredContent.tasks;
-      assert.match(tasks[0].output, /gpt-6\.1-terra \| Reasoning: low/);
+      assert.match(tasks[0].output, /gpt-6\.1-terra \| Reasoning: medium/);
       assert.match(tasks[1].output, /gpt-6\.2-sol \| Reasoning: low/);
-      assert.match(tasks[2].output, /gpt-6\.3-astra \| Reasoning: medium/);
+      assert.match(tasks[2].output, /gpt-6\.1-terra \| Reasoning: high/);
+      assert.match(tasks[3].output, /gpt-6\.3-astra \| Reasoning: medium/);
     });
 
     await test("Snapshot DAG composes two isolated parents and reviews the exact downstream checkout", async () => {

@@ -13,7 +13,7 @@
 | **Tier 0A · Local direct** | `subagent_direct` with `reasoningEffort: "none"` | Strata HTTP, one shared slot | Single-record extraction with `null` for missing fields, small testable expressions, offline candidate locations | Prefer a deterministic parser if available. Verify the original source and run tests. No images, tool execution, final reviews or policy adjudication. |
 | **Tier 0B · Local Agent Sandbox (Opt-In Offline Only)** | `subagent_delegate(model: "local", sandbox: "read-only" \| "workspace-write", reasoningEffort: "low")` | **Local `\$0`** · Offline · 1-slot serial · Freeform `apply_patch` | **Opt-in offline-only** exploration or tightly scoped local-only mechanical edits when data cannot leave the machine | **Do NOT use as a routine coding, refactor, or Plus-saving backend.** Small-expression accuracy does not generalize to autonomous multi-file edits. Keep `read-only` unless offline policy mandates local writes; any `workspace-write` requires strict `allowedPaths`/`protectUi: true` + `worktree: true` + independent executable tests. No parallel fan-out; no images. |
 | **Tier 1 · Cloud primary (`sol`)** | `subagent_delegate` with `model: "sol", route: "auto"` | Eligible subscription first, otherwise configured relay | Multi-file implementation, concurrency, independent checks and multimodal input | Check `subagent_quota` for large batches. Do not authorize an unapproved relay by assuming `auto` means subscription only. |
-| **Tier 2 · Cloud Scout & Batch (`terra`)** | `subagent_batch` / `subagent_delegate(model: "terra", sandbox: "read-only", preset: "scout", reasoningEffort: "low"\|"medium")` | Plus subscription with relay fallback | Parallel factual `file:line` inventories, references and impact analysis; isolated mechanical edits only with a precise spec | Keep small lookups in `fastsh`; Gemini owns decisions and the detailed implementation plan. Sol or Astra may investigate root causes. |
+| **Tier 2 · Cloud Scout & Batch (`terra`)** | `subagent_batch` / `subagent_scout` / `subagent_delegate(sandbox: "read-only", preset: "scout")` | Plus subscription with relay fallback | Parallel factual `file:line` inventories, references and impact analysis; isolated mechanical edits only with a precise spec | Keep small lookups in `fastsh`; Gemini owns decisions and the detailed implementation plan. Sol or Astra may investigate root causes. |
 | **Tier 3 · Astra** | critical-review or audit-strict | Subscription first with approved relay fallback | Important reviews and strict audits | Automatic ceiling medium. Higher effort only by explicit user request. |
 
 ## Dispatch, wait and integrate
@@ -37,10 +37,12 @@
 
 ## Gemini + Subagent 4-Step Relay Workflow
 
+Before step 1, scout large repositories with focused read-only questions. Frontend facts are allowed. Use fastsh slices for decisive lines and leave frontend work to the selected Gemini model.
+
 1. **Step 1 — Split mixed work at the API boundary**: Gemini defines the interface and owns the client. Delegate server logic and server tests separately. Keep files that mix client and server code with Gemini. Ask workers to report interface gaps without patching the client.
 2. **Step 2 — Recon, Digestion & Contract Distillation (`SPEC.md` + `contractFiles`)**:
    - For large multi-module repos where cloud processing is allowed, use parallel read-only `terra` tasks (`preset: "scout"`) to map `file:line` anchors, call chains and existing tests; hand off small factual reports via `upstreamJobIds` / `dependsOn` or inspect their outputs directly.
-   - Keep `SPEC.md` distillation, policy/clause precedence, and final architectural/security judgment with **Gemini 4** exclusively. Use `subagent_direct` (`\$0`, `reasoningEffort: "none"`) only for deterministic-checked fixed-template extraction or offline rough pointers.
+   - Keep `SPEC.md` distillation, policy/clause precedence, and final architectural/security judgment with **Gemini** exclusively. Use `subagent_direct` (`\$0`, `reasoningEffort: "none"`) only for deterministic-checked fixed-template extraction or offline rough pointers.
    - Lock schemas, invariants, and `Accepted Requirements` in `SPEC.md` via `contractFiles: ["SPEC.md"]`.
 3. **Step 3 — Scoped Execution, DAG Fan-Out & Verification**:
     - For each writer, including batch steps, use `sandbox: "workspace-write"`, `worktreePolicy: "required"`, narrow backend `allowedPaths`, `protectUi: true` and `onViolation: "fail"`. Exclude project-specific client paths with `forbiddenPaths`. Do not use `allowUiPaths` to delegate frontend work. Scope checks audit Git changes after execution. A shared directory is not automatically restored.
@@ -77,8 +79,13 @@ Generated wait commands default to 150-second slices to leave headroom under the
 
 For auto/targeted writers the Hub infers Cargo, Go and Python caches from manifests or targeted commands. npm and Gradle isolation is inferred only for targeted commands without --offline. An explicit isolateCaches array replaces inference, including [] to disable it. Keep the supplied environment. Do not widen allowedPaths to cover build trees. In an isolated Tauri checkout, the Hub can restore two tracked generated schemas after successful Cargo verification. Explicit deny rules still win.
 
-## Primary MCP Tools (`subagent-hub` v4.3.1)
+### Independent acceptance
 
+Gemini retains the decision on every proposed integration and review finding. Check the actual patch, scope, compatibility, relevant tests and failure paths. For an audit claim, locate the cited code in the intended revision and check the trigger and impact. A passing report alone cannot prove acceptance. A severity label alone cannot justify a fix. Accept supported changes, adapt partial ones, reject false positives and flag missing evidence. Explain consequential choices and remaining risks to the user.
+
+## Primary MCP Tools (`subagent-hub` v4.4.0)
+
+- `subagent_scout`: supply absolute `cwd`, `prompt` and optionally `route`, `waitMs`, `taskType` (standard → Terra medium, complex → Terra high). For parallel scans use `preset: "scout"` on each read-only delegate step. Read a further page only when necessary via `subagent_wait` with jobId and nextOffset as resultOffset, or use the batch entry's readWith.
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.
 - `subagent_delegate`: sandboxed task with `worktreePolicy`, `strictVerification`, path guards, `contractFiles`, `upstreamJobIds`, `preset`, `route`, `reasoningEffort`, `images` (cloud only), `outputSchema`, `timeoutSec` and `idleTimeoutSec`. For a persistent `sessionKey`, `action` can be `run`, `compact`, `fork` (requires `targetSessionKey`) or `close`. A busy key must not be used concurrently.
 - `subagent_batch`: one DAG with `tasks`, `maxConcurrency`, `failFast`, shared `contractFiles` and `waitMs`. Set `dependencyMode` on the child task. Task schemas differ from standalone tools: do not pass session actions, images or `outputSchema` as task fields.

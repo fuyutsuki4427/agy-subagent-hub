@@ -1,12 +1,39 @@
-# AGY Subagent Hub (`subagent-hub` v4.3.1)
+# AGY Subagent Hub (`subagent-hub` v4.4.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
 </p>
 
-**Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、全部前端工作和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
+**Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.4.0 低成本只读侦察与独立验收
+
+Gemini 始终沿用用户在 Antigravity 模型选择器里的选择。跨模块、前后端联动或预计涉及超过 5 个文件时，先用 fastsh 做小范围定位。在允许上云时，详细规划与整批读取源码前先派只读侦察。简单查找直接用 fastsh。离线或用户要求自行处理时用定向检索和代码切片。
+
+| 场景 | 调用 | 默认模型和强度 |
+|---|---|---|
+| 单范围调查 | `subagent_scout` 传绝对 `cwd`、`prompt` | GPT-6.1 Terra medium |
+| 隐式依赖、复杂兼容性 | 增加 `taskType: "complex"` | GPT-6.1 Terra high |
+| 多范围调查 | `subagent_batch` 每步设 `preset: "scout"`、`sandbox: "read-only"` | Terra medium，复杂步骤单独设 complex |
+
+例如，调用 `subagent_scout` 调查数据库兼容性时可以传入以下参数。
+
+```json
+{
+  "cwd": "E:/example",
+  "prompt": "追踪旧版数据库的打开和迁移路径，列出关键文件行号、测试和缺失证据。",
+  "taskType": "complex",
+  "route": "subscription"
+}
+```
+
+- 专用入口固定 Terra 只读。默认 auto 允许 Plus 不足时回退到中转，禁止中转时指定 subscription。沿用普通任务的 jobId 和等待机制。
+- 每份 Scout 报告目标为 1500 Token 以内，回传正文每页最多 4000 个 UTF-16 代码单元。单次返回用 `jobId` 与 `nextOffset` 作为 `subagent_wait` 的 `jobId` 与 `resultOffset`，批量返回可直接用各条 `readWith`。只在需要时续读。普通 `batch-scan` 只选择档位，强制只读和分页须选 Scout。
+- 发现阶段新增输入约 15K 时复核范围，约 30K 时停止广泛读取。两者是给宿主的操作建议，Hub 无法拦截宿主原生读文件操作。
+- **Gemini 独立验收**。对 GPT 实现和审计意见，核对原始需求、实际差异、相关代码、触发条件和测试证据。逐项决定采纳、调整、驳回或待验证，说明重要分歧和剩余风险。禁止仅凭 GPT 结论合入或修改代码。
+- [常驻规则模板](rules/subagent-hub.md) 供部署时合并到 `~/.gemini/config/rules/subagent-hub.md`，保留已有用户约束。仅更新仓库不会改变正在运行的宿主。
 
 ## 4.3.1 并发派单、构建隔离与分段等待
 
@@ -51,18 +78,18 @@
 
 ## 4.1.0 任务分档
 
-Gemini 制定方案后选择 `taskType`，无需重复填写模型和思考强度。单任务、批量步骤、审查、额度预检和 CLI 的 `--task-type` 使用相同分类。简单文件定位优先使用 fastsh。
+Gemini 按调查或实施需要选择 `taskType`，无需重复填写模型和思考强度。单任务、批量步骤、审查、额度预检和 CLI 的 `--task-type` 使用相同分类。简单文件定位优先使用 fastsh。
 
 | taskType | 执行档位 | 任务 |
 |---|---|---|
 | routine | Sol low | 简单调查、安装、配置、小改动、编译、Git 操作 |
-| batch-scan | Terra low | 批量并行检索 |
+| batch-scan | Terra medium | 批量并行检索 |
 | document | Terra medium | 简单文档整理 |
 | standard（默认） | Sol medium | 调用链、开发、测试编写、排错、技术文档、普通审查 |
 | complex | Sol high | 复杂重构、算法、并发和顽固故障 |
 | critical-review | Astra medium | 重要独立审查、安全与发布审计 |
 
-普通审查默认 Sol medium。保留 `preset: "audit-strict"` 的 Astra medium 和 `preset: "scout"` 的 Sol low。显式模型、已有会话模型和手动强度优先。Astra high 及更高档位仅按用户明确要求选择。Luna 翻译保持 low。本地任务保持独立。
+普通审查默认 Sol medium。保留 `preset: "audit-strict"` 的 Astra medium。`preset: "scout"` 默认 Terra medium，配合 complex 使用 Terra high。显式模型、已有会话模型和手动强度优先。Astra high 及更高档位仅按用户明确要求选择。Luna 翻译保持 low。本地任务保持独立。
 
 开启 `autoEscalate` 后，每个符合条件的 Sol 任务最多前进一步。Sol low → Sol medium → Sol high → Astra medium。严格隔离测试修复和技术阻塞共用一次机会。保持当前通道、截止时间和预算，详情见[执行策略](skills/subagent-hub/references/execution.md)。
 
@@ -95,7 +122,7 @@ Gemini 制定方案后选择 `taskType`，无需重复填写模型和思考强�
   - **Tier 3 · Cloud Audit & Escalation (`astra`)**：专用审计默认通道（`critical-review` 与 `preset: "audit-strict"` 默认 `gpt-6.3-astra` + `medium` 思考强度）及顽固问题升级通道，支持 Plus 订阅优先并在额度不足时自动回退至 `my-codex/gpt-6.3-astra` 中转。
 - **DAG 并行编排与自动交接**：`subagent_batch` 支持 1–12 个任务。`dependsOn` 等待上游成功，`upstreamJobIds` 引用已完成的工件。文本交接会占用下游输入上下文，代码状态交接另用 `dependencyMode`。
 - **Git 工作树隔离**：多写者批次默认要求独立工作树。`subagent_worktree_integrate` 提供 `check` / `apply` / `cherry-pick`，分别返回合入、回执、清理状态。工作树从提交创建，不包含主仓未提交的改动。
-- **前端由 Gemini 独立完成**。设计、组件、交互、状态管理、客户端接口接入、调试、测试和视觉验收均由 Gemini 执行。纯前端任务不派单。混合任务先约定接口，前后端混写的文件留给 Gemini。允许上云的非前端任务默认交给 Sol 按 Gemini 的详细实施方案调查、实现、测试和修复，疑难问题先由 Sol high 处理，重要独立审查交给 Astra medium，最后由 Gemini 验收。
+- **前端由 Gemini 独立完成**。设计、组件、交互、状态管理、客户端接口接入、调试、测试和视觉验收均由 Gemini 执行。可派 Scout 只读定位前端事实，纯前端开发由 Gemini 执行。混合任务先约定接口，前后端混写的文件留给 Gemini。允许上云的非前端任务默认交给 Sol 按 Gemini 的详细实施方案调查、实现、测试和修复，疑难问题先由 Sol high 处理，重要独立审查交给 Astra medium，最后由 Gemini 验收。
 - **写入范围**。单任务和批量任务的 `workspace-write` 默认开启 `protectUi`，覆盖常见 UI 文件及 `frontend/`、`front-end/` 等目录。Gemini 派单时应同时指定后端 `allowedPaths`、项目特有的前端 `forbiddenPaths`、独立工作树和 `onViolation: "fail"`。直接调用 MCP 省略违规策略时仍为 `warn`。检查基于 Git 差异，无法拦截所有写入。兼容参数 `protectUi: false` 和 `allowUiPaths` 仍可显式调整范围。
 - **三角色可视化调度台 (`sidecars/subagent_viz`) + MCP App 伴侣卡 (`subagent_open_monitor`)**：
   - `Gemini` ⇄ `GPT` ⇄ `Qwen4` 三角色群聊流与 14 套状态表情
@@ -118,7 +145,7 @@ agy-subagent-hub/
 │   ├── execution-policy.mjs           # 项目授权、中转预算与主机升级
 │   ├── delegate-policy.mjs            # 验证指引、临时缓存与时间提醒
 │   ├── throughput.mjs                 # 委派吞吐与并发统计
-│   ├── subagent-mcp-server.mjs        # 主 MCP Server（13 个常规工具 + 4 个 App 专用工具）
+│   ├── subagent-mcp-server.mjs        # 主 MCP Server（14 个常规工具 + 4 个 App 专用工具）
 │   ├── job-protocol.mjs               # 会话租约、任务句柄、快照来源、等待预算及分页
 │   ├── version.mjs                    # 统一读取 plugin.json 版本
 │   ├── codex-app-client.mjs           # Codex app-server 客户端、额度与网关探测
@@ -243,6 +270,7 @@ MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT
 ## 提供的 MCP 工具 / MCP Tools
 
 - `subagent_direct`：本地 Strata Qwen4 直连快通道
+- `subagent_scout` 用于规划前的只读仓库调查和证据定位。
 - `subagent_delegate`：单任务沙箱子代理（`local` / `sol` / `terra` / `astra`）
 - `subagent_batch`：多任务并行与 `dependsOn` DAG 编排器
 - `subagent_wait`：单任务/多任务等待、结果认领、引导（`steer`）或取消（`cancel`）
@@ -321,7 +349,7 @@ node scripts/test-subagent-hub.mjs
 node scripts/test-local-subagent.mjs
 ```
 
-4.3.1 在 Windows / Node.js 24.14.1 下通过 Hub 60 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **101 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
+4.4.0 在 Windows / Node.js 24.14.1 下通过 Hub 61 项、Local 与 Sidecar 38 项和执行策略 3 项，共 **102 项**。用例使用临时 Git 仓、独立 SQLite、模拟 app-server 和 HTTP/SSE 服务。面板脚本在模拟 DOM 中验证。实际宿主、真实云端推理、账单和本地显存释放需单独验收。
 
 ---
 

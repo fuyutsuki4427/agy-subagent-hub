@@ -187,12 +187,15 @@ export function taskProfile({ taskType, kind = "delegate", preset, model, route 
   if (taskType !== undefined && !TASK_TYPES.includes(taskType)) throw Error("Unknown taskType: " + taskType);
   const strict = preset === "audit-strict" || taskType === "critical-review";
   const review = kind === "review" || strict;
-  const batch = !review && (taskType === "batch-scan" || taskType === "document");
+  const scout = !review && preset === "scout";
+  const batch = scout || (!review && (taskType === "batch-scan" || taskType === "document"));
   const selected = model ?? (route === "local" ? undefined : strict ? "astra" : batch ? "terra" : "sol");
   const spec = parseModelRequest(selected);
   let effort = "medium";
   if (!review && !spec.isAstra) {
-    if (spec.family === "terra") effort = taskType === "document" ? "medium" : "low";
+    if (spec.family === "terra" && (scout || taskType === "batch-scan")) {
+      effort = taskType === "complex" ? "high" : "medium";
+    } else if (spec.family === "terra") effort = taskType === "document" ? "medium" : "low";
     else if (taskType === "complex") effort = "high";
     else if (preset === "scout" || taskType === "routine" || taskType === "batch-scan") effort = "low";
   }
