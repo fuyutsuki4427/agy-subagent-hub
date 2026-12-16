@@ -3,7 +3,7 @@ name: subagent-hub
 description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.6.0
+# Subagent Hub 4.6.1
 
 Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
 

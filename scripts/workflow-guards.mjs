@@ -618,6 +618,11 @@ function unwrapShellCommand(rawCmd) {
       );
     if (!shellWrap) break;
     let inner = shellWrap[1].trim();
+    // Windows command traces can split the script into adjacent quoted fragments
+    // at the first literal quote: '$env:NAME = '"'value'\nrtk cargo test".
+    if (/^(?:pwsh|powershell)\s/i.test(cmd) && inner.endsWith('"')) {
+      inner = inner.replace(/^'(\$env:\w+\s*=\s*)'"(?=')/i, '"$1');
+    }
     if (
       (inner.startsWith('"') && inner.endsWith('"')) ||
       (inner.startsWith("'") && inner.endsWith("'"))
@@ -643,7 +648,12 @@ function unwrapShellCommand(rawCmd) {
     cmd = (cdMatch[4] || "").trim();
   }
   // Strip leading POSIX/PowerShell env assignments (`NODE_ENV=test ...` or `$env:FOO='bar'; ...`)
-  cmd = cmd.replace(/^(?:\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|'[^']*'|[^;\s]+)\s*;\s*)+/i, "").trim();
+  // Only consume assignment prefixes. Keep separators after the test for the chaining check.
+  const envAssignment = /^\$env:[A-Za-z_][A-Za-z0-9_]*[ \t]*=[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^;\s&|]+)[ \t]*(?:;|\r?\n)\s*/i;
+  let assignment;
+  while ((assignment = envAssignment.exec(cmd))) {
+    cmd = cmd.slice(assignment[0].length);
+  }
   cmd = cmd.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/, "").trim();
   // Strip PowerShell leading call operator (`& "path\to\exe" args`)
   if (/^&\s+(?:"[^"]+"|'[^']+'|\S+)/.test(cmd)) {

@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.6.0)
+# AGY Subagent Hub (`subagent-hub` v4.6.1)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,10 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.6.1 PowerShell 测试识别
+
+修复 Windows 命令记录中环境变量赋值与测试命令分行时漏计测试证据的问题。支持 LF、CRLF 和 RTK 包装，仍会排除测试后串联其他命令的结果。
 
 ## 4.6.0 自主并行调查
 

@@ -69,6 +69,7 @@ import {
   estimateMagpieCostUsd,
   evaluatePathScope,
   formatEstimatedCost,
+  isCargoBuild,
   isOutsideRelativePath,
   loadContractFiles,
   matchGlobPattern,
@@ -1918,6 +1919,36 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(tracker.snapshot().testCommandsRun, 1);
     tracker.recordEdit();
     assert.equal(tracker.snapshot().lastTestPassed, null);
+  });
+
+  await test("PowerShell environment lines preserve Cargo test evidence and reject trailing commands", () => {
+    const cargo = "rtk cargo test --manifest-path src-tauri/Cargo.toml";
+    const offline = "$env:CARGO_NET_OFFLINE = 'true'";
+    // Preserve the mixed quoting recorded in the Windows commandExecution trace.
+    const recorded = String.raw`"C:\Users\Administrator\AppData\Local\Microsoft\WindowsApps\pwsh.exe" -Command '$env:CARGO_NET_OFFLINE = '"'true'
+${cargo}"`;
+    for (const command of [
+      recorded,
+      `${offline}\n${cargo}`,
+      ["pwsh.exe", "-Command", `${offline}\r\n$env:RUST_BACKTRACE = 1; ${cargo}`],
+      `pwsh -Command "${offline}; ${cargo}"`,
+    ]) {
+      assert.equal(isCargoBuild(command), true, String(command));
+      const tracker = createVerificationTracker();
+      for (const outcome of ["exit=1", "exit=0", "exit=0"]) tracker.recordCommandCompletion({ command, outcome });
+      assert.equal(tracker.snapshot().failedTestCommands, 1);
+      assert.equal(tracker.snapshot().passedTestCommands, 2);
+    }
+    for (const command of [
+      `${offline}\n${cargo}\nWrite-Output ok`,
+      recorded.replace(cargo, `${cargo}; echo ok`),
+      `${offline}\nWrite-Output ok\n${cargo}`,
+    ]) {
+      assert.equal(isCargoBuild(command), false);
+      const tracker = createVerificationTracker();
+      tracker.recordCommandCompletion({ command, outcome: "exit=0" });
+      assert.equal(tracker.snapshot().passedTestCommands, 0);
+    }
   });
 
   await test("Quota auto route never interprets an unknown window as sufficient", () => {

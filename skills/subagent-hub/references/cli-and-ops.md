@@ -1,4 +1,4 @@
-# Subagent Hub 4.6.0 · CLI and operations
+# Subagent Hub 4.6.1 · CLI and operations
 
 ## Pick the right entry point
 
@@ -76,7 +76,7 @@ The runner defaults to uncommitted changes. Use `--base <ref>` or `--commit <sha
 - **SQLite coordinator**: `hub-state.sqlite` tracks jobs, claims, session mappings, direct history, artifacts, subscription reservations and managed Strata activity. The warm-worker idle default (180 s), direct-history retention (30 min idle, up to 20 sessions), and job-result retention are separate limits. Closing a persistent session does not delete its worktree.
 - **History pruning**: the newest 50 ordinary terminal jobs and live worktrees are retained. Outside this set, results are protected for at least 24 h if unclaimed or 35 min if claimed, measured from completion. These are pruning floors, not deletion deadlines.
 - **History**: `SUBAGENT_STORE_PROMPTS=false` omits the new job prompt field. `SUBAGENT_HISTORY_MODE=metadata` suppresses Sidecar bodies and translation. To retain the full view but block all relay translations, set `SUBAGENT_DISABLE_TRANSLATION=true` and restart the Sidecar. These settings do not delete historical records, direct-session context, model replies, host logs or cached translations.
-- **Install and reload**: wait for active tasks to finish, back up the installation and data consistently, and preserve local `mcp_config.json`. Update the complete plugin, including `audit-policy.mjs`, `job-protocol.mjs` and `version.mjs`. Reload both MCP and Sidecar. Verify the running `initialize` response, not just the on-disk manifest. For 4.6.0 expect 14 regular tools and four App-only entries in `tools/list`.
+- **Install and reload**: wait for active tasks to finish, back up the installation and data consistently, and preserve local `mcp_config.json`. Update the complete plugin, including `audit-policy.mjs`, `job-protocol.mjs` and `version.mjs`. Reload both MCP and Sidecar. Verify the running `initialize` response, not just the on-disk manifest. For 4.6.1 expect 14 regular tools and four App-only entries in `tools/list`.
 
 ## Waiting and recovery
 
