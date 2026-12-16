@@ -17,7 +17,9 @@ import { createQuotaCache } from '../../scripts/quota-cache.mjs';
 import { inferChannelFromModelId } from '../../scripts/routing-policy.mjs';
 import { createStateStore, isOwnerAlive, writeJsonAtomic } from '../../scripts/state-store.mjs';
 import { resolvePriceMultiplier } from '../../scripts/workflow-guards.mjs';
-import { createTranslator, TRANSLATION_MODEL } from './translator.mjs';
+import { createTranslator, createLunaClient, TRANSLATION_MODEL } from './translator.mjs';
+import { createObserver, styles } from './observer.mjs';
+import { requestTimeline, summarizeRequest, summarizeTask, observationKey, linkRecovery } from './task-view.mjs';
 import { HUB_VERSION } from '../../scripts/version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -1253,11 +1255,12 @@ function createTranscriptScanner(brainDir) {
       }
     }
 
-    return { interactions, jobsById };
+    return { interactions, jobsById, timeline: requestTimeline(steps) };
   }
 
   function scanAll(onlyConversation = null) {
     const allJobs = new Map();
+    const timelines = new Map();
     const convIds = new Set();
 
     if (!fs.existsSync(brainDir)) return { transcriptJobs: allJobs, convIds: [] };
@@ -1309,6 +1312,7 @@ function createTranscriptScanner(brainDir) {
         cache.set(logPath, { mtimeMs: stat.mtimeMs, size: stat.size, fullMtimeMs, fullSize, parsed });
       }
 
+      if (parsed.timeline?.length) timelines.set(convId, parsed.timeline);
       if (parsed.jobsById.size > 0) {
         convIds.add(convId);
         for (const [jobId, rec] of parsed.jobsById) {
@@ -1317,7 +1321,7 @@ function createTranscriptScanner(brainDir) {
       }
     }
 
-    return { transcriptJobs: allJobs, convIds: Array.from(convIds) };
+    return { transcriptJobs: allJobs, convIds: Array.from(convIds), timelines };
   }
 
   return { scanAll };
@@ -1470,13 +1474,52 @@ export function createCodexVizCollector(env = process.env) {
     dataDir: paths.codexDataDir,
     fetcher: () => readAppServerRateLimits({ requestTimeoutMs: 12_000 }),
   });
-  const translator = createTranslator({
-    cacheFile: paths.translationCacheFile,
+  const client = createLunaClient({
     budgetDir: paths.codexDataDir,
     policyEnv: env,
     gatewayUrl: env.MAGPIE_GATEWAY_URL || 'http://127.0.0.1:3425',
     apiKey: env.MAGPIE_API_KEY || 'magpie',
   });
+  const translator = createTranslator({ cacheFile: paths.translationCacheFile, client });
+
+  function relayBusy() {
+    if (!fs.existsSync(stateStore.dbPath)) return false;
+    let db;
+    try {
+      db = new DatabaseSync(stateStore.dbPath, { readOnly: true });
+      return Boolean(db.prepare("SELECT 1 FROM jobs WHERE status = 'running' AND route = 'relay' LIMIT 1").get());
+    } catch {
+      return true;
+    } finally {
+      db?.close();
+    }
+  }
+
+  const observer = createObserver({
+    client, busy: relayBusy,
+    cacheFile: path.join(path.dirname(paths.settingsFile), 'luna-observer-v1.json'),
+    allowed(flow) {
+      const settings = loadSettings();
+      const project = settings.projects[flow.projectKey];
+      return !settings.metadataOnly && !settings.translationDisabled && !flow.relayBlocked &&
+        !!flow.projectKey && project?.observer === true && (project.style || '轻松') === flow.style;
+    },
+  });
+
+  function observe(data, defaultConversationId = '') {
+    if (data.action === 'poll' || data.action === 'cancel') return observer.handle(data);
+    const conversationId = data.conversationId || defaultConversationId;
+    const scope = data.scope === 'current' ? 'current' : 'all';
+    let snapshot = lastOverview?.data;
+    if (!snapshot || snapshot.meta.requestedScope !== scope ||
+        snapshot.meta.activeConversationId !== (conversationId || null)) {
+      snapshot = collect({ conversationId, scope, deferReplies: true });
+    }
+    const flow = snapshot.threads.find(f => f.id === data.flowId && f.projectKey === data.projectKey);
+    if (!flow?.observerEnabled || flow.relayBlocked) throw Error('此项目未开启 Luna 或禁止中转');
+    if (!snapshot.meta.settings.metadataOnly && !lastOverview?.loaded.has(flow.id)) fillSelectedReplies(flow);
+    return observer.handle(data, flow);
+  }
 
   function sanitizeMultiplier(raw) {
     const num = Number(raw);
@@ -1508,6 +1551,8 @@ export function createCodexVizCollector(env = process.env) {
     const projectKey = patch.projectKey;
     if (projectKey && !/^[0-9a-f]{24}$/.test(projectKey)) throw new Error('Invalid translation project');
     const preferences = {
+      ...(projectKey && patch.observer !== undefined ? { observer: patch.observer === true } : {}),
+      ...(projectKey && styles.includes(patch.style) ? { style: patch.style } : {}),
       ...(patch.autoTranslate !== undefined ? { autoTranslate: patch.autoTranslate === true } : {}),
     };
     const next = {
@@ -1527,6 +1572,7 @@ export function createCodexVizCollector(env = process.env) {
     if (current.metadataLocked) next.metadataOnly = readJsonSafe(paths.settingsFile, {}).metadataOnly === true;
     fs.mkdirSync(path.dirname(paths.settingsFile), { recursive: true });
     writeJsonAtomic(paths.settingsFile, next);
+    observer.prune();
     lastOverview = null;
     return loadSettings();
   }
@@ -1543,7 +1589,7 @@ export function createCodexVizCollector(env = process.env) {
   function collect({ conversationId = '', scope = 'all', deferReplies = false } = {}) {
     const { projects, ...settings } = loadSettings();
     const multiplier = settings.multiplier;
-    const { transcriptJobs, convIds } = settings.metadataOnly ? { transcriptJobs: new Map(), convIds: [] }
+    const { transcriptJobs, convIds, timelines } = settings.metadataOnly ? { transcriptJobs: new Map(), convIds: [] }
       : transcriptScanner.scanAll(scope === 'current' ? conversationId : null);
     const persistedJobs = stateStore.loadJobs().filter((record) => scope !== 'current' ||
       (conversationId && (record.conversationId || transcriptJobs.get(record.jobId)?.conversationId) === conversationId));
@@ -1559,6 +1605,7 @@ export function createCodexVizCollector(env = process.env) {
     for (const [jobId, tJob] of transcriptJobs) {
       mergedById.set(jobId, {
         ...tJob,
+        interactions: tJob.interactions.map(item => ({ ...item })),
         // Transcript-only jobs not present in jobs.json cannot still be live running
         status: tJob.status === 'running' ? 'archived' : tJob.status,
         modelShort: shortModelName(tJob.model),
@@ -1948,8 +1995,13 @@ export function createCodexVizCollector(env = process.env) {
       const resolvedThread =
         job.threadId ||
         (job.sessionKey ? sessionToThread.get(`${job.conversationId || 'global'}:${job.sessionKey}`) : null);
-      // Group all subagent dispatches inside the same Antigravity conversation into one unified multi-agent group chat
-      const flowId = job.batchId
+      const start = Date.parse(job.startedAt);
+      const request = timelines?.get(job.conversationId)?.findLast(segment => segment.at <= start);
+      if (request) job.request = request;
+      const key = request && createHash('sha256').update(normalizeCwdKey(job.originRepoRoot || job.cwd || '')).digest('hex').slice(0, 12);
+      const flowId = request
+        ? `request:${job.conversationId}:${request.index}:${key}`
+        : job.batchId
         ? `batch:${job.conversationId || 'unknown'}:${job.batchId}`
         : job.conversationId
         ? `conv:${job.conversationId}`
@@ -1968,6 +2020,7 @@ export function createCodexVizCollector(env = process.env) {
       const turns = [...groupJobs].sort(
         (a, b) => Date.parse(a.startedAt || 0) - Date.parse(b.startedAt || 0)
       );
+      linkRecovery(turns);
       const first = turns[0];
       const latest = turns[turns.length - 1];
       const anyRunning = turns.some((t) => t.status === 'running');
@@ -2074,6 +2127,20 @@ export function createCodexVizCollector(env = process.env) {
         }
 
         turnSummaries.push({
+          brief: summarizeTask(turn),
+          hasUntranslated: turn.hasUntranslated,
+          diffStat: turn.diffStat,
+          changedFiles: turn.changedFiles,
+          kind: turn.kind,
+          mode: turn.mode,
+          batchId: turn.batchId,
+          scopeViolationsCount: turn.scopeViolationsCount,
+          tokenUsage: turn.tokenUsage,
+          cost: turn.cost,
+          threadId: turn.threadId,
+          sessionKey: turn.sessionKey,
+          sandbox: turn.sandbox,
+          finishedAt: turn.finishedAt,
           turnIndex,
           jobId: turn.jobId,
           stepId: turn.stepId,
@@ -2213,8 +2280,16 @@ export function createCodexVizCollector(env = process.env) {
       const preferences = projectKey && projects[projectKey] || {};
       const relayBlocked = turns.some(turn => deniesRelay(policy, turn.originRepoRoot || turn.cwd));
 
+      const observerEnabled = !!projectKey && !relayBlocked && !settings.metadataOnly &&
+        !settings.translationDisabled && preferences.observer === true;
+      const style = styles.includes(preferences.style) ? preferences.style : '轻松';
+      const request = summarizeRequest(turns, anyRunning);
+      for (const turn of turns) delete turn.request;
+      const digestKey = observerEnabled ? observationKey({ id: flowId, projectKey, request, style, turns: turnSummaries }) : null;
       threads.push({
         id: flowId,
+        request, observerEnabled, style, digestKey,
+        digest: digestKey ? observer.cached(digestKey) : null,
         projectKey,
         relayBlocked,
         autoTranslate: !relayBlocked && !settings.metadataOnly && !settings.translationDisabled && !!projectKey &&
@@ -2352,7 +2427,11 @@ export function createCodexVizCollector(env = process.env) {
       item.text = text;
       item.meta = { ...item.meta, placeholder: false };
       item.textZh = translator.getCached(text) || null;
-      if (!item.textZh && translator.needsTranslation(text)) flow.hasUntranslated = true;
+      if (!item.textZh && translator.needsTranslation(text)) {
+        flow.hasUntranslated = true;
+        const turn = flow.turns.find(t => t.jobId === item.turnJobId);
+        if (turn) turn.hasUntranslated = true;
+      }
     }
   }
 
@@ -2396,10 +2475,14 @@ export function createCodexVizCollector(env = process.env) {
         startedAt: job.startedAt, finishedAt: job.finishedAt, durationMs: job.durationMs,
       })),
       threads: visible.map((flow) => {
-        if (flow === detail) return flow;
+        if (flow === detail) {
+          if (flow.digestKey) flow.digest = observer.cached(flow.digestKey) || null;
+          return flow;
+        }
         const { turns, trace, processSteps, interactions, liveProcessSteps, mergedTrace, jobIds, runningJobIds, liveActivity, liveThinkingSummary, error, ...summary } = flow;
         return {
-          ...summary, summaryOnly: true, prompt: flow.prompt?.slice(0, 120), promptZh: flow.promptZh?.slice(0, 120),
+          ...summary, request: { title: flow.request.title, outcome: flow.request.outcome },
+          digest: flow.digest ? { title: flow.digest.title } : null, summaryOnly: true, prompt: flow.prompt?.slice(0, 120), promptZh: flow.promptZh?.slice(0, 120),
           changedFiles: flow.changedFiles.slice(0, 1), diffStat: flow.diffStat?.slice(0, 100),
           trace: [], turns: [], interactions: [], processSteps: [], liveProcessSteps: [],
         };
@@ -2428,8 +2511,11 @@ export function createCodexVizCollector(env = process.env) {
     }
 
     const texts = [];
-    if (targetFlow.prompt && !targetFlow.promptZh) texts.push(targetFlow.prompt);
+    const selected = automatic && jobId ? targetFlow.turns.find(t => t.jobId === jobId) : null;
+    if (automatic && jobId && !selected) throw Error('所选任务已变化，请刷新');
+    if (!selected && targetFlow.prompt && !targetFlow.promptZh) texts.push(targetFlow.prompt);
     for (const item of targetFlow.interactions || []) {
+      if (selected && item.turnJobId !== selected.jobId) continue;
       if (
         item.action === 'wait' ||
         item.action === 'worktree' ||
@@ -2443,7 +2529,7 @@ export function createCodexVizCollector(env = process.env) {
       texts.push(item.text);
     }
     const stepTexts = new Set();
-    for (const step of targetFlow.processSteps) {
+    for (const step of selected?.processSteps || targetFlow.processSteps) {
       if (stepTexts.size >= 24) break;
       if (isTranslatableProcessStep(step) && !step.textZh && translator.needsTranslation(step.text)) {
         stepTexts.add(step.text);
@@ -2665,6 +2751,7 @@ export function createCodexVizCollector(env = process.env) {
     saveSettings,
     translateJob,
     translateSnippets,
+    observe,
     getHealth,
     getQuota,
     dispatchControl,

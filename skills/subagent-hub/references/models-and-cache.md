@@ -1,4 +1,4 @@
-# Subagent Hub 4.8.0 · Models, routing and estimates
+# Subagent Hub 4.9.0 · Models, routing and estimates
 
 Dedicated scouts use Terra medium or complex/high. For difficult root causes choose a read-only delegate or batch step with preset=scout and model=sol (medium, complex/high). Explicit effort wins. Limit overlap and total reports when choosing concurrency.
 
@@ -12,7 +12,7 @@ These are plugin aliases and configured identifiers, not a guarantee that a prov
 | `sol` | `gpt-6.2-sol` | `my-codex/gpt-6.2-sol` | Default cloud implementation, synthesis and independent checks |
 | `terra` | `gpt-6.1-terra` | `my-codex/gpt-6.1-terra` | Read-only repository mapping and specified mechanical edits |
 | `astra` | `gpt-6.3-astra` | `my-codex/gpt-6.3-astra` | Dedicated default for `taskType: "critical-review"` and `preset: "audit-strict"` (`reasoningEffort: "medium"`), plus explicit deep escalation |
-| `luna` | `gpt-6-luna` | `my-codex/gpt-6-luna` | Explicit task choice; dashboard translation always uses the relay |
+| `luna` | Relay only | `my-codex/gpt-6-luna` | Explicit tasks and streaming dashboard translation. Use `auto` or `relay`. Skips Plus preflight. |
 
 - `route: "auto"` uses the eligibility and quota checks below for dual-route models. An explicit `my-codex/...` model under `auto` pins the relay. Use `route: "subscription"` when relay use is not authorized.
 - A forced subscription still requires a verified eligible account and permitted usage. It may override the reserve threshold or proceed with unverified windows. This is not evidence of sufficient quota. Explicit `relay` requires a configured provider.
@@ -31,6 +31,7 @@ These are plugin aliases and configured identifiers, not a guarantee that a prov
 - **Serialization and reuse**: local direct and agent tasks share `strata:slot` across processes using the same coordinator directory. Reuse a direct `sessionKey` for append-only follow-ups in the same conversation and directory. History is limited to 20 direct sessions and 30 minutes of inactivity. `resetSession: true` discards the previous direct context before the new turn. KV cache hits are not guaranteed.
 - **Slim Freeform Catalog (Opt-In Offline Agent)**: `subagent_delegate(model: "local")` auto-generates `strata-models.json` (`apply_patch_tool_type: "freeform"`) for opt-in offline sessions; keep `read-only` by default and require strict path guards + detached worktree + executable tests for any `workspace-write`.
 - **Translation**: manual, automatic and snippet translation use only `my-codex/gpt-6-luna` with low reasoning. Local and mixed sessions can send text to the relay. Automatic translation requires a new per-project opt-in; the relay cache is separate from older translations. Failed or unverified responses leave the original text in place. Metadata-only mode and `SUBAGENT_DISABLE_TRANSLATION=true` each block translation requests. Forwarding local artifacts to a cloud task is a separate data transfer.
+- **Luna observer**: Each project opts in separately. Selected task excerpts including local records go to the relay for a structured non-streaming digest. Questions use streaming responses. The Sidecar schedules these independently of worker prompts and pauses new observation requests during active relay jobs.
 - **Incomplete output**: A token-limit stop, corrupt frame, missing terminal evidence, empty reply or invalid requested JSON fails the turn. Do not retry on a cloud route unless the material may leave the local environment.
 - **Manual startup**: `STRATA_AUTO_START` defaults to false and does not prohibit manual start. The configured startup command requires Windows `cmd.exe`.
 - **Lifecycle**: `STRATA_AUTO_START=true` enables lazy launch via `STRATA_START_SCRIPT` for explicit local MCP tasks. Startup wait defaults to 90 seconds. Idle shutdown applies to managed instances only (`STRATA_IDLE_STOP_MS`, default 600,000 ms; `0` disables). An HTTP response alone is not proof the model is ready. Check `available`, not just `responding`.
@@ -46,7 +47,7 @@ The Hub uses `account/read` and `account/rateLimits/read`, with cached data when
    - `CODEX_QUOTA_ESTIMATE_SCALE` = `1.0` (global multiplier for task consumption estimates)
    - `CODEX_QUOTA_PREFLIGHT_MAX_AGE_MS` = `30000` (max cache age before preflight refreshes live quota)
 3. **Estimated 5h Consumption Model** *(weekly estimate ≈ `0.22×` of 5h estimate, min `0.5%`)*:
-   - Model weights: `sol = 1.0`, `astra = 1.2`, `terra = 0.55`, `luna = 0.25`.
+   - Dual-route model weights: `sol = 1.0`, `astra = 1.2`, `terra = 0.55`.
    - Base 5h % by `reasoningEffort` (standard `read-only` `sol`): `none/minimal = 1.5%`, `low = 2.5%`, `medium = 4.5%`, `high = 7.0%`, `xhigh = 12.0%`, `max = 16.0%`, `ultra = 20.0%`.
    - Mode multipliers: `compact = 0.35×`, `scout = 0.75×`, `audit-strict = 0.95×`, `read-only/review = 1.0×`, `workspace-write = 1.35×`, `tdd-hardening = 1.65×`.
    - Plus incremental adjustments for large prompts/contract files (`> 6k` chars), existing session context (`> 50k` tokens), attached images (`+0.8% × modelWeight` each), and **in-flight concurrent subscription jobs** currently running.

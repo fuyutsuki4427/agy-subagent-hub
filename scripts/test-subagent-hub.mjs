@@ -1164,6 +1164,7 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(cachedCount, 0);
     assert.deepEqual(results, { [hashText(cached)]: "重新翻译", [hashText(fresh)]: "新译文" });
     assert.deepEqual(calls.map(({ model }) => model), [translationRelay]);
+    assert.equal(calls[0].stream, true);
     assert.deepEqual(JSON.parse(calls[0].input), [cached, fresh]);
     assert.deepEqual(calls[0].reasoning, { effort: "low" });
     assert.equal(stats.requests, 1);
@@ -1277,10 +1278,71 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(translatedCount, 2);
   }));
 
+  await test("Luna SSE decodes split UTF-8, waits for completion and records usage once", async () => {
+    const frames = [
+      ": keep-alive",
+      'data: {"type":"response.created","response":{"model":"gpt-6-luna"}}',
+      'event: response.output_text.delta\r\ndata: {"delta":"[\\"译"}',
+      'data: {"type":"response.output_text.delta","delta":"文\\"]"}',
+      'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":3}}}',
+      "data: [DONE]",
+    ];
+    const bytes = new TextEncoder().encode(frames.join("\r\n\r\n") + "\r\n\r\n");
+    const translator = createTranslator({
+      fetchImpl: async (_url, { body, headers }) => {
+        assert.equal(JSON.parse(body).stream, true);
+        assert.equal(headers.Accept, "text/event-stream");
+        return new Response(new ReadableStream({
+          start(controller) {
+            for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+            controller.close();
+          },
+        }), { headers: { "content-type": "text/event-stream", "x-magpie-provider": "my-codex" } });
+      },
+    });
+    const text = "This sentence needs a streamed translation.";
+    const { stats } = await translator.translateTexts([text]);
+    assert.equal(translator.getCached(text), "译文");
+    assert.equal(stats.requests, 1);
+    assert.equal(stats.promptTokens, 10);
+    assert.equal(stats.completionTokens, 3);
+  });
+
+  await test("Luna rejects incomplete and conflicting streams even after valid translation text", async () => {
+    const text = "This translation must be verified.";
+    const delta = 'data: {"type":"response.output_text.delta","delta":"[\\"部分译文\\"]"}\n\n';
+    const headers = { "content-type": "text/event-stream", "x-magpie-provider": "my-codex", "x-magpie-model": translationRelay };
+    for (const tail of ["", "[DONE]", "{", '{"type":"error"}', '{"type":"response.failed"}',
+      '{"type":"response.incomplete"}', '{"type":"response.completed","response":{"model":"gpt-6.2-sol"}}']) {
+      const translator = createTranslator({
+        fetchImpl: async () => new Response(delta + (tail ? "data: " + tail + "\n\n" : ""), { headers }),
+      });
+      await assert.rejects(translator.translateTexts([text]), /中转站|网关/);
+      assert.equal(translator.getCached(text), null);
+    }
+  });
+
+  await test("Luna aliases bypass subscription eligibility and quota estimation", () => {
+    const quota = { get planType() { throw Error("unexpected subscription check"); } };
+    for (const model of ["luna", "6luna", "6-luna", "gpt-6-luna", "openai/gpt-6-luna", "codex/luna", translationRelay]) {
+      assert.equal(normalizeModel(model), translationRelay);
+      for (const route of ["auto", "relay"]) {
+        const decision = decideTaskRoute({ model, route, quota });
+        assert.equal(decision.channel, "relay");
+        assert.equal(decision.model, translationRelay);
+        assert.equal(decision.estimate, null);
+      }
+    }
+    for (const route of ["subscription", "local"]) {
+      assert.throws(() => decideTaskRoute({ model: "luna", route, quota }), /relay-only/);
+    }
+    assert.throws(() => decideTaskRoute({ model: "local/gpt-6-luna" }), /relay-only/);
+  });
+
   await test("Model aliases & all 8 reasoning efforts", async () => {
     assert.equal(normalizeModel("sol"), "gpt-6.2-sol");
     assert.equal(normalizeModel("sol", { targetRoute: "relay" }), "my-codex/gpt-6.2-sol");
-    assert.equal(normalizeModel("luna"), "gpt-6-luna");
+    assert.equal(normalizeModel("luna"), "my-codex/gpt-6-luna");
     assert.equal(normalizeModel("luna", { targetRoute: "relay" }), "my-codex/gpt-6-luna");
     assert.equal(normalizeModel("terra"), "gpt-6.1-terra");
     assert.equal(normalizeModel("terra", { targetRoute: "relay" }), "my-codex/gpt-6.1-terra");
@@ -2388,6 +2450,10 @@ ${cargo}"`;
     });
 
     await test("Ephemeral delegate with images, outputSchema, approval decline & context warning", async () => {
+      const preflight = await client.callTool("subagent_quota", { model: "luna", forceRefresh: true });
+      assert.equal(preflight.structuredContent.channel, "relay");
+      assert.equal(preflight.structuredContent.model, translationRelay);
+      assert.match(preflight.content[0].text, /Plus: skipped/);
       const res = await client.callTool("subagent_delegate", {
         prompt: "[ASK_APPROVAL] [HIGH_CONTEXT] Check screenshot",
         cwd: tmpImgDir,
@@ -2398,9 +2464,9 @@ ${cargo}"`;
       });
       assert.equal(res.isError, false);
       const text = res.content[0].text;
-      assert.match(text, /Model: gpt-6-luna/);
-      assert.match(text, /\[Route: subscription \(plus\)/);
-      assert.match(text, /Billing: Plus \(\$0\)/);
+      assert.match(text, /Model: my-codex\/gpt-6-luna/);
+      assert.match(text, /\[Route: relay \(my-codex\) \| Reason: luna_relay_only/);
+      assert.doesNotMatch(text, /Billing: Plus/);
       assert.match(text, /Reasoning: ultra/);
       assert.match(text, /80\.0% hit/);
       assert.match(text, /Context: 85000\/100000 \(85%\)/);

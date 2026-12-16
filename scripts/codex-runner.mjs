@@ -46,7 +46,8 @@ export const ALLOWED_REASONING_EFFORTS = new Set([
  * Resolve optional model input (or shorthand alias) to a concrete model ID.
  * - Explicit `my-codex/...` or custom `<provider>/...` IDs are preserved unless `targetRoute === "subscription"`
  *   explicitly switches a dual-route `my-codex/...` model to its official subscription counterpart.
- * - Shorthands (`sol`, `astra`, `terra`, `luna`) resolve to official Plus IDs by default, or `my-codex/...` when
+ * - Luna always resolves to the my-codex relay.
+ * - Shorthands (`sol`, `astra`, `terra`) resolve to official Plus IDs by default, or `my-codex/...` when
  *   `targetRoute === "relay"`.
  * @param {string} [model]
  * @param {{ targetRoute?: "subscription" | "relay" }} [opts]
@@ -738,8 +739,7 @@ if (isDirectCli) {
     const requestedModel = profile.model;
     const spec = parseModelRequest(requestedModel);
     const needsQuota =
-      !spec.isLocal &&
-      spec.explicitChannel !== "custom" &&
+      spec.supportsSubscription &&
       route !== "local" &&
       route !== "relay" &&
       !(route === "auto" && spec.explicitChannel === "relay");

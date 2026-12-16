@@ -1667,6 +1667,11 @@ function createServer() {
     }
 
     const spec = parseModelRequest(effectiveModelInput);
+    if (spec.family === "luna") {
+      signal?.throwIfAborted();
+      if (deadlineAt !== undefined) remainingTimeMs(deadlineAt);
+      return decideTaskRoute({ model: effectiveModelInput, route: normalizedRoute, taskType, kind, preset });
+    }
     const isLocalRoute = normalizedRoute === "local" || spec.isLocal || spec.explicitChannel === "local";
     const needsQuotaCheck =
       alwaysFetchQuota ||
@@ -4244,11 +4249,12 @@ function createServer() {
       ? `~${decision.estimate.estimated5hPct}% 5h / ~${decision.estimate.estimatedWeeklyPct}% wk`
       : decision.channel === "local"
         ? "Local ($0)"
-        : "N/A (custom)";
+        : "N/A (" + decision.channel + ")";
     const localLabel = localStrata.available
       ? `ONLINE(${localStrata.model}, ${Math.round((localStrata.maxContext || 524288) / 1024)}K, q=${localQueue.queuedCount})`
       : localStrata.responding ? "NOT_READY" : "OFFLINE";
-    const subscription = decision.reason === "subscription_probe_unavailable" ? "unknown" :
+    const subscription = decision.reason === "luna_relay_only" ? "skipped" :
+      decision.reason === "subscription_probe_unavailable" ? "unknown" :
       q.isPlusActive ? q.planType : `inactive(${q.planType ?? "none"})`;
     const header =
       `[Subagent Preflight | Channel: ${decision.channel} | Model: ${decision.model} | LocalStrata: ${localLabel} | Plus: ${subscription} | ` +
@@ -4908,6 +4914,9 @@ function createServer() {
       typeof args?.model === "string" && args.model.trim()
         ? args.model.trim()
         : strataConfig.model;
+    if (parseModelRequest(model).family === "luna") {
+      throw new Error("subagent_direct is local-only. Use subagent_delegate for relay Luna.");
+    }
     const reasoningEffort = normalizeLocalReasoningEffort(
       args?.reasoningEffort,
       DEFAULT_DIRECT_REASONING_EFFORT

@@ -27,6 +27,7 @@ import {
   DEFAULT_AUDIT_RELAY_MODEL,
   DEFAULT_RELAY_MODEL,
   DEFAULT_SUBSCRIPTION_MODEL,
+  LUNA_RELAY_MODEL,
   inferChannelFromModelId,
   resolveRoutingConfig,
 } from "./routing-policy.mjs";
@@ -1292,12 +1293,12 @@ const MAGPIE_SHORTHANDS = Object.freeze([
   },
   {
     alias: "luna",
-    model: "gpt-6-luna",
-    officialModel: "gpt-6-luna",
-    relayModel: "my-codex/gpt-6-luna",
-    relayOnly: false,
+    model: LUNA_RELAY_MODEL,
+    officialModel: null,
+    relayModel: LUNA_RELAY_MODEL,
+    relayOnly: true,
     role: "legacy_explicit_only",
-    note: "Retired; explicit user request only (Plus first, my-codex fallback)",
+    note: "Explicit choice only. Luna always uses the my-codex relay.",
   },
 ]);
 

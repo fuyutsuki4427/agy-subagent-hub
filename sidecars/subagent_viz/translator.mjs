@@ -1,10 +1,11 @@
-import { loadPolicy, reserveRelay } from "../../scripts/execution-policy.mjs";
+import { budgetStatus, loadPolicy, reserveRelay } from "../../scripts/execution-policy.mjs";
+import { LUNA_RELAY_MODEL } from "../../scripts/routing-policy.mjs";
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:3425';
-export const TRANSLATION_MODEL = 'my-codex/gpt-6-luna';
+export const TRANSLATION_MODEL = LUNA_RELAY_MODEL;
 const MAX_TRANSLATE_CHARS = 6500;
 const MAX_CACHE_ENTRIES = 2000;
 
@@ -149,8 +150,72 @@ export function buildTranslationBatches(items, { maxItems = 4, maxChars = 3500 }
   return batches;
 }
 
-export function createTranslator({
-  cacheFile,
+function verifyLunaModel(model) {
+  if (model !== TRANSLATION_MODEL && model !== 'gpt-6-luna') {
+    throw new Error('网关未确认使用 my-codex 的 GPT-6 Luna，已忽略该响应');
+  }
+}
+
+async function readLunaResponse(res, onDelta) {
+  const headerModel = res.headers.get('x-magpie-model');
+  if (res.headers.get('x-magpie-provider') !== 'my-codex') {
+    await res.body?.cancel();
+    throw new Error('网关未确认使用 my-codex 中转站');
+  }
+  if (headerModel) verifyLunaModel(headerModel);
+
+  // Some gateways buffer the stream into a single JSON response.
+  if (res.headers.get('content-type')?.includes('application/json')) {
+    const json = await res.json();
+    verifyLunaModel(json?.model || headerModel);
+    return json;
+  }
+
+  if (!res.body) throw new Error('Luna 中转站未返回数据流');
+  let buffer = '';
+  let deltaText = '';
+  let model = headerModel;
+  // Decode UTF-8 before splitting SSE frames. Both characters and CRLF can span reads.
+  for await (const chunk of res.body.pipeThrough(new TextDecoderStream('utf-8', { fatal: true }))) {
+    buffer += chunk;
+    const frames = buffer.split(/\r?\n\r?\n/);
+    buffer = frames.pop();
+    for (const frame of frames) {
+      const data = frame.split(/\r?\n/)
+        .filter(line => line.startsWith('data:'))
+        .map(line => line.slice(5).trimStart())
+        .join('\n');
+      if (!data) continue;
+      if (data.trim() === '[DONE]') throw new Error('Luna 中转站缺少完成事件');
+      let event;
+      try {
+        event = JSON.parse(data);
+      } catch {
+        throw new Error('Luna 中转站返回无效的流式事件');
+      }
+      const type = event.type || frame.match(/^event:\s*(\S+)/m)?.[1];
+      if (event.response?.model) {
+        verifyLunaModel(event.response.model);
+        model = event.response.model;
+      }
+      if (type === 'error' || type === 'response.failed' || type === 'response.incomplete' || event.error) {
+        throw new Error('Luna 中转站流式响应未完成');
+      }
+      if (type === 'response.output_text.delta' && typeof event.delta === 'string') {
+        deltaText += event.delta;
+        if (model) onDelta?.(deltaText);
+      }
+      if (type === 'response.completed' && event.response) {
+        verifyLunaModel(model);
+        // A terminal event may carry the full output again, or only usage and status.
+        return { ...event.response, deltaText };
+      }
+    }
+  }
+  throw new Error('Luna 中转站流式响应中断，缺少完成事件');
+}
+
+export function createLunaClient({
   budgetDir,
   policyEnv,
   gatewayUrl = DEFAULT_GATEWAY_URL,
@@ -158,6 +223,93 @@ export function createTranslator({
   fetchImpl = fetch,
   requestTimeoutMs = 60000,
 } = {}) {
+  // The Sidecar owns this single slot. Dispatch never waits on it.
+  const queue = [];
+  let busy = false;
+  async function drain() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (queue.length) {
+        const { options, resolve, reject } = queue.shift();
+        try {
+          options.signal?.throwIfAborted();
+          options.check?.();
+          resolve(await send(options));
+        } catch (error) {
+          reject(error);
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function send({ instructions, input, stream, signal, onDelta, maxTokens }) {
+    const policy = loadPolicy(policyEnv);
+    if (policy.denyRelay) throw new Error('项目已禁用中转站');
+    // A background request must never reserve the whole daily allowance.
+    if (budgetDir && policy.dailyUsd != null) {
+      const remaining = policy.dailyUsd - budgetStatus(policy, budgetDir).estimatedAndHeldUsd;
+      if (remaining <= 0) throw Error('中转预算已用尽');
+      policy.taskUsd = Math.min(policy.taskUsd ?? Infinity, 0.005, remaining / 10);
+    }
+    const hold = budgetDir ? reserveRelay(policy, budgetDir, TRANSLATION_MODEL) : null;
+    const res = await fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/responses`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: stream ? 'text/event-stream' : 'application/json',
+        Authorization: `Bearer ${apiKey || 'magpie'}`,
+      },
+      body: JSON.stringify({
+        model: TRANSLATION_MODEL,
+        stream,
+        ...(maxTokens ? { max_output_tokens: maxTokens } : {}),
+        reasoning: { effort: 'low' },
+        instructions,
+        input: JSON.stringify(input),
+      }),
+      signal: AbortSignal.any([AbortSignal.timeout(requestTimeoutMs), ...(signal ? [signal] : [])]),
+    });
+
+    if (!res.ok) {
+      const error = new Error(`Luna 中转站 HTTP ${res.status}`);
+      error.status = res.status;
+      throw error;
+    }
+
+    const json = await readLunaResponse(res, onDelta);
+    if (json?.error || (json?.status && json.status !== 'completed')) throw new Error('Luna 中转站响应未完成');
+    const content =
+      json?.output_text ||
+      json?.output?.find((o) => o.type === 'message')?.content?.map((c) => c.text || '').join('') ||
+      json?.deltaText ||
+      '';
+    const costInfo = computeTranslationCostUsd(json?.usage);
+    if (json?.usage) hold?.finish({
+      input_tokens: json.usage.input_tokens ?? json.usage.prompt_tokens,
+      output_tokens: json.usage.output_tokens ?? json.usage.completion_tokens,
+      cached_input_tokens: costInfo.cachedTokens,
+    });
+    if (typeof content !== 'string' || !content.trim()) throw new Error('Luna 中转站返回空内容');
+    return { content, costInfo };
+  }
+
+  return function request(options) {
+    if (queue.length >= 8) return Promise.reject(new Error('Luna 队列繁忙，请稍后重试'));
+    return new Promise((resolve, reject) => {
+      const item = { options, resolve, reject };
+      if (options.onDelta) queue.unshift(item);
+      else queue.push(item);
+      void drain();
+    });
+  };
+}
+
+export function createTranslator({ cacheFile, client, ...options } = {}) {
+  const request = client || createLunaClient(options);
   const cacheData = {
     version: 2,
     entries: {},
@@ -244,47 +396,8 @@ export function createTranslator({
     'Translate English technical logs/prompts into concise Simplified Chinese. Keep @@CODE_n@@ tokens, file paths, symbols, commands, and numbers unchanged. Return ONLY a JSON array of strings matching input length.';
 
   async function requestTranslation(texts) {
-    const policy = loadPolicy(policyEnv);
-    const hold = budgetDir ? reserveRelay(policy, budgetDir, TRANSLATION_MODEL) : null;
-    const res = await fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/responses`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey || 'magpie'}`,
-      },
-      body: JSON.stringify({
-        model: TRANSLATION_MODEL,
-        reasoning: { effort: 'low' },
-        instructions: TRANSLATION_INSTRUCTIONS,
-        input: JSON.stringify(texts),
-      }),
-      signal: AbortSignal.timeout(requestTimeoutMs),
-    });
-
-    if (!res.ok) {
-      const error = new Error(`Luna 中转站 HTTP ${res.status}`);
-      error.status = res.status;
-      throw error;
-    }
-
-    const json = await res.json();
-    if (json?.error || (json?.status && json.status !== 'completed')) throw new Error('Luna 中转站未完成翻译');
-    const provider = res.headers?.get('x-magpie-provider');
-    const models = [res.headers?.get('x-magpie-model'), json?.model].filter(Boolean);
-    if (provider !== 'my-codex' || !models.length ||
-        models.some((model) => model !== TRANSLATION_MODEL && model !== 'gpt-6-luna')) {
-      throw new Error('网关未确认使用 my-codex 的 GPT-6 Luna，已忽略该响应');
-    }
-    const content =
-      json?.output_text ||
-      json?.output?.find((o) => o.type === 'message')?.content?.map((c) => c.text || '').join('') ||
-      '';
-    const costInfo = computeTranslationCostUsd(json?.usage);
-    if (json?.usage) hold?.finish({
-      input_tokens: json.usage.input_tokens ?? json.usage.prompt_tokens,
-      output_tokens: json.usage.output_tokens ?? json.usage.completion_tokens,
-      cached_input_tokens: costInfo.cachedTokens,
+    const { content, costInfo } = await request({
+      instructions: TRANSLATION_INSTRUCTIONS, input: texts, stream: true,
     });
     cacheData.stats.requests += 1;
     cacheData.stats.relayRequests += 1;
@@ -293,7 +406,6 @@ export function createTranslator({
     cacheData.stats.completionTokens += costInfo.completionTokens;
     cacheData.stats.costUsd = Number(((cacheData.stats.costUsd || 0) + costInfo.costUsd).toFixed(8));
     cacheData.stats.lastError = null;
-    if (typeof content !== 'string' || !content.trim()) throw new Error('Luna 中转站返回空译文');
     return content;
   }
 

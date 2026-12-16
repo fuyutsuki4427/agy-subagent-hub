@@ -184,6 +184,14 @@ function translateRequest(collector, data, defaultConversationId = '') {
   });
 }
 
+function lunaRequest(collector, data, conversationId) {
+  try {
+    return collector.observe(data, conversationId);
+  } catch (error) {
+    return { status: 'error', error: error.message };
+  }
+}
+
 async function startSidecarMode() {
   const collector = getCollector();
   const { SidecarApp } = await import('sidecar_sdk');
@@ -192,6 +200,7 @@ async function startSidecarMode() {
   app.page('/', () => UI_HTML);
   app.page('/ui.html', () => UI_HTML);
   app.api('/api/avatars', async () => loadAvatarPack(sidecarDir), 'POST');
+  app.api('/api/luna', async data => lunaRequest(collector, data, app.config?.conversationId), 'POST');
   app.api(
     '/api/overview',
     async (data = {}) => {
@@ -383,6 +392,15 @@ function startStandaloneMode() {
         sendJson(res, 200, { ok: true, settings });
       } catch (err) {
         sendJson(res, err?.statusCode || 400, { ok: false, error: err?.message || '保存设置失败' });
+      }
+      return;
+    }
+
+    if (url.pathname === '/api/luna' && req.method === 'POST') {
+      try {
+        sendJson(res, 200, lunaRequest(collector, await readJsonBody(req)));
+      } catch (err) {
+        sendJson(res, err?.statusCode || 400, { status: 'error', error: err.message });
       }
       return;
     }

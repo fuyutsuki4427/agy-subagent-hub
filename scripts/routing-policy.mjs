@@ -18,6 +18,7 @@ export const DEFAULT_SUBSCRIPTION_MODEL = "gpt-6.2-sol";
 export const DEFAULT_RELAY_MODEL = "my-codex/gpt-6.2-sol";
 export const ASTRA_SUBSCRIPTION_MODEL = "gpt-6.3-astra";
 export const ASTRA_RELAY_MODEL = "my-codex/gpt-6.3-astra";
+export const LUNA_RELAY_MODEL = "my-codex/gpt-6-luna";
 export const DEFAULT_AUDIT_MODEL = ASTRA_SUBSCRIPTION_MODEL;
 export const DEFAULT_AUDIT_RELAY_MODEL = ASTRA_RELAY_MODEL;
 export const DEFAULT_AUDIT_REASONING_EFFORT = "medium";
@@ -106,21 +107,6 @@ const DUAL_ROUTE_FAMILIES = Object.freeze({
     family: "terra",
     officialModel: "gpt-6.1-terra",
     relayModel: "my-codex/gpt-6.1-terra",
-  },
-  luna: {
-    family: "luna",
-    officialModel: "gpt-6-luna",
-    relayModel: "my-codex/gpt-6-luna",
-  },
-  "6-luna": {
-    family: "luna",
-    officialModel: "gpt-6-luna",
-    relayModel: "my-codex/gpt-6-luna",
-  },
-  "gpt-6-luna": {
-    family: "luna",
-    officialModel: "gpt-6-luna",
-    relayModel: "my-codex/gpt-6-luna",
   },
   astra: {
     family: "astra",
@@ -350,6 +336,21 @@ export function parseModelRequest(rawModel) {
   const lower = trimmed.toLowerCase();
   const astra = isAstraModel(trimmed);
 
+  if (/^(?:(?:my-codex|codex|openai|local|strata)\/)?(?:gpt-6-|6-?)?luna$/.test(lower)) {
+    if (lower.startsWith("local/") || lower.startsWith("strata/")) {
+      throw new Error("Luna is relay-only and cannot use a local provider prefix.");
+    }
+    return {
+      requested: trimmed,
+      family: "luna",
+      officialModel: null,
+      relayModel: LUNA_RELAY_MODEL,
+      explicitChannel: "relay",
+      isAstra: false,
+      supportsSubscription: false,
+    };
+  }
+
   // Hard rule: Astra is a cloud family and cannot use a local/strata provider prefix
   if (astra && (lower.startsWith("local/") || lower.startsWith("strata/"))) {
     throw new Error(
@@ -373,7 +374,7 @@ export function parseModelRequest(rawModel) {
     };
   }
 
-  // Exact shorthand or unprefixed official model (sol, terra, luna, astra)
+  // Exact shorthand or unprefixed dual-route model (sol, terra, astra)
   if (DUAL_ROUTE_FAMILIES[lower]) {
     const pair = DUAL_ROUTE_FAMILIES[lower];
     return {
@@ -604,6 +605,26 @@ export function decideTaskRoute({
   const profile = taskProfile({ model, taskType, kind, preset, route: requestedRoute });
   reasoningEffort ??= profile.effort;
   const spec = parseModelRequest(profile.model);
+  if (spec.family === "luna") {
+    if (requestedRoute === "local" || requestedRoute === "subscription") {
+      throw new Error(`Luna is relay-only. Use route="auto" or route="relay" instead of "${requestedRoute}".`);
+    }
+    return {
+      channel: "relay",
+      model: LUNA_RELAY_MODEL,
+      requestedModel: spec.requested,
+      requestedRoute,
+      preferredOfficialModel: null,
+      fallbackRelayModel: null,
+      reason: "luna_relay_only",
+      reasonDetail: "Luna uses the my-codex relay directly.",
+      sufficientForSubscription: false,
+      estimate: null,
+      projectedRemaining5hPct: null,
+      projectedRemainingWeeklyPct: null,
+      quota: {},
+    };
+  }
   const subStatus = evaluateSubscriptionStatus(quota, config);
 
   const inFlight5hPct = round1(Math.max(0, Number(inFlightReservation?.estimated5hPct) || 0));

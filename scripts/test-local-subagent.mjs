@@ -1095,7 +1095,7 @@ await test("Sidecar translation uses relay Luna for local, Plus, mixed and filte
     assert.match(calls.at(-1).input, /Perform the local task/);
     assert.match(calls.at(-1).input, /Perform the relay task/);
     assert.ok(paths.every((url) => url === "/v1/responses"));
-    assert.ok(calls.every((call) => call.model === "my-codex/gpt-6-luna" && call.reasoning.effort === "low"));
+    assert.ok(calls.every((call) => call.stream === true && call.model === "my-codex/gpt-6-luna" && call.reasoning.effort === "low"));
     assert.ok(collector.collect().threads.every((flow) => flow.promptZh?.startsWith("[云端译]")));
   });
 }));
