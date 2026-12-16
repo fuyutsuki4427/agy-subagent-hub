@@ -1,5 +1,6 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
 import { loadPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
+import { createRecoveryTracker } from "./command-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import { buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
 import { summarizeThroughput } from "./throughput.mjs";
@@ -1617,10 +1618,10 @@ function createServer() {
     }
   };
 
-  const appendTrace = (job, type, text, ts = new Date().toISOString()) => {
+  const appendTrace = (job, type, text, ts = new Date().toISOString(), diagnostic) => {
     const cleaned = String(text ?? "").trim();
     if (!cleaned) return;
-    job.trace.push({ ts, type, text: cleaned.slice(0, 1_200) });
+    job.trace.push({ ts, type, text: cleaned.slice(0, 1_200), ...(diagnostic ? { diagnostic } : {}) });
     if (job.trace.length > MAX_TRACE_EVENTS) {
       job.trace.shift();
     }
@@ -1851,6 +1852,7 @@ function createServer() {
     if (evt.type === "turnStarted") {
       if (evt.turnId) job.turnId = evt.turnId;
       job.activeActivities.clear();
+      job.trackRecovery = createRecoveryTracker();
       appendTrace(job, "lifecycle", `turn started (${evt.turnId ?? "unknown"})`, nowIso);
       touch("turn started");
     } else if (evt.type === "heartbeat") {
@@ -1961,7 +1963,8 @@ function createServer() {
           job.liveThinkingSummary = evt.detail.slice(0, 1_200);
         }
       }
-      appendTrace(job, traceType, traceText, nowIso);
+      job.trackRecovery?.(evt, job.trace, evt.itemCwd || job.cwd);
+      appendTrace(job, traceType, traceText, nowIso, evt.diagnostic);
       if (evt.kind === "commandExecution" && evt.phase === "completed" && job.verificationTracker) {
         if (evt.commandResult) {
           if (evt.commandResult.outcome === "exit=0" && isCargoBuild(evt.commandResult.command)) {
@@ -4475,7 +4478,11 @@ function createServer() {
     const lines = [
       header,
       ...(target.worktreePath ? [`worktree: ${target.worktreePath}`] : []),
-      ...page.map((evt) => `${evt.ts} [${evt.type}] ${sanitizeTraceLine(evt.text)}`),
+      ...page.map((evt) => {
+        const diag = evt.diagnostic;
+        const info = diag ? ' [' + diag.state + '] ' + (diag.summary || '') : '';
+        return evt.ts + ' [' + evt.type + '] ' + sanitizeTraceLine(evt.text + info);
+      }),
       nextOffset < matches.length ? `nextOffset: ${nextOffset}` : "nextOffset: none",
     ];
     return {

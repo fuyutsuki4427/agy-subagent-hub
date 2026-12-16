@@ -1,4 +1,4 @@
-export const UI_VERSION = 23;
+export const UI_VERSION = 24;
 
 export function buildUiHtml() {
   return `<!DOCTYPE html>
@@ -2396,6 +2396,20 @@ export function buildUiHtml() {
       tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
     }
 
+    function commandBadge(step) {
+      if (step.exitCode == null || step.exitCode === 0) return { cls: 'b-run', label: '' };
+      const state = step.diagnostic?.state;
+      const code = 'exit=' + step.exitCode;
+      if (state === 'no_match') return { cls: 'b-muted', label: '未匹配 · ' + code };
+      if (state === 'recovered') return { cls: 'b-warn', label: '重跑成功 · ' + code };
+      return { cls: 'b-err', label: code };
+    }
+
+    function commandDetails(step) {
+      const diag = step.diagnostic;
+      return esc(diag?.command || step.text) + (diag?.summary ? '<br><strong>错误摘要</strong><br>' + esc(diag.summary) : '');
+    }
+
     function renderProcessStepHtml(step, viewMode) {
       if (!step) return '';
       const rawText = String(step.text || '').trim();
@@ -2414,11 +2428,15 @@ export function buildUiHtml() {
         return '<div class="think-step-think"><span class="think-step-kicker">💭 思考摘要</span>' + displayHtml + '</div>';
       }
       if (step.kind === 'cmd') {
-        const failTag = step.exitCode !== null && step.exitCode !== undefined && step.exitCode !== 0
-          ? ' <span class="badge b-err" style="font-size:9px;padding:0 4px">exit=' + esc(step.exitCode) + '</span>'
+        const badge = commandBadge(step);
+        const failTag = badge.label
+          ? ' <span class="badge ' + badge.cls + '" style="font-size:10px;padding:0 4px">' + esc(badge.label) + '</span>'
           : '';
-        const preview = rawText.replace(/^\[[^\]]+\]\s*\$\s*/, '').slice(0, 42);
-        return '<details class="think-step-action"><summary>⌘ 运行了命令' + failTag + (preview ? (' · ' + esc(preview) + (rawText.length > 42 ? '…' : '')) : '') + '</summary><div class="think-step-code">' + esc(rawText) + '</div></details>';
+        const body = (step.diagnostic?.command || rawText)
+          .replace(/^(?:"[^"]*\\\\(?:pwsh|powershell)\\.exe"|pwsh|powershell)\\s+-Command\\s+['"]?/i, '')
+          .replace(/^\\$OutputEncoding\\s*=[^;\\r\\n]+[;\\r\\n]+\\s*/, '').trim();
+        const preview = body.slice(0, 54);
+        return '<details class="think-step-action"><summary>⌘ 运行了命令' + failTag + (preview ? (' · ' + esc(preview) + (body.length > 54 ? '…' : '')) : '') + '</summary><div class="think-step-code">' + commandDetails(step) + '</div></details>';
       }
       if (step.kind === 'patch') {
         const preview = rawText.slice(0, 42);
@@ -2740,7 +2758,8 @@ export function buildUiHtml() {
         const traceHtml = traces.map((t) => {
           const offset = startMs && t.ts ? '+' + fmtDur(Math.max(0, Date.parse(t.ts) - startMs)) : fmtTime(t.ts);
           let tagCls = 'b-muted';
-          if (t.type === 'cmd') tagCls = t.exitCode !== null && t.exitCode !== 0 ? 'b-err' : 'b-run';
+          const badge = commandBadge(t);
+          if (t.type === 'cmd') tagCls = badge.cls;
           else if (t.type === 'think') tagCls = 'b-purple';
           else if (t.type === 'patch' || t.type === 'diff') tagCls = 'b-ok';
           else if (t.type === 'steer') tagCls = 'b-warn';
@@ -2749,10 +2768,10 @@ export function buildUiHtml() {
           return \`
             <div class="trace-row" onclick="this.classList.toggle('expanded')">
               <div class="trace-top">
-                <span>\${roundTag}<span class="badge \${tagCls}">\${esc(t.type)}\${t.exitCode !== null ? (' exit=' + t.exitCode) : ''}</span></span>
+                <span>\${roundTag}<span class="badge \${tagCls}">\${esc(t.type)}\${badge.label ? ' ' + esc(badge.label) : t.exitCode === 0 ? ' exit=0' : ''}</span></span>
                 <span class="seq-time">\${esc(offset)}</span>
               </div>
-              <div class="trace-text">\${esc(t.text)}</div>
+              <div class="trace-text">\${commandDetails(t)}</div>
             </div>\`;
         }).join('');
 
@@ -3102,7 +3121,7 @@ export function buildUiHtml() {
         <div class="card">
           <div class="card-title"><span>内部执行活动健康度（来自 Trace）</span></div>
           <div class="meta-grid" style="margin-bottom:0">
-            <div class="meta-item"><span class="meta-k">命令执行 (成功 / 失败)</span><span class="meta-v">\${t.cmdTotal || 0} 次 (\${t.cmdFailed || 0} 非零退出)</span></div>
+            <div class="meta-item"><span class="meta-k">命令执行</span><span class="meta-v">\${t.cmdTotal || 0} 次 · \${t.cmdNoMatch || 0} 未匹配 · \${t.cmdRecovered || 0} 重跑成功 · \${t.cmdFailed || 0} 其他非零退出</span></div>
             <div class="meta-item"><span class="meta-k">思考推理块</span><span class="meta-v">\${t.think || 0} 段</span></div>
             <div class="meta-item"><span class="meta-k">文件改动 / Diff</span><span class="meta-v">\${t.patch || 0} 次</span></div>
             <div class="meta-item"><span class="meta-k">中途纠偏 / 错误</span><span class="meta-v">steer \${t.steer || 0} · err \${t.error || 0}</span></div>

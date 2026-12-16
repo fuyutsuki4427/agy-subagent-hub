@@ -1009,7 +1009,14 @@ await test("Sidecar translation uses relay Luna for local, Plus, mixed and filte
       updatedAt: now,
       finishedAt: now,
       durationMs: 400,
-      trace: [{ type: "commentary", text: "Checking the spreadsheet for missing fields", ts: now }],
+      trace: [
+        { type: "commentary", text: "Checking the spreadsheet for missing fields", ts: now },
+        ...["failed", "recovered", "no_match"].map(state => ({
+          type: "cmd", ts: now, text: "completed: [exit=1] $ preview",
+          diagnostic: { state, command: "private command fixture", summary: "error: private diagnostic fixture" },
+        })),
+        { type: "cmd", ts: now, text: "completed: [exit=2] $ legacy" },
+      ],
     });
     store.saveJobArtifact({ jobId: "local-secret-1", finalMessage: "There are no missing fields" });
     store.upsertJob({
@@ -1062,12 +1069,18 @@ await test("Sidecar translation uses relay Luna for local, Plus, mixed and filte
     assert.equal(snippets.translatedCount, 1);
     assert.deepEqual(JSON.parse(calls[0].input), ["Analyze confidential offline PLM export failure log"]);
     assert.equal((await collector.translateSnippets({ flowIds: [] })).translatedCount, 0);
-    const { projectKey } = collector.collect().threads.find((flow) => flow.hasLocal);
+    const snapshot = collector.collect();
+    const { projectKey, processSteps } = snapshot.threads.find((flow) => flow.hasLocal);
+    assert.equal(snapshot.traceStats.cmdFailed, 2);
+    assert.equal(snapshot.traceStats.cmdRecovered, 1);
+    assert.equal(snapshot.traceStats.cmdNoMatch, 1);
+    assert.equal(processSteps.find(step => step.kind === "cmd").diagnostic.summary, "error: private diagnostic fixture");
     collector.saveSettings({ projectKey, autoTranslate: true });
     const local = await collector.translateJob({ jobId: "local-secret-1", automatic: true });
     assert.equal(local.stats.route, "relay");
     assert.match(calls.map((call) => call.input).join(" "), /Checking the spreadsheet for missing fields/);
     assert.match(calls.map((call) => call.input).join(" "), /There are no missing fields/);
+    assert.doesNotMatch(JSON.stringify(calls), /private (command|diagnostic) fixture/);
     await collector.translateJob({ jobId: "cloud-public-1" });
     assert.match(calls.at(-1).input, /Refactor public helper/);
     for (const [jobId, route, model] of [["local", "local", "qwen4"], ["relay", "relay", "my-codex/gpt-6.3-astra"]]) {

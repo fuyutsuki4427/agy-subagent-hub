@@ -1,3 +1,4 @@
+import { WINDOWS_COMMAND_GUIDANCE } from "./command-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -843,7 +844,7 @@ export async function startAppServerTurn({
   }
   let parked = false;
   const inputBlocks = [
-    { type: "text", text: prompt },
+    { type: "text", text: process.platform === "win32" ? WINDOWS_COMMAND_GUIDANCE + "\n\n" + prompt : prompt },
     ...images.map((imgPath) => ({ type: "localImage", path: imgPath })),
   ];
 

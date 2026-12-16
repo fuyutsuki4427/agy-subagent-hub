@@ -1,3 +1,4 @@
+import { readDiagnostic } from "./command-diagnostics.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -220,6 +221,7 @@ function sanitizeTraceEntry(entry) {
   return {
     ts: typeof entry.ts === "string" ? entry.ts : new Date().toISOString(),
     type: typeof entry.type === "string" ? entry.type : "event",
+    ...(entry.type === "cmd" && entry.diagnostic ? { diagnostic: readDiagnostic(entry.diagnostic) } : {}),
     text: typeof entry.text === "string" ? entry.text.slice(0, 1_200) : "",
   };
 }

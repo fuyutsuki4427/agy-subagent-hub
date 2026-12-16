@@ -1,3 +1,4 @@
+import { readDiagnostic } from "../../scripts/command-diagnostics.mjs";
 import { deniesRelay, loadPolicy } from "../../scripts/execution-policy.mjs";
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -379,7 +380,7 @@ function parseCompletedHeaderFromStepContent(content) {
 
 function extractExitCode(traceEntry) {
   if (!traceEntry || traceEntry.type !== 'cmd' || typeof traceEntry.text !== 'string') return null;
-  const m = traceEntry.text.match(/\[exit=(-?\d+)\]/);
+  const m = traceEntry.text.match(/^(?:completed:\s*)?\[exit=(-?\d+)\]/);
   return m ? Number(m[1]) : null;
 }
 
@@ -406,7 +407,7 @@ function extractProcessSteps(trace = []) {
       case 'cmd': {
         if (!raw.startsWith('completed:')) break;
         const text = raw.replace(phasePrefix, '').replace(/^\[(?:exit=-?\d+|[a-z_]+)\]\s*/i, '').replace(/^\$\s+/, '');
-        if (text) steps.push({ kind: 'cmd', text, exitCode: extractExitCode(entry), ts });
+        if (text) steps.push({ kind: 'cmd', text, exitCode: extractExitCode(entry), diagnostic: entry.diagnostic, ts });
         break;
       }
       case 'patch':
@@ -1578,6 +1579,7 @@ export function createCodexVizCollector(env = process.env) {
               type: t.type,
               text: t.text,
               exitCode: extractExitCode(t),
+              ...(t.type === "cmd" && t.diagnostic ? { diagnostic: readDiagnostic(t.diagnostic) } : {}),
             }))
           : [];
 
@@ -1796,6 +1798,8 @@ export function createCodexVizCollector(env = process.env) {
     const traceStats = {
       cmdTotal: 0,
       cmdFailed: 0,
+      cmdRecovered: 0,
+      cmdNoMatch: 0,
       think: 0,
       patch: 0,
       search: 0,
@@ -1864,7 +1868,11 @@ export function createCodexVizCollector(env = process.env) {
       for (const tr of job.trace || []) {
         if (tr.type === 'cmd' && tr.text?.startsWith('completed:')) {
           traceStats.cmdTotal += 1;
-          if (tr.exitCode !== null && tr.exitCode !== 0) traceStats.cmdFailed += 1;
+          if (tr.exitCode !== null && tr.exitCode !== 0) {
+            if (tr.diagnostic?.state === 'no_match') traceStats.cmdNoMatch += 1;
+            else if (tr.diagnostic?.state === 'recovered') traceStats.cmdRecovered += 1;
+            else traceStats.cmdFailed += 1;
+          }
         } else if (tr.type === 'think' && tr.text?.startsWith('completed:')) {
           traceStats.think += 1;
         } else if (tr.type === 'patch' || tr.type === 'diff') {

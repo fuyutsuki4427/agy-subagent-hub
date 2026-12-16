@@ -1,4 +1,4 @@
-# Subagent Hub 4.6.2 · Models, routing and estimates
+# Subagent Hub 4.7.0 · Models, routing and estimates
 
 Dedicated scouts use Terra medium or complex/high. For difficult root causes choose a read-only delegate or batch step with preset=scout and model=sol (medium, complex/high). Explicit effort wins. Limit overlap and total reports when choosing concurrency.
 

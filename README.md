@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.6.2)
+# AGY Subagent Hub (`subagent-hub` v4.7.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,20 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.7.0 GPT 子代理命令诊断
+
+调度台在气泡和执行轨迹中保留退出码。展开失败命令可以查看命令内容和可用的错误摘要。统计页将非零退出分为三类。
+
+| 状态 | 判定条件 |
+| --- | --- |
+| 未匹配 | 单独运行受支持的 `rg --files -g AGENTS.md` 探测，退出码为 1 且确认输出为空 |
+| 重跑成功 | 同一轮内，原命令失败后，在同一目录重新启动完全相同的命令并返回 0 |
+| 其他非零退出 | 其余情况，包括混合脚本、证据不足的探测、旧版记录和没有成功重跑的失败命令 |
+
+分类只影响展示和统计。Hub 不会因此重试命令或放宽测试、范围和交付检查。Windows 上的 GPT 子代理会收到单独执行可选搜索、区分退出码和处理路径的提示。
+
+新记录对失败命令做敏感信息过滤，最多保留 16,384 个字符，超长时保留首尾。错误摘要最多取 3 行、640 个字符，只摘录可识别的诊断行。没有可用输出时不生成摘要。过滤无法识别所有凭据，请勿在命令中直接填写密钥。历史记录不会回填。
 
 ## 4.6.2 Gemini 前端分步编辑
 
@@ -181,6 +195,7 @@ agy-subagent-hub/
 │   ├── throughput.mjs                 # 委派吞吐与并发统计
 │   ├── subagent-mcp-server.mjs        # 主 MCP Server（14 个常规工具 + 4 个 App 专用工具）
 │   ├── job-protocol.mjs               # 会话租约、任务句柄、快照来源、等待预算及分页
+│   ├── command-diagnostics.mjs        # 命令脱敏、空查询识别和重跑跟踪
 │   ├── version.mjs                    # 统一读取 plugin.json 版本
 │   ├── codex-app-client.mjs           # Codex app-server 客户端、额度与网关探测
 │   ├── codex-runner.mjs               # Codex CLI / 沙箱环境封装与回退执行器

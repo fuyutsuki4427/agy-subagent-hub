@@ -434,6 +434,7 @@ if (process.argv.includes("--mock-app-server")) {
               turnId,
               item: {
                 id: "cmd_red",
+                aggregatedOutput: "error: render assertion failed\nAuthorization: Bearer should-never-persist",
                 type: "commandExecution",
                 command: "node --test tests/render.test.mjs",
                 exitCode: 1,
@@ -441,6 +442,9 @@ if (process.argv.includes("--mock-app-server")) {
               },
             },
           });
+          send({ jsonrpc: "2.0", method: "item/started", params: {
+            threadId: params.threadId, turnId, item: { id: "cmd_green", type: "commandExecution", command: "node --test tests/render.test.mjs" },
+          }});
           if (!textInput.includes("[MOCK_REPAIR]") || textInput.includes("Repair pass:")) send({
             jsonrpc: "2.0",
             method: "item/completed",
@@ -3101,6 +3105,10 @@ ${cargo}"`;
       assert.match(wtPayload.echo, /TDD-HARDENING/);
       const wtJobId = /Job: ([0-9a-f-]+)/.exec(wtText)?.[1];
       assert.ok(wtJobId);
+      const diagnosticTrace = await client.callTool("subagent_trace", { jobId: wtJobId, types: ["cmd"] });
+      assert.match(diagnosticTrace.content[0].text, /\[recovered\] error: render assertion failed/);
+      assert.doesNotMatch(diagnosticTrace.content[0].text, /should-never-persist/);
+      if (process.platform === "win32") assert.match(wtPayload.echo, /optional rg lookups/);
       const wtClean = await client.callTool("subagent_worktree_cleanup", { jobId: wtJobId, force: true });
       assert.equal(wtClean.isError ?? false, false);
 

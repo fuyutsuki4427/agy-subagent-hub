@@ -1,3 +1,4 @@
+import { displayCommand, failureDiagnostic } from "./command-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
@@ -153,12 +154,7 @@ function formatActivityDetail(item, phase) {
   if (!isPlainObject(item) || typeof item.type !== "string") return undefined;
   switch (item.type) {
     case "commandExecution": {
-      const cmd = Array.isArray(item.command)
-        ? item.command.join(" ")
-        : typeof item.command === "string"
-          ? item.command
-          : "";
-      const clipped = cmd.slice(0, 600);
+      const clipped = displayCommand(item.command).slice(0, 600);
       if (phase === "started") {
         if (!clipped) return undefined;
         return `$ ${clipped}${typeof item.cwd === "string" && item.cwd ? ` (cwd: ${item.cwd})` : ""}`;
@@ -841,6 +837,7 @@ export function createCodexWire({
           kind,
           phase: "completed",
           ...(kind === "commandExecution" ? {
+            diagnostic: failureDiagnostic(item),
             commandResult: {
               command: item.command ?? "",
               outcome: item.status && !["completed", "failed"].includes(item.status) ? item.status :
