@@ -11,6 +11,7 @@ const cacheKeys = {
 };
 
 export const delegateOptions = {
+  networkGraceSec: { type: "number", minimum: 0, maximum: 180, description: "Cloud reconnect grace 0-180s. Default 180s, or 0 with explicit timeoutSec." },
   verificationMode: { type: "string", enum: ["auto", "static", "targeted", "deferred"],
     description: "Prompt guidance only. targeted requires verificationCommands. Default auto." },
   verificationCommands: { type: "array", items: { type: "string" },
@@ -24,6 +25,8 @@ export function validateDelegateOptions(args, delegate = true) {
   if (!delegate && Object.keys(delegateOptions).some(k => args[k] !== undefined)) {
     throw Error("Verification, cache and reminder options require a delegate run");
   }
+  if (args.networkGraceSec !== undefined && (!Number.isFinite(args.networkGraceSec) || args.networkGraceSec < 0 || args.networkGraceSec > 180))
+    throw Error("networkGraceSec must be between 0 and 180");
   const { verificationMode: mode = "auto", verificationCommands: commands, isolateCaches = [] } = args;
   if (mode === "targeted") {
     if (!commands?.length || commands.length > 8 || commands.some(c => !c.trim() || c.length > 1024 || /[\r\n\0]/.test(c))) {
@@ -111,7 +114,7 @@ const reminders = [
   [5, "Wrap up now. Report completed work, missing checks and remaining risks."],
 ];
 
-export function scheduleReminders({ deadlineAt, budgetMs, signal, steer, log, sent }) {
+export function scheduleReminders({ deadlineAt, getDeadline = () => deadlineAt, budgetMs, signal, steer, log, sent }) {
   let timer;
   let stopped = false;
   const stop = () => {
@@ -121,7 +124,7 @@ export function scheduleReminders({ deadlineAt, budgetMs, signal, steer, log, se
   };
   const tick = async () => {
     if (stopped || signal.aborted) return;
-    const remaining = deadlineAt - Date.now();
+    const remaining = getDeadline() - Date.now();
     if (remaining <= 0) return stop();
     const due = reminders.filter(([pct]) => !sent.has(pct) && remaining <= budgetMs * pct / 100);
     if (due.length) {
@@ -138,7 +141,7 @@ export function scheduleReminders({ deadlineAt, budgetMs, signal, steer, log, se
     if (stopped) return;
     const next = reminders.find(([pct]) => !sent.has(pct));
     if (!next) return stop();
-    const delay = deadlineAt - Date.now() - budgetMs * next[0] / 100;
+    const delay = getDeadline() - Date.now() - budgetMs * next[0] / 100;
     timer = setTimeout(tick, Math.max(1, Math.min(2_147_483_647, Math.ceil(delay))));
     timer.unref?.();
   };
@@ -149,9 +152,9 @@ export function scheduleReminders({ deadlineAt, budgetMs, signal, steer, log, se
 
 // A clean tracked file must have been restored by the guarded Git checkout.
 // Never exempt ignored files, deny rules, explicit edits, or stale snapshots.
-export function restoredSchemas({ violations, reverted, remaining, before, cargoSucceeded, edits }) {
+export function restoredSchemas({ violations, reverted, remaining, before, cargoObserved, edits }) {
   const recovered = new Set();
-  if (!cargoSucceeded || !before?.head || !remaining) return recovered;
+  if (!cargoObserved || !before?.head || !remaining) return recovered;
   const restored = new Set(reverted.filter(x => x.action === "restored_from_base").map(x => x.path));
   for (const v of violations) {
     if (v.reason !== "outside_allowed" || v.status !== "M" || v.committedInTurn || v.oldPath ||

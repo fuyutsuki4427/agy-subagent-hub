@@ -301,6 +301,22 @@ if (process.argv.includes("--mock-app-server")) {
       });
       send({ jsonrpc: "2.0", id, result: { turn: { id: turnId, status: "inProgress" } } });
 
+      if (textInput.includes("[PARTIAL_BEFORE_HANG]")) {
+        fs.writeFileSync(path.join(t.cwd, "app.txt"), "partial", "utf8");
+      }
+      if (textInput.includes("[RECONNECT]")) {
+        setTimeout(() => send({ jsonrpc: "2.0", method: "error", params: {
+          threadId: params.threadId, turnId, willRetry: true, error: { message: "Reconnecting... 1/5 (workspace routing discovery failed)" },
+        }}), 100);
+      }
+      if (textInput.includes("[ROUTING_DOWN]")) {
+        send({ jsonrpc: "2.0", method: "turn/completed", params: {
+          threadId: params.threadId, turn: { id: turnId, status: "failed", items: [],
+            error: { message: "workspace routing discovery failed", codexErrorInfo: { httpConnectionFailed: {} } } },
+        }});
+        return;
+      }
+
       // Simulate unattended approval request if requested
       if (textInput.includes("[ASK_APPROVAL]")) {
         send({
@@ -390,7 +406,7 @@ if (process.argv.includes("--mock-app-server")) {
           }
           send({ jsonrpc: "2.0", method: "item/completed", params: {
             threadId: params.threadId, turnId, item: { id: "cargo_test", type: "commandExecution",
-              command: "cargo test --offline", exitCode: 0, status: "completed" },
+              command: "cargo test --offline", exitCode: textInput.includes("[RED_CARGO]") ? 1 : 0, status: "completed" },
           }});
         }
         if (textInput.includes("[EDIT_CARD_ONLY]") && t.cwd) {
@@ -2101,6 +2117,36 @@ ${cargo}"`;
         const audit = JSON.parse(db.prepare("SELECT data_json FROM scope_audits WHERE job_id=?").get(msg.match(/Job: ([\w-]+)/)[1]).data_json);
         assert.equal(audit.reverted.length, 2);
       } finally { db.close(); }
+      const timeout = await client.callTool("subagent_delegate", { ...task, prompt: "[PARTIAL_BEFORE_HANG] [SILENT_HANG]",
+        timeoutSec: 3, budgetReminders: false });
+      const timeoutText = timeout.content[0].text;
+      assert.match(timeoutText, /TIMED OUT/);
+      const retained = timeoutText.match(/continueJobId=([\w-]+)/)?.[1];
+      assert.ok(retained, timeoutText);
+      const partial = path.join(timeoutText.match(/Worktree: ([^\]\n]+)/)[1], "app.txt");
+      assert.equal(fs.readFileSync(partial, "utf8"), "partial");
+      fs.writeFileSync(partial, "external edit");
+      const dirty = await client.callTool("subagent_delegate", { ...task, continueJobId: retained });
+      assert.match(dirty.content[0].text, /worktree changed/i);
+      assert.equal(fs.readFileSync(partial, "utf8"), "external edit");
+      const red = await client.callTool("subagent_delegate", { ...task, prompt: task.prompt + " [RED_CARGO]" });
+      const redText = red.content[0].text;
+      assert.equal(red.isError, true, redText);
+      assert.match(redText, /Restored and rechecked 2/);
+      assert.match(redText, /failed=1/);
+      assert.doesNotMatch(redText, /Scope violation gate/);
+      const continueJobId = redText.match(/continueJobId=([\w-]+)/)?.[1];
+      assert.ok(continueJobId, redText);
+      const resume = { ...task, continueJobId, prompt: "[BUILD_TAURI] finish and verify" };
+      const weak = await client.callTool("subagent_delegate", { ...resume, strictVerification: false });
+      assert.match(weak.content[0].text, /matching original cwd/);
+      const resumed = await client.callTool("subagent_delegate", resume);
+      assert.equal(resumed.isError, false, resumed.content[0].text);
+      const resumedData = JSON.parse(resumed.content[0].text.split("\n").at(-1));
+      assert.match(resumedData.echo, /partial edits already on disk/);
+      assert.equal(fs.readFileSync(path.join(resumedData.cwd, "app.txt"), "utf8").trim(), "edited-by-mock-codex");
+      const stale = await client.callTool("subagent_delegate", resume);
+      assert.match(stale.content[0].text, /latest unchanged/);
       for (const extra of [{ forbiddenPaths: ["src-tauri/gen/**"] }, { isolateCaches: [] }, { allowedPaths: ["other.txt"] }]) {
         const denied = await client.callTool("subagent_delegate", { ...task, ...extra });
         assert.equal(denied.isError, true, denied.content[0].text);
@@ -2183,6 +2229,22 @@ ${cargo}"`;
       assert.match(reply.echo, /Do not build/);
       const stats = await client.callTool("subagent_sessions", { throughputOnly: true });
       assert.ok(JSON.parse(stats.content[0].text).groups.some(g => g.source === "attempt" && g.tokensPerSec > 0));
+    });
+
+    await test("Network grace extends a live delegate only on evidence; read-only subscription retries once", async () => {
+      const args = { cwd: tmpGitDir, route: "subscription", model: "sol", waitMs: 10000 };
+      const invalid = await client.callTool("subagent_delegate", { ...args, prompt: "probe", networkGraceSec: 181 });
+      assert.equal(invalid.isError, true);
+      const result = await client.callTool("subagent_delegate", { ...args, prompt: "[SLOW] [RECONNECT]",
+        timeoutSec: 1.5, networkGraceSec: 2, budgetReminders: false });
+      assert.equal(result.isError, false, result.content[0].text);
+      const review = await client.callTool("subagent_review", { ...args, prompt: "[ROUTING_DOWN]", uncommitted: true, timeoutSec: 45 });
+      const text = review.content[0].text;
+      assert.equal(review.isError, true, text);
+      const jobId = text.match(/Job: ([\w-]+)/)?.[1];
+      assert.ok(jobId, text);
+      const trace = await client.callTool("subagent_trace", { jobId, types: ["network"] });
+      assert.equal(trace.content[0].text.match(/retrying read-only review/g)?.length, 1, trace.content[0].text);
     });
 
     await test("Batch validates every verification plan before launch and forwards options", async () => {

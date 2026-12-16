@@ -734,14 +734,18 @@ export function createCodexWire({
       return;
     }
 
-    if (method === "error" && typeof params.message === "string") {
-      if (!params.message.includes("unrecognized configuration setting")) {
-        turnErrors.push(params.message);
+    if (method === "error") {
+      if ((params.threadId && params.threadId !== activeThreadId) ||
+          (params.turnId && (completedTurnIds.has(params.turnId) || (activeTurnId && params.turnId !== activeTurnId)))) return;
+      const message = params.error?.message ?? params.message;
+      if (typeof message === "string" && !message.includes("unrecognized configuration setting")) {
+        turnErrors.push(message);
         emitDiagnostic({
           type: "error",
           threadId: activeThreadId ?? null,
           turnId: activeTurnId ?? null,
-          message: params.message.slice(0, 800),
+          message: message.slice(0, 800),
+          willRetry: params.willRetry === true,
         });
       }
       return;
@@ -1146,7 +1150,7 @@ export function createCodexWire({
 
   const awaitTurnCompletion = async (
     completion,
-    { signal: rawSignal, turnDeadline, turnTimeoutMs, idleTimeoutMs, initialIdleElapsedMs = 0, timeoutMessage }
+    { signal: rawSignal, turnDeadline, turnTimeoutMs, idleTimeoutMs, initialIdleElapsedMs = 0, timeoutMessage, getDeadline }
   ) => {
     const turnSignal = rawSignal && typeof rawSignal.addEventListener === "function" ? rawSignal : undefined;
     const races = [completion.promise];
@@ -1180,6 +1184,14 @@ export function createCodexWire({
       races.push(
         new Promise((_res, rej) => {
           const onTimeout = () => {
+            const effective = getDeadline?.() ?? turnDeadline;
+            const left = effective - Date.now();
+            if (left > 0 && !settled) {
+              hardTimer = setTimeout(onTimeout, Math.min(left, MAX_TIMER_MS));
+              hardTimer.unref?.();
+              return;
+            }
+            turnTimeoutMs += effective - turnDeadline;
             triggerTimeout(
               rej,
               timeoutMessage ?? `Codex turn exceeded hard limit of ${turnTimeoutMs}ms`,
@@ -1203,9 +1215,9 @@ export function createCodexWire({
             if (settled) return;
             if (idleTimer !== undefined) clearTimeout(idleTimer);
             const hardRem = turnDeadline !== undefined ? turnDeadline - Date.now() : Infinity;
-            if (hardRem <= 0) return;
+            if (!getDeadline && hardRem <= 0) return;
             const remainingIdle = Math.max(1, validIdleMs - elapsedMs);
-            if (remainingIdle >= hardRem) return;
+            if (!getDeadline && remainingIdle >= hardRem) return;
             idleTimer = setTimeout(() => {
               triggerTimeout(
                 rej,
@@ -1350,6 +1362,7 @@ export function createCodexWire({
         turnTimeoutMs,
         idleTimeoutMs,
         initialIdleElapsedMs,
+        getDeadline: options.getDeadline,
       });
 
       const terminal = requireObject(completed.params.turn, "turn/completed turn");

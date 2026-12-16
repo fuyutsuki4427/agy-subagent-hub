@@ -31,7 +31,7 @@ For a large backend, freeze interfaces first. Split independent implementations 
    Use route=auto only if relay is allowed. Otherwise pin subscription or stay offline. For fresh ordinary Sol tasks set autoEscalate=true for at most one technical step. Return unresolved issues to Gemini. Local Qwen is opt-in for narrow verified extraction or offline work only.
 3. Writers use sandbox=workspace-write, worktreePolicy=required, narrow backend allowedPaths, protectUi=true and onViolation=fail. Use forbiddenPaths for client folders. Require a Git baseline. Never silently widen access. For trusted installs or maintenance read [permissions](references/execution.md).
 4. Use subagent_quota with brief=true only when needed. Execute waitCommand when idle. Exit 0 or 2 means call subagent_wait with waitMs=0. Exit 2 only ends a wait slice. Collect ready results with mode=any and continue only with runningJobs using the new waitCommand. Never resubmit on a wait timeout. Check scope, diff and test evidence before subagent_worktree_integrate check then apply. Keep the worktree until verified.
-5. Size tasks by feature and expected output. Allow time for setup and tests. Delegate timeoutSec defaults to 900. For large jobs, sandbox cache issues or repeated timeouts read [budgets and verification](references/dispatch.md#budgets-and-verification). Keep parallelism and splitting under Gemini's control.
+5. Size tasks by feature and expected output. Allow time for setup and tests. For large jobs, sandbox cache issues or repeated timeouts read [budgets and verification](#budgets-and-verification). Keep parallelism and splitting under Gemini's control.
 
 ## Primary Visual Command Center (`subagent_viz` Sidecar)
 
@@ -89,6 +89,10 @@ Before step 1, scout large repositories with focused read-only questions. Fronte
 
 Apply these options to `subagent_delegate` runs or individual delegate steps in `subagent_batch`. Group related changes and tests by feature. Split at independent boundaries when that reduces review and context cost. File counts alone are a poor estimate.
 
+Prefer automatic budgets. A delegate gets 900s, or 1800s for a workspace writer with taskType="complex" or strictVerification and a prompt of at least 6000 characters. Cloud delegates get up to 180s of additional time for observed transport events, capped at 30s per event. Explicit timeoutSec disables this grace unless networkGraceSec (0–180) is given. Idle timeout and cancellation still apply. Read-only subscription reviews can retry one untouched transport failure within their existing deadline.
+
+To continue an eligible failed or timed-out ephemeral writer, keep its worktree. Call subagent_delegate individually with continueJobId, sandbox="workspace-write", original cwd, the same scope lists in order, contracts, preset, verification and execution permissions. Include the original goal and remaining checks in the new prompt. Only the latest unchanged snapshot qualifies. Never combine this option with persistent sessions or a snapshot DAG. If refused, inspect the worktree and cause before proceeding.
+
 | Expected output tokens | Starting timeoutSec |
 |---|---|
 | Up to 5k | 300 |
@@ -116,7 +120,7 @@ For auto/targeted writers the Hub infers Cargo, Go and Python caches from manife
 
 Gemini retains the decision on every proposed integration and review finding. Check the actual patch, scope, compatibility, relevant tests and failure paths. For an audit claim, locate the cited code in the intended revision and check the trigger and impact. A passing report alone cannot prove acceptance. A severity label alone cannot justify a fix. Accept supported changes, adapt partial ones, reject false positives and flag missing evidence. Explain consequential choices and remaining risks to the user.
 
-## Primary MCP Tools (`subagent-hub` v4.7.0)
+## Primary MCP Tools (`subagent-hub` v4.8.0)
 
 - `subagent_scout`: supply absolute `cwd`, `prompt` and optionally `route`, `waitMs`, `taskType` (standard → Terra medium, complex → Terra high). For parallel scans use `preset: "scout"` on each read-only delegate step. Read a further page only when necessary via `subagent_wait` with jobId and nextOffset as resultOffset, or use the batch entry's readWith.
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.

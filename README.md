@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.7.0)
+# AGY Subagent Hub (`subagent-hub` v4.8.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,14 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.8.0 网络恢复与超时接续
+
+- 普通委派默认 900 秒。写入任务设置 `taskType:"complex"`，或启用严格验证且提示词至少 6000 字符时，默认 1800 秒。主动指定 `timeoutSec` 优先。
+- 云端委派检测到 Codex 重连、传输中断或切换 HTTPS 等事件后，按事件到恢复进度之间的时间补偿。每次最多 30 秒，累计最多 180 秒。显式指定 `timeoutSec` 时默认零补偿，可另传 `networkGraceSec`（0–180 秒）。空闲超时、取消和费用限制独立生效。静默、普通慢命令和等待脚本退出不会触发补偿。
+- 调度台展示所选操作的剩余时间、连接异常、重连次数和补偿。只读 Plus 审查在尚无操作和输出、确认传输失败且至少剩余 30 秒时，等待 2 秒后在原通道重试一次，共用原时限。网络故障本身不会触发付费切换。
+- 写入失败或超时后，若结果包含 `[Retained worktree]`，先检查现有更改。在单次 `subagent_delegate` 中传 `continueJobId`、原工作目录、原范围与验证配置，并说明尚未完成的目标。Hub 锁定原工作树，检查最后一次写入记录和快照后启动新一轮。独立临时任务可用，持久会话沿用原会话机制。接续不继承成功测试证据。不要先清理工作树。
+- 严格验证中 Cargo 失败且没有有效成功测试时，已安全回滚并复查的两个标准 Tauri Schema 单独记入构建记录，保留测试失败和原始审计。显式禁止、直接编辑、未还原文件仍受范围限制。
 
 ## 4.7.0 GPT 子代理命令诊断
 
@@ -196,6 +204,7 @@ agy-subagent-hub/
 │   ├── subagent-mcp-server.mjs        # 主 MCP Server（14 个常规工具 + 4 个 App 专用工具）
 │   ├── job-protocol.mjs               # 会话租约、任务句柄、快照来源、等待预算及分页
 │   ├── command-diagnostics.mjs        # 命令脱敏、空查询识别和重跑跟踪
+│   ├── network-recovery.mjs           # 网络事件识别、时间补偿和审查重试条件
 │   ├── version.mjs                    # 统一读取 plugin.json 版本
 │   ├── codex-app-client.mjs           # Codex app-server 客户端、额度与网关探测
 │   ├── codex-runner.mjs               # Codex CLI / 沙箱环境封装与回退执行器

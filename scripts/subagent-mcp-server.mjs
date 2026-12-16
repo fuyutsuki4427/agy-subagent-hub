@@ -1,7 +1,9 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
 import { loadPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
+import { setTimeout as delayRetry } from "node:timers/promises";
+import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
 import { createRecoveryTracker } from "./command-diagnostics.mjs";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
 import { summarizeThroughput } from "./throughput.mjs";
 import fs from "node:fs";
@@ -122,7 +124,6 @@ const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-1
 const DEFAULT_WAIT_MS = 15_000;
 const MIN_WAIT_MS = 0;
 const MAX_WAIT_MS = 150_000;
-const DEFAULT_TURN_TIMEOUT_SEC = 900;
 const DEFAULT_IDLE_TIMEOUT_SEC = 300;
 const JOB_TTL_MS = 30 * 60 * 1000;
 const DIRECT_SESSION_TTL_MS = 30 * 60 * 1000;
@@ -250,6 +251,7 @@ const TOOLS = [
         },
         worktreePolicy: { type: "string", enum: ["required", "preferred", "off"], description: "Only preferred permits an explicit direct-write fallback when no Git HEAD exists." },
         ...delegateOptions,
+        continueJobId: { type: "string", description: "Continue a retained worktree from a failed writer with original cwd, scope and checks." },
         strictVerification: { type: "boolean", description: "Require successful test evidence, including a red-to-green pair for tdd-hardening, before integration." },
         protectUi: {
           type: "boolean",
@@ -348,8 +350,7 @@ const TOOLS = [
         waitMs: WAIT_MS_PROPERTY,
         timeoutSec: {
           type: "number",
-          default: DEFAULT_TURN_TIMEOUT_SEC,
-          description: "Hard total turn deadline in seconds before aborting Codex (default 900).",
+          description: "Work budget, default 900s or 1800s for large writes. Explicit value disables default network grace.",
         },
         idleTimeoutSec: {
           type: "number",
@@ -1119,6 +1120,13 @@ async function awaitWithSignal(operation, signal) {
   }
 }
 
+function continuationPolicy(args) {
+  const scope = [args.allowedPaths, args.forbiddenPaths, args.allowUiPaths, args.protectUi !== false,
+    args.onViolation, args.contractFiles, args.verificationMode ?? "auto", args.verificationCommands,
+    args.preset ?? "default", args.strictVerification === true, args.networkAccess === true, args.extraWriteRoots];
+  return createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+}
+
 function jobStatus(res) {
   if (res.timedOut) return "timed_out";
   if (res.aborted) return "cancelled";
@@ -1707,7 +1715,10 @@ function createServer() {
     batchId: job.batchId ?? null,
     stepId: job.stepId ?? null,
     queuedAt: job.queuedAt ?? null,
-    deadlineAt: job.deadlineAt ?? null,
+    deadlineAt: job.network?.deadline() ?? job.deadlineAt ?? null,
+    network: job.network?.snapshot(),
+    continuationPolicy: job.continuationPolicy,
+    continuedFrom: job.continuedFrom,
     timings: job.timings ?? null,
     phase: job.phase,
     strictVerification: job.strictVerification,
@@ -1840,8 +1851,16 @@ function createServer() {
     job.livePersistTimer.unref();
   };
 
+  const attachNetwork = (job, deadlineAt, cap) => {
+    job.network = createNetworkBudget(deadlineAt, cap, message => {
+      job.deadlineAt = job.network.deadline();
+      appendTrace(job, "network", message);
+    });
+  };
+
   const recordTelemetry = (job, evt) => {
     if (!evt || typeof evt !== "object") return;
+    job.network?.observe(evt);
     const nowIso = new Date().toISOString();
     const touch = (label) => {
       job.lastActivityMonoMs = performance.now();
@@ -1967,8 +1986,9 @@ function createServer() {
       appendTrace(job, traceType, traceText, nowIso, evt.diagnostic);
       if (evt.kind === "commandExecution" && evt.phase === "completed" && job.verificationTracker) {
         if (evt.commandResult) {
-          if (evt.commandResult.outcome === "exit=0" && isCargoBuild(evt.commandResult.command)) {
-            job.cargoSucceeded = true;
+          if (isCargoBuild(evt.commandResult.command)) {
+            if (evt.commandResult.outcome === "exit=0") job.cargoSucceeded = true;
+            else if (/^exit=[1-9]\d*$/.test(evt.commandResult.outcome)) job.cargoFailed = true;
           }
           job.verificationTracker.recordCommandCompletion({ ...evt.commandResult, cwd: evt.itemCwd || job.cwd || "" });
         } else {
@@ -2117,6 +2137,7 @@ function createServer() {
   };
 
   const settleJobOutcome = (job, { status, ok, error = null, resultPayload = undefined }) => {
+    job.network?.close();
     job.status = status;
     job.ok = Boolean(ok);
     job.liveThinkingSummary = null;
@@ -2208,6 +2229,8 @@ function createServer() {
             repoRoot: job.repoRoot,
             originRepoRoot: job.originRepoRoot,
             elapsedMs: Date.now() - job.startedAt,
+            deadlineAt: job.network?.deadline() ?? job.deadlineAt,
+            network: job.network?.snapshot(),
             telemetry: brief ? { phase: job.phase, lastActivityAt: job.lastActivityAt } : snapshotTelemetry(job),
             dataDir: config.dataDir,
             waitScript: WAIT_SCRIPT_PATH,
@@ -2356,7 +2379,7 @@ function createServer() {
     const explicitThreadId = args.resumeThreadId !== undefined ? validateThreadId(args.resumeThreadId) : undefined;
     const sandbox = args.sandbox ?? "read-only";
     const waitMs = clampWaitMs(args.waitMs, config.defaultWaitMs);
-    const rawTimeoutSec = args.timeoutSec ?? DEFAULT_TURN_TIMEOUT_SEC;
+    const rawTimeoutSec = delegateSeconds(args);
     if (typeof rawTimeoutSec !== "number" || !Number.isFinite(rawTimeoutSec) || rawTimeoutSec <= 0) {
       throw new Error(`subagent_delegate: timeoutSec must be a positive number (got ${JSON.stringify(args.timeoutSec)})`);
     }
@@ -2396,7 +2419,23 @@ function createServer() {
     const cwdWorktree = relativeCwd && !isOutsideRelativePath(relativeCwd)
       ? path.join(worktreesRoot, relativeCwd.split(path.sep, 1)[0])
       : null;
-    const worktreePath = existing?.worktreePath ?? cwdWorktree;
+    let source;
+    if (args.continueJobId !== undefined) {
+      if (action !== "run" || sandbox !== "workspace-write" || sessionKey || explicitThreadId || args.persistSession ||
+          args.worktreePolicy === "off" || !isSafeArtifactId(args.continueJobId)) {
+        throw Error("continueJobId requires an independent workspace-write run without session options");
+      }
+      source = stateStore.getJob(args.continueJobId);
+      if (!source?.worktreePath || !source.originCwd || !source.originRepoRoot || !source.worktreeBase ||
+          !source.outputSnapshot || !["failed", "timed_out"].includes(source.status) ||
+          source.kind !== "delegate" || source.sandbox !== "workspace-write" ||
+          source.continuationPolicy !== continuationPolicy(args) ||
+          normalizeCwdKey(source.originCwd) !== normalizeCwdKey(requestedCwd)) {
+        throw Error("Continuation requires a retained failed worktree with matching original cwd, scope and verification settings");
+      }
+      assertJobConversationScope(source, conversationId);
+    }
+    const worktreePath = source?.worktreePath ?? existing?.worktreePath ?? cwdWorktree;
     const worktreeLock = worktreePath ? acquireWorktreeLock(worktreePath, `delegate:${action}`) : null;
     let heldByJob = false;
     const retainWorktree = (job) => {
@@ -2416,6 +2455,14 @@ function createServer() {
         existing = current;
       }
       if (worktreeLock) assertWorktreeIdle(worktreePath);
+      if (source) {
+        const latest = stateStore.loadJobs().filter(r => r.sandbox === "workspace-write" && r.worktreePath &&
+          normalizeCwdKey(r.worktreePath) === normalizeCwdKey(worktreePath))
+          .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))[0];
+        if (latest?.jobId !== source.jobId || latest.outputSnapshot !== source.outputSnapshot)
+          throw Error("Only the latest unchanged worktree writer can be continued");
+        internalOpts = { ...internalOpts, continuation: source };
+      }
       const recheckSession = () => {
         const current = resolveCurrent();
         if (current?.threadId !== existing?.threadId || current?.worktreePath !== existing?.worktreePath ||
@@ -2440,8 +2487,17 @@ function createServer() {
   }) => {
     const targetThreadId = explicitThreadId ?? existing?.threadId ?? undefined;
     let effectiveCwd = requestedCwd;
+    const source = internalOpts.continuation;
     let resolvedWorktreePath = existing?.worktreePath ?? null;
-    if (existing?.worktreePath) {
+    if (source) {
+      resolvedWorktreePath = await assertManagedWorktreeValid({
+        worktreePath: source.worktreePath, originRepoRoot: source.originRepoRoot, dataDir: config.dataDir,
+      });
+      effectiveCwd = resolveSubdirInWorktree(requestedCwd, source.originRepoRoot, resolvedWorktreePath);
+      const checkpoint = await worktreeCheckpoint(resolvedWorktreePath);
+      if (checkpoint.fingerprint !== source.outputSnapshot || checkpoint.hasIgnored || checkpoint.overlap.length)
+        throw Error("Continuation refused: worktree changed or contains ignored or overlapping edits");
+    } else if (existing?.worktreePath) {
       if (action === "close") {
         effectiveCwd = fs.existsSync(existing.worktreePath) ? existing.worktreePath : requestedCwd;
       } else {
@@ -2883,13 +2939,14 @@ function createServer() {
         reasoningEffort: committedEffort,
         sandbox,
         worktreePath: resolvedWorktreePath,
-        originRepoRoot: existing?.originRepoRoot ?? null,
+        originRepoRoot: source?.originRepoRoot ?? existing?.originRepoRoot ?? null,
         originCwd: existing?.originCwd ?? requestedCwd,
-        worktreeBase: existing?.worktreeBase ?? null,
+        worktreeBase: source?.worktreeBase ?? existing?.worktreeBase ?? null,
         upstreamJobIds: upstreamArtifacts.map((a) => a.jobId),
         prompt: args.prompt,
       });
       created.strictVerification = args.strictVerification === true;
+      if (source) created.continuedFrom = source.jobId;
       created.verificationMode = args.verificationMode ?? "auto";
       created.attempts = [];
       return created;
@@ -3074,7 +3131,14 @@ function createServer() {
           if (targetThreadId) await warmPool.evict(targetThreadId);
           appendTrace(job, "cache", "Isolated " + Object.keys(cache.env).join(", "));
         }
-        const effectivePrompt = composeGuardedPrompt(instructions, {
+        if (source) {
+          if ((await worktreeCheckpoint(job.worktreePath)).fingerprint !== source.outputSnapshot)
+            throw Error("Worktree changed while preparing continuation");
+          appendTrace(job, "worktree", "Continuing verified snapshot from " + source.jobId);
+        }
+        const effectivePrompt = composeGuardedPrompt((source
+          ? "Continue the partial edits already on disk. Inspect the diff before editing, avoid repeating side effects and run fresh verification.\n"
+          : "") + instructions, {
           contractEntries,
           scopePolicy: effectiveScopePolicy,
           scoutStep: job.stepId,
@@ -3086,6 +3150,8 @@ function createServer() {
 
         job.controller.signal.throwIfAborted();
         remainingTimeMs(deadlineAt);
+        if (activeRouting.channel !== "local") attachNetwork(job, deadlineAt, graceSeconds(args) * 1000);
+        const getDeadline = graceSeconds(args) > 0 ? job.network?.deadline : undefined;
         let spent = 0;
         const sent = new Set();
         const attempt = async (prompt, effort, resume = targetThreadId) => {
@@ -3114,6 +3180,7 @@ function createServer() {
               ephemeral: !persist,
               resumeThreadId: resume,
               deadlineAt,
+              getDeadline,
               idleTimeoutMs,
               signal: job.controller.signal,
               warmPool: cache ? undefined : warmPool,
@@ -3138,7 +3205,7 @@ function createServer() {
             job.activeHandle = handle;
             if (args.budgetReminders ?? (rawTimeoutSec >= 300)) {
               stopReminders = scheduleReminders({
-                deadlineAt, budgetMs: rawTimeoutSec * 1000, signal: job.controller.signal, sent,
+                deadlineAt, getDeadline, budgetMs: rawTimeoutSec * 1000, signal: job.controller.signal, sent,
                 steer: text => handle.steer(text, [], { signal: job.controller.signal }),
                 log: message => appendTrace(job, "budget", message),
               });
@@ -3155,6 +3222,8 @@ function createServer() {
             throw error;
           } finally {
             stopReminders?.();
+            job.network?.close(sample.status === "completed");
+            deadlineAt = getDeadline?.() ?? deadlineAt;
             sample.end = Date.now();
             job.activeHandle = null;
           }
@@ -3335,12 +3404,13 @@ function createServer() {
                     const remaining = refreshed.allChangedFiles;
                     const restored = restoredSchemas({
                       violations, reverted: revertResult.reverted, remaining, before: beforeGitSnapshot,
-                      cargoSucceeded: job.cargoSucceeded && !["static", "deferred"].includes(job.verificationMode),
+                      cargoObserved: (job.cargoSucceeded || (job.cargoFailed && job.strictVerification &&
+                        !job.verificationTracker?.snapshot().lastTestPassed)) && !["static", "deferred"].includes(job.verificationMode),
                       edits: job.midTurnScopeViolations,
                     });
                     schemas = restored.size;
                     if (schemas) {
-                      appendTrace(job, "build", "Restored and verified: " + [...restored].join(", "));
+                      appendTrace(job, "build", (job.cargoSucceeded ? "Restored and verified: " : "Restored after failed Cargo; tests still required: ") + [...restored].join(", "));
                       violations = violations.filter(v => !restored.has(v.path));
                     }
                     const known = new Set(violations.map(v => v.path));
@@ -3415,7 +3485,13 @@ function createServer() {
         const verificationSignal = job.verificationTracker ? job.verificationTracker.snapshot() : null;
         job.verificationSignal = verificationSignal;
         if (job.worktreePath && sandbox === "workspace-write") {
-          job.outputSnapshot = (await worktreeCheckpoint(job.worktreePath)).fingerprint;
+          const checkpoint = await worktreeCheckpoint(job.worktreePath);
+          job.outputSnapshot = checkpoint.fingerprint;
+          if (!persist && !job.snapshotSources?.length && !job.scopeViolations.length && !scopeNote &&
+              !checkpoint.hasIgnored && !checkpoint.overlap.length && (checkpoint.dirty || checkpoint.headCommit !== job.worktreeBase) &&
+              (createdFreshWorktree || source) && (!res.ok || (job.strictVerification && !verificationSignal?.lastTestPassed))) {
+            job.continuationPolicy = continuationPolicy(args);
+          }
         }
         if (job.strictVerification && (!verificationSignal?.lastTestPassed || verificationSignal.warning ||
             job.scopeViolations.length || scopeNote)) {
@@ -3484,6 +3560,9 @@ function createServer() {
           verificationSignal,
         });
 
+        if (job.continuationPolicy && !res.aborted) {
+          formattedResult.content[0].text += "\n[Retained worktree] Inspect before cleanup. To continue, use subagent_delegate with continueJobId=" + job.id + " and the same original cwd, scope and verification settings.";
+        }
         settleJobOutcome(job, {
           status: jobStatus(res),
           ok: res.ok,
@@ -5128,6 +5207,7 @@ function createServer() {
       }), signalUntilDeadline(requestSignal ?? internalOpts.externalController?.signal, deadlineAt));
       job.upstreamLabels = upstreamArtifacts.map((a) => `${a.jobId}@${a.sha256 || "meta"}`);
 
+      if (reservedRouting.channel !== "local") attachNetwork(job, deadlineAt, 0);
       const runReview = async () => {
         let activeRouting = reservedRouting;
         let localSlotLease = null;
@@ -5147,6 +5227,10 @@ function createServer() {
           }
           job.controller.signal.throwIfAborted();
           const reviewEventHandler = (evt) => {
+            const message = evt.type === "error" ? evt.message : evt.type === "turn.failed" ? evt.error?.message :
+              evt.item?.type === "error" ? evt.item.message : null;
+            if (message) job.network?.observe({ type: "error", message });
+            if (evt.type === "item.started" && evt.item?.type !== "error") job.network?.close(true);
             if (evt.type === "item.completed" && evt.item?.type) {
               const kind = evt.item.type === "command_execution" ? "commandExecution" : evt.item.type;
               const detail =
@@ -5179,7 +5263,23 @@ function createServer() {
               executionAccess(policy, internalOpts.reviewSource.originRepoRoot, {}, activeRouting.channel);
             }
             const hold = activeRouting.channel === "relay" ? reserveRelay(policy, dataDir, options.model) : null;
-            const result = await runReview(options);
+            const run = async () => {
+              job.controller.signal.throwIfAborted();
+              const result = await runReview({ ...options, timeoutMs: remainingTimeMs(deadlineAt) });
+              if (!result.ok && !job.network?.snapshot().reconnecting && networkReason(result.errors?.at(-1))) {
+                job.network?.observe({ type: "error", message: result.errors.at(-1) });
+              }
+              job.network?.close(result.ok);
+              return result;
+            };
+            let result = await run();
+            if (!isUsageLimitFailure(result) && canRetryReview(result, deadlineAt - Date.now(), activeRouting.channel)) {
+              await delayRetry(2000, undefined, { signal: job.controller.signal });
+              job.controller.signal.throwIfAborted();
+              remainingTimeMs(deadlineAt);
+              job.network.retry();
+              result = await run();
+            }
             // CLI reviews report aggregate usage at completion without live token events.
             if (result.usage) job.tokenUsage = jobTokenUsage(result.usage);
             hold?.finish(result.usage);
@@ -5500,7 +5600,7 @@ function createServer() {
       const placeholder = createJob({
         id: jobId,
         scopeSource,
-        deadlineAt: Date.now() + 1000 * (task.timeoutSec ?? (task.kind === "delegate" ? DEFAULT_TURN_TIMEOUT_SEC : 300)),
+        deadlineAt: Date.now() + 1000 * (task.kind === "delegate" ? delegateSeconds(task) : (task.timeoutSec ?? 300)),
         batchId,
         controller,
         kind: task.kind,
@@ -5702,6 +5802,7 @@ function createServer() {
                 verificationCommands: node.task.verificationCommands,
                 isolateCaches: node.task.isolateCaches,
                 budgetReminders: node.task.budgetReminders,
+                networkGraceSec: node.task.networkGraceSec,
                 ...(node.task.protectUi !== undefined ? { protectUi: node.task.protectUi } : {}),
                 ...(node.task.allowedPaths !== undefined ? { allowedPaths: node.task.allowedPaths } : {}),
                 ...(node.task.forbiddenPaths !== undefined ? { forbiddenPaths: node.task.forbiddenPaths } : {}),

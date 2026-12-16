@@ -3,7 +3,7 @@ name: subagent-hub
 description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.7.0
+# Subagent Hub 4.8.0
 
 Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
 
@@ -12,6 +12,11 @@ Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, S
 - For large components, write a small working skeleton, then patch behavior, markup and styles in separate, testable steps. Prefer one substantial write per response. Aim for at most 200–300 new lines or about 10 KB of generated edits, whichever comes first. Use smaller patches for dense code. Keep ordinary small edits together.
 - After an interrupted generation, EOF, timeout or handoff, check the target diff and relevant lines on disk before retrying. Keep completed work, resume at the first missing piece and halve the next patch after a repeated failure. Check outstanding job IDs before requesting any more work. Never replay a whole file or batch just because the stream ended.
 - Near 120–150K context, review context pressure. If needed, compact with a short checkpoint of decisions, paths, completed edits, pending job IDs and remaining checks. Reuse focused excerpts and verify the assembled UI and interactions yourself.
+
+## Time and recovery
+
+- For substantial backend writes with tests, use taskType="complex" and omit timeoutSec for the automatic 1800s budget. Ordinary delegates get 900s. Cloud delegates can recover up to 180s of observed network stalls. An explicit timeoutSec disables that allowance unless networkGraceSec is also supplied.
+- A wait slice ending leaves the task running. Check its job ID. On a terminal failure with [Retained worktree], inspect the diff before cleanup. Continue unfinished work through a single subagent_delegate with continueJobId, the original cwd, scope, verification and permission settings, and a focused prompt. Require new test evidence and independently verify the combined changes. Never silently copy a rejected worktree over the original.
 
 ## Autonomous discovery
 

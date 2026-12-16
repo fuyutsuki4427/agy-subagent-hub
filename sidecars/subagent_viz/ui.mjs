@@ -1,4 +1,4 @@
-export const UI_VERSION = 24;
+export const UI_VERSION = 25;
 
 export function buildUiHtml() {
   return `<!DOCTYPE html>
@@ -2396,6 +2396,29 @@ export function buildUiHtml() {
       tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === state.tab));
     }
 
+    function networkInfo(turn, now = Date.now()) {
+      if (!turn) return '';
+      const n = turn.network;
+      const running = turn.status === 'running';
+      const parts = [];
+      const active = running && n?.reconnecting;
+      const credit = active ? Math.min(n.capMs, n.bankedMs + Math.min(30000, Math.max(0, now - n.windowStart))) : n?.compensationMs || 0;
+      const end = n?.baseDeadlineAt ? n.baseDeadlineAt + credit : turn.deadlineAt;
+      if (running && end) parts.push('剩余 ' + fmtDur(Math.max(0, end - now)));
+      if (n?.count) {
+        const reason = { routing: '工作区路由发现失败', websocket: 'WebSocket 中断', transport: '传输中断',
+          reconnect: '连接重试', https_fallback: '切换至 HTTPS' }[n.reason] || '连接异常';
+        parts.push((active ? '正在重连 · ' : '') + reason + ' · ' + n.count + ' 次连接事件');
+        if (n.reconnects) parts.push('重连 ' + n.reconnects + ' 次');
+        if (credit) parts.push('已补偿 ' + fmtDur(credit));
+      }
+      if (n?.retries) parts.push('审查重试 ' + n.retries + ' 次');
+      if (turn.canContinue) parts.push('已保留工作树 · 可检查后接续');
+      if (turn.continuedFrom) parts.push('接续 ' + String(turn.continuedFrom).slice(0, 8));
+      return parts.length ? '<div class="meta-item"><span class="meta-k">时间与恢复</span><span class="meta-v" style="color:var('
+        + (active ? '--warn' : '--text-dim') + ')">' + esc(parts.join(' · ')) + '</span></div>' : '';
+    }
+
     function commandBadge(step) {
       if (step.exitCode == null || step.exitCode === 0) return { cls: 'b-run', label: '' };
       const state = step.diagnostic?.state;
@@ -2762,7 +2785,7 @@ export function buildUiHtml() {
           if (t.type === 'cmd') tagCls = badge.cls;
           else if (t.type === 'think') tagCls = 'b-purple';
           else if (t.type === 'patch' || t.type === 'diff') tagCls = 'b-ok';
-          else if (t.type === 'steer') tagCls = 'b-warn';
+          else if (t.type === 'steer' || t.type === 'network') tagCls = 'b-warn';
           else if (t.type === 'error') tagCls = 'b-err';
           const roundTag = isMultiTurn && t.turnIndex ? ('<span class="badge b-muted">R' + t.turnIndex + '</span> ') : '';
           return \`
@@ -2861,6 +2884,7 @@ export function buildUiHtml() {
           </div>
           <div class="meta-grid">
             <div class="meta-item"><span class="meta-k">目标模型 / 推理深度</span><span class="meta-v">\${esc(target?.modelShort || sel.modelShort)} · \${esc(target?.reasoningEffort || sel.reasoningEffort || 'high')}</span></div>
+            \${networkInfo(target)}
             \${target?.accountWindow ? '<div class="meta-item"><span class="meta-k">账户窗口变化（非本任务用量）</span><span class="meta-v">5h ' + esc(target.accountWindow.used5hPct ?? '—') + ' / 周 ' + esc(target.accountWindow.usedWeeklyPct ?? '—') + ' 个百分点</span></div>' : ''}
             <div class="meta-item"><span class="meta-k">经过时间 / 累计计算</span><span class="meta-v">\${fmtDur(sel.durationMs)} / \${fmtDur(sel.computeMs)}</span></div>
             <div class="meta-item"><span class="meta-k">操作目标 · 完成 \${sel.completedCount || 0} / 失败或中断 \${sel.failedCount || 0}</span><select class="filter-select" id="job-target" aria-label="选择具体操作任务">\${targetOptions}</select></div>
@@ -3174,7 +3198,7 @@ export function buildUiHtml() {
         data?.summary?.runningJobs,
         data?.summary?.actualCostUsd,
         flows.slice(0, 30).map((f) => [f.id || f.jobId, f.status, f.route, f.turnCount, f.durationMs, f.worktreePath, f.snippetZh ? 1 : 0]),
-        sel ? [sel.id || sel.jobId, sel.status, sel.route, sel.routeReason, sel.activeCancelJobId, sel.activeWorktreeJobId, sel.runningJobIds?.length, sel.quotaUsage?.measured, sel.quotaUsage?.used5hPct, sel.quotaUsage?.usedWeeklyPct, sel.scopeViolationsCount, sel.liveActivity?.ts, sel.liveActivity?.text, sel.liveThinkingSummary, sel.liveProcessSteps?.length, sel.processSteps?.length, sel.interactions?.length, sel.trace?.length, sel.diffStat?.length, sel.changedFiles?.length, sel.hasUntranslated, sel.promptZh ? 1 : 0] : null,
+        sel ? [sel.id || sel.jobId, sel.status, sel.route, sel.routeReason, sel.activeCancelJobId, sel.activeWorktreeJobId, sel.runningJobIds?.length, sel.quotaUsage?.measured, sel.quotaUsage?.used5hPct, sel.quotaUsage?.usedWeeklyPct, sel.scopeViolationsCount, sel.network, sel.deadlineAt, sel.status === "running" ? Math.floor(Date.now() / 5000) : null, sel.liveActivity?.ts, sel.liveActivity?.text, sel.liveThinkingSummary, sel.liveProcessSteps?.length, sel.processSteps?.length, sel.interactions?.length, sel.trace?.length, sel.diffStat?.length, sel.changedFiles?.length, sel.hasUntranslated, sel.promptZh ? 1 : 0] : null,
         state.quota?.fetchedAt,
         state.quota?.gateway?.reachable,
         state.health?.ok,

@@ -676,6 +676,7 @@ export async function startAppServerTurn({
   access = null,
   cacheEnv,
   providerChannel = null,
+  getDeadline,
   eofGraceMs = DEFAULT_EOF_GRACE_MS,
   disposeGraceMs = DEFAULT_DISPOSE_GRACE_MS,
   requestTimeoutMs,
@@ -862,7 +863,7 @@ export async function startAppServerTurn({
             ...(resolvedSummary !== "none" ? { summary: resolvedSummary } : {}),
             ...(outputSchema !== undefined ? { outputSchema } : {}),
           },
-          { ...rpcOptions, idleTimeoutMs }
+          { ...rpcOptions, idleTimeoutMs, getDeadline }
         )
       );
 
@@ -969,7 +970,7 @@ export async function startAppServerTurn({
       ];
       const res = await worker.wire.steerTurn(
         { threadId, expectedTurnId: currentTurnId, input: blocks },
-        { signal: options.signal, deadlineAt: deadline }
+        { signal: options.signal, deadlineAt: getDeadline?.() ?? deadline }
       );
       try {
         onDiagnostic?.({ type: "steered", threadId, turnId: res.turnId });
