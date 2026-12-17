@@ -3,7 +3,7 @@ name: subagent-hub
 description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.9.0
+# Subagent Hub 4.9.1
 
 Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
 
@@ -16,7 +16,7 @@ Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, S
 ## Time and recovery
 
 - For substantial backend writes with tests, use taskType="complex" and omit timeoutSec for the automatic 1800s budget. Ordinary delegates get 900s. Cloud delegates can recover up to 180s of observed network stalls. An explicit timeoutSec disables that allowance unless networkGraceSec is also supplied.
-- A wait slice ending leaves the task running. Check its job ID. On a terminal failure with [Retained worktree], inspect the diff before cleanup. Continue unfinished work through a single subagent_delegate with continueJobId, the original cwd, scope, verification and permission settings, and a focused prompt. Require new test evidence and independently verify the combined changes. Never silently copy a rejected worktree over the original.
+- A wait slice ending leaves the task running. Check its job ID. On a terminal failure with [Retained worktree], inspect the diff before cleanup. Continue unfinished work through a single subagent_delegate with continueJobId, the original cwd, scope, verification and permission settings, and a focused prompt. For [Scope recovery] only, check every listed file against the authorized task. If all qualify, append those exact files in order to the original allowedPaths. Keep the worktree until recovery or explicit discard. Require new test evidence and independently verify the combined changes. Never silently copy a rejected worktree over the original.
 
 ## Autonomous discovery
 

@@ -929,7 +929,7 @@ export async function integrateDetachedWorktree(options) {
   };
 }
 
-async function captureWorktreeTree(worktreePath, dataDir) {
+async function captureWorktreeTree(worktreePath, dataDir, files = null) {
   const canonicalWorktree = path.resolve(worktreePath);
   const gitIndexProbe = await runGitCapture(canonicalWorktree, ["rev-parse", "--git-path", "index"]);
   const rawIndexPath = gitIndexProbe.ok ? gitIndexProbe.stdout.trim() : "";
@@ -937,14 +937,19 @@ async function captureWorktreeTree(worktreePath, dataDir) {
   if (!resolvedIndexPath) throw new Error("Cannot locate the worktree index while capturing seed tree");
   const tempIndexPath = path.join(path.resolve(dataDir), `.tmp-seed-idx-${process.pid}-${randomUUID().slice(0, 8)}`);
   try {
-    fs.copyFileSync(resolvedIndexPath, tempIndexPath);
+    const extraEnv = { GIT_INDEX_FILE: tempIndexPath };
+    if (files) {
+      const base = await runGitBuffer(canonicalWorktree, ["read-tree", "HEAD"], { extraEnv });
+      if (!base.ok) throw Error("Cannot initialize recovery index");
+    } else {
+      fs.copyFileSync(resolvedIndexPath, tempIndexPath);
+    }
     const disabledHooksDir = path.resolve(dataDir, ".disabled-hooks");
     fs.mkdirSync(disabledHooksDir, { recursive: true });
     const wtFilterFlags = await collectFilterDisableFlags(canonicalWorktree);
     const wtSafetyFlags = ["-c", `core.hooksPath=${disabledHooksDir}`, ...wtFilterFlags];
-    const addRes = await runGitBuffer(canonicalWorktree, [...wtSafetyFlags, "add", "-A"], {
-      extraEnv: { GIT_INDEX_FILE: tempIndexPath },
-    });
+    const addRes = await runGitBuffer(canonicalWorktree,
+      [...wtSafetyFlags, "--literal-pathspecs", "add", "-A", "--", ...(files ?? [])], { extraEnv });
     if (!addRes.ok) {
       throw new Error(`Failed to stage seeded worktree tree: ${addRes.stderr.trim().slice(0, 500)}`);
     }
@@ -960,6 +965,41 @@ async function captureWorktreeTree(worktreePath, dataDir) {
       fs.rmSync(tempIndexPath, { force: true });
     } catch {}
   }
+}
+
+// Keep the rejected bytes out of the live diff. A private ref lives only as long
+// as this linked worktree, including across process restarts and Git GC.
+export async function saveScopeRecovery(root, dataDir, jobId, files) {
+  const key = normalizeCwdKey(root);
+  let bytes = 0;
+  for (const file of files) {
+    const check = verifyParentAncestorsInsideRepo(root, key, file);
+    if (!check.ok) throw Error(check.reason);
+    const stat = fs.lstatSync(check.targetAbs);
+    if (!stat.isFile() || (bytes += stat.size) > 8 * 1024 * 1024) throw Error("Expected regular files up to 8 MiB total");
+  }
+  const checkpoint = await worktreeCheckpoint(root);
+  if (checkpoint.overlap.length || checkpoint.hasIgnored) throw Error("Ignored or overlapping edits");
+  const tree = await captureWorktreeTree(root, dataDir, files);
+  if ((await worktreeCheckpoint(root)).fingerprint !== checkpoint.fingerprint) throw Error("Unstable recovery snapshot");
+  const pin = await runGitBuffer(root, ["update-ref", "refs/worktree/hub-recovery/" + jobId, tree]);
+  if (!pin.ok) throw Error("Could not retain recovery tree");
+  return { tree, files };
+}
+
+export async function restoreScopeRecovery(root, { tree, files }, fingerprint) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) throw Error("Invalid recovery tree");
+  const diff = ["--literal-pathspecs", "diff", "--no-renames", "--no-ext-diff", "--no-textconv"];
+  const refs = ["HEAD", tree, "--", ...files];
+  const names = await runGitBuffer(root, [...diff, "--name-only", "-z", ...refs]);
+  const changed = names.stdout.toString().split("\0").filter(Boolean);
+  if (!names.ok || changed.length !== files.length || changed.some(file => !files.includes(file)))
+    throw Error("Recovery file list mismatch");
+  const patch = await runGitBuffer(root, [...diff, "--src-prefix=a/", "--dst-prefix=b/", "--binary", "--full-index", ...refs]);
+  if (!patch.ok || !patch.stdout.length || (await worktreeCheckpoint(root)).fingerprint !== fingerprint)
+    throw Error("Recovery snapshot unavailable or worktree changed");
+  const result = await runGitBuffer(root, ["apply", "--binary", "--whitespace=nowarn", "-"], { inputBuffer: patch.stdout });
+  if (!result.ok) throw Error("Recovery patch did not apply cleanly");
 }
 
 export async function seedWorktree({ target, sources, steps = null, dataDir }) {

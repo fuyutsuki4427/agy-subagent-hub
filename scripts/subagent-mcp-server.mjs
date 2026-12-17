@@ -51,6 +51,8 @@ import {
   resolveSubdirInWorktree,
   resolveWorktreesRoot,
   revertScopedViolations,
+  saveScopeRecovery,
+  restoreScopeRecovery,
   seedWorktree,
   worktreeCheckpoint,
 } from "./git-worktree.mjs";
@@ -251,7 +253,7 @@ const TOOLS = [
         },
         worktreePolicy: { type: "string", enum: ["required", "preferred", "off"], description: "Only preferred permits an explicit direct-write fallback when no Git HEAD exists." },
         ...delegateOptions,
-        continueJobId: { type: "string", description: "Continue a retained worktree from a failed writer with original cwd, scope and checks." },
+        continueJobId: { type: "string", description: "Reuse settings. For [Scope recovery] append only approved listed files to allowedPaths in order." },
         strictVerification: { type: "boolean", description: "Require successful test evidence, including a red-to-green pair for tdd-hardening, before integration." },
         protectUi: {
           type: "boolean",
@@ -263,7 +265,7 @@ const TOOLS = [
           type: "array",
           items: { type: "string" },
           description:
-            "Optional repo/cwd-relative path globs (e.g. ['src/server/**', 'tests/**']) restricting which files Codex may edit in workspace-write mode.",
+            "Relative write scope. Existing directories are recursive. Use dir/** for new directories.",
         },
         forbiddenPaths: {
           type: "array",
@@ -535,7 +537,7 @@ const TOOLS = [
               strictVerification: { type: "boolean" },
               dependencyMode: { type: "string", enum: ["context", "snapshot", "review"] },
               protectUi: { type: "boolean", default: true },
-              allowedPaths: { type: "array", items: { type: "string" } },
+              allowedPaths: { type: "array", items: { type: "string" }, description: "Existing directories are recursive. Use dir/** for new directories." },
               forbiddenPaths: { type: "array", items: { type: "string" } },
               allowUiPaths: { type: "array", items: { type: "string" } },
               onViolation: { type: "string", enum: ["warn", "revert", "fail"], default: "warn" },
@@ -1120,6 +1122,22 @@ async function awaitWithSignal(operation, signal) {
   }
 }
 
+// Bind recovery to the original options plus exact cwd-relative files, never new globs.
+async function prepareScopeRecovery(job, violations, before, diff, cwd, allowedPaths, dataDir) {
+  if (job.snapshotSources?.length || before?.head !== job.worktreeBase || diff.headAfter !== job.worktreeBase ||
+      !diff.snapshotBased || violations.some(v => v.reason !== "outside_allowed")) return null;
+  const candidates = violations.filter(v => !/(^|\/)gen\/schemas\/(desktop|windows)-schema\.json$/.test(v.path));
+  if (!candidates.length || candidates.some(v => v.oldPath || v.committedInTurn ||
+      !["M", "A", "??"].includes(v.status) || before.entries.has(v.path))) return null;
+
+  const files = candidates.map(v => v.path);
+  const extra = files.map(file => path.relative(cwd, path.join(diff.repoRoot, file)).split(path.sep).join("/"));
+  if (extra.some(p => !p || p !== p.trim() || isOutsideRelativePath(p) || /[?*\\:\x00-\x1f]/.test(p))) return null;
+  buildScopePolicy({ allowedPaths: [...allowedPaths, ...extra] });
+  const saved = await saveScopeRecovery(diff.repoRoot, dataDir, job.id, files);
+  return { ...saved, extra };
+}
+
 function continuationPolicy(args) {
   const scope = [args.allowedPaths, args.forbiddenPaths, args.allowUiPaths, args.protectUi !== false,
     args.onViolation, args.contractFiles, args.verificationMode ?? "auto", args.verificationCommands,
@@ -1580,6 +1598,10 @@ function createServer() {
     }
   };
 
+  const worktreeWriters = key => stateStore.loadJobs().filter(record => record.sandbox === "workspace-write" &&
+    record.worktreePath && normalizeCwdKey(record.worktreePath) === key)
+    .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+
   const assertWorktreeIdle = (worktreePath) => {
     const key = normalizeCwdKey(worktreePath);
     const usesWorktree = (record) => record.worktreePath && normalizeCwdKey(record.worktreePath) === key;
@@ -1723,6 +1745,8 @@ function createServer() {
     deadlineAt: job.network?.deadline() ?? job.deadlineAt ?? null,
     network: job.network?.snapshot(),
     continuationPolicy: job.continuationPolicy,
+    continuationScope: job.continuationScope,
+    scopeRecovery: job.scopeRecovery,
     continuedFrom: job.continuedFrom,
     timings: job.timings ?? null,
     phase: job.phase,
@@ -2461,9 +2485,7 @@ function createServer() {
       }
       if (worktreeLock) assertWorktreeIdle(worktreePath);
       if (source) {
-        const latest = stateStore.loadJobs().filter(r => r.sandbox === "workspace-write" && r.worktreePath &&
-          normalizeCwdKey(r.worktreePath) === normalizeCwdKey(worktreePath))
-          .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))[0];
+        const latest = worktreeWriters(normalizeCwdKey(worktreePath))[0];
         if (latest?.jobId !== source.jobId || latest.outputSnapshot !== source.outputSnapshot)
           throw Error("Only the latest unchanged worktree writer can be continued");
         internalOpts = { ...internalOpts, continuation: source };
@@ -3110,8 +3132,9 @@ function createServer() {
         const effectiveScopePolicy = initialScopePolicy.active
           ? buildScopePolicy({
               protectUi,
-              allowedPaths: args.allowedPaths,
-              forbiddenPaths: args.forbiddenPaths,
+              cwd: source?.continuationScope ? undefined : runCwd,
+              allowedPaths: source?.continuationScope?.allowedPaths ?? args.allowedPaths,
+              forbiddenPaths: source?.continuationScope?.forbiddenPaths ?? args.forbiddenPaths,
               allowUiPaths: args.allowUiPaths,
               onViolation: args.onViolation,
               cwdRelPrefix: cwdRelPrefix && !isOutsideRelativePath(cwdRelPrefix) ? cwdRelPrefix : "",
@@ -3140,6 +3163,14 @@ function createServer() {
           if ((await worktreeCheckpoint(job.worktreePath)).fingerprint !== source.outputSnapshot)
             throw Error("Worktree changed while preparing continuation");
           appendTrace(job, "worktree", "Continuing verified snapshot from " + source.jobId);
+          if (source.scopeRecovery) {
+            if (evaluatePathScope(source.scopeRecovery.files, effectiveScopePolicy).length)
+              throw Error("Recovery files are outside the approved scope");
+            job.controller.signal.throwIfAborted();
+            remainingTimeMs(deadlineAt);
+            await restoreScopeRecovery(job.worktreePath, source.scopeRecovery, source.outputSnapshot);
+            appendTrace(job, "worktree", "Restored explicitly approved files for fresh verification");
+          }
         }
         const effectivePrompt = composeGuardedPrompt((source
           ? "Continue the partial edits already on disk. Inspect the diff before editing, avoid repeating side effects and run fresh verification.\n"
@@ -3377,6 +3408,14 @@ function createServer() {
                   (effectiveScopePolicy.onViolation === "revert" || effectiveScopePolicy.onViolation === "fail") &&
                   Boolean(job.worktreePath);
                 if (shouldRevertInWorktree) {
+                  if (!persist && createdFreshWorktree && effectiveScopePolicy.onViolation === "fail") {
+                    try {
+                      job.scopeRecovery = await prepareScopeRecovery(job, violations, beforeGitSnapshot, gitInfo,
+                        runCwd, args.allowedPaths, config.dataDir);
+                    } catch (err) {
+                      appendTrace(job, "scope_violation", "Recovery unavailable: " + err.message);
+                    }
+                  }
                   revertResult = await revertScopedViolations({
                     repoRoot: gitInfo.repoRoot,
                     violations,
@@ -3434,6 +3473,13 @@ function createServer() {
                   revertResult.skipped = violations.map(({ path }) => ({ path, reason: "skippedSharedWorkspace" }));
                 }
                 job.scopeViolations = violations;
+                if (job.scopeRecovery && (scopeNote || revertResult.skipped.length ||
+                    violations.length !== job.scopeRecovery.files.length ||
+                    !job.scopeRecovery.files.every(file => violations.some(v => v.path === file) &&
+                      revertResult.reverted.some(v => v.path === file) &&
+                      !gitInfo.allChangedFiles.some(v => v.path === file || v.oldPath === file)))) {
+                  job.scopeRecovery = null;
+                }
                 job.scopeAudit = { detected, ...revertResult, schemas };
                 scopeReport = {
                   schemas,
@@ -3469,7 +3515,7 @@ function createServer() {
           }
 
           // Auto-clean freshly created empty detached worktree if an ephemeral turn failed or was cancelled with 0 changes
-          if (!persist && createdFreshWorktree && !res.ok && job.worktreePath && job.originRepoRoot) {
+          if (!persist && createdFreshWorktree && !res.ok && !job.scopeRecovery && job.worktreePath && job.originRepoRoot) {
             const changedTotal = gitInfo?.allChangedFiles?.length ?? gitInfo?.changedFiles?.length ?? 0;
             if (gitInfo && changedTotal === 0 && gitInfo.headAfter === job.worktreeBase) {
               const cleaned = await removeDetachedWorktree({
@@ -3492,10 +3538,15 @@ function createServer() {
         if (job.worktreePath && sandbox === "workspace-write") {
           const checkpoint = await worktreeCheckpoint(job.worktreePath);
           job.outputSnapshot = checkpoint.fingerprint;
-          if (!persist && !job.snapshotSources?.length && !job.scopeViolations.length && !scopeNote &&
-              !checkpoint.hasIgnored && !checkpoint.overlap.length && (checkpoint.dirty || checkpoint.headCommit !== job.worktreeBase) &&
+          if (!persist && !job.snapshotSources?.length && (!job.scopeViolations.length || job.scopeRecovery) && !scopeNote &&
+              !checkpoint.hasIgnored && !checkpoint.overlap.length && (job.scopeRecovery || checkpoint.dirty || checkpoint.headCommit !== job.worktreeBase) &&
               (createdFreshWorktree || source) && (!res.ok || (job.strictVerification && !verificationSignal?.lastTestPassed))) {
-            job.continuationPolicy = continuationPolicy(args);
+            const extra = job.scopeRecovery?.extra ?? [];
+            job.continuationPolicy = continuationPolicy(extra.length ? { ...args, allowedPaths: [...args.allowedPaths, ...extra] } : args);
+            job.continuationScope = {
+              allowedPaths: [...effectiveScopePolicy.rawAllowed, ...extra],
+              forbiddenPaths: effectiveScopePolicy.rawForbidden,
+            };
           }
         }
         if (job.strictVerification && (!verificationSignal?.lastTestPassed || verificationSignal.warning ||
@@ -3566,7 +3617,11 @@ function createServer() {
         });
 
         if (job.continuationPolicy && !res.aborted) {
-          formattedResult.content[0].text += "\n[Retained worktree] Inspect before cleanup. To continue, use subagent_delegate with continueJobId=" + job.id + " and the same original cwd, scope and verification settings.";
+          formattedResult.content[0].text += "\n[Retained worktree] Inspect before cleanup. To continue, use subagent_delegate with continueJobId=" + job.id +
+            (job.scopeRecovery
+              ? "\n[Scope recovery] Changes rolled back. Only if authorized, append exactly these files in order to original allowedPaths: " +
+                JSON.stringify(job.scopeRecovery.extra) + ". Keep all other settings and cwd unchanged. Inspect restored edits and rerun verification."
+              : " and the same original cwd, scope and verification settings.");
         }
         settleJobOutcome(job, {
           status: jobStatus(res),
@@ -4679,10 +4734,10 @@ function createServer() {
         }
       }
 
-      const writers = stateStore.loadJobs().filter((record) => record.sandbox === "workspace-write" &&
-        record.worktreePath && normalizeCwdKey(record.worktreePath) === targetKey)
-        .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+      const writers = worktreeWriters(targetKey);
       const latest = writers[0];
+      if (mode !== "check" && writers.some(writer => writer.scopeRecovery) && !latest?.ok)
+        throw Error("Scope recovery requires a successful continuation before integration.");
       const enforce = mode !== "check" && writers.some((record) => record.strictVerification);
       if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
           latest.verificationSignal?.lastTestPassed !== true || latest.verificationSignal.warning)) {
@@ -4829,6 +4884,8 @@ function createServer() {
 
       // Guard against silent loss of committed worktree revisions or failed inspection when force=false
       if (args.force !== true && fs.existsSync(worktreePath)) {
+        if (worktreeWriters(targetKey)[0]?.scopeRecovery)
+          throw Error("Pending scope recovery. Continue first or explicitly discard with force: true.");
         const inspection = await inspectWorktreeChanges({ worktreePath, worktreeBase });
         if (inspection.inspectionFailed) {
           throw new Error(

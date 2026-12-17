@@ -397,6 +397,11 @@ if (process.argv.includes("--mock-app-server")) {
             },
           });
         }
+        if (textInput.includes("[CAPTURE_EDIT]")) {
+          for (const file of ["commit.rs", "store.rs", "tests.rs"]) {
+            fs.writeFileSync(path.join(t.cwd, "src-tauri/src/continuous_capture", file), "edited " + file + "\n");
+          }
+        }
         if (textInput.includes("[BUILD_TAURI]")) {
           const out = process.env.CARGO_TARGET_DIR || path.join(t.cwd, "src-tauri/target");
           fs.mkdirSync(out, { recursive: true });
@@ -2157,6 +2162,9 @@ ${cargo}"`;
     await test("Isolated Cargo output, restored Tauri schemas, deny rules and audit retention", async () => {
       const cwd = path.join(integrationRoot, "tauri");
       const dir = path.join(cwd, "src-tauri");
+      const capture = "src-tauri/src/continuous_capture";
+      fs.mkdirSync(path.join(cwd, capture), { recursive: true });
+      for (const file of ["commit.rs", "store.rs"]) fs.writeFileSync(path.join(cwd, capture, file), "old\n");
       fs.mkdirSync(path.join(dir, "gen/schemas"), { recursive: true });
       for (const file of ["Cargo.toml", "build.rs", "tauri.conf.json", "gen/schemas/desktop-schema.json", "gen/schemas/windows-schema.json"]) {
         fs.writeFileSync(path.join(dir, file), "baseline");
@@ -2167,6 +2175,52 @@ ${cargo}"`;
       git(["-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-m", "base"], { cwd });
       const task = { cwd, prompt: "[BUILD_TAURI] [EDIT_FILE]", model: "sol", worktree: true,
         sandbox: "workspace-write", strictVerification: true, allowedPaths: ["app.txt"], onViolation: "fail", waitMs: 15000 };
+      const edit = { ...task, prompt: "[BUILD_TAURI] [CAPTURE_EDIT]" };
+      const scoped = buildScopePolicy({ cwd: dir, cwdRelPrefix: "src-tauri", protectUi: true,
+        allowedPaths: ["src/continuous_capture", "missing", "build.rs"] });
+      assert.deepEqual(scoped.rawAllowed, ["src/continuous_capture/**", "missing", "build.rs"]);
+      assert.deepEqual(evaluatePathScope([capture + "/sub/ok.rs", capture + "/bad.vue",
+        "src-tauri/missing/new.rs", "src-tauri/src/continuous_capture_extra/file.rs"], scoped)
+        .map(v => v.reason), ["forbidden", "outside_allowed", "outside_allowed"]);
+      const directory = await client.callTool("subagent_delegate", { ...edit, allowedPaths: [capture] });
+      assert.equal(directory.isError, false, directory.content[0].text);
+      assert.match(directory.content[0].text, /continuous_capture\/\*\*/);
+      const forbidden = await client.callTool("subagent_delegate", { ...edit, allowedPaths: ["src-tauri/src"], forbiddenPaths: [capture] });
+      assert.equal(forbidden.isError, true);
+      assert.doesNotMatch(forbidden.content[0].text, /continueJobId=/);
+      const rejected = await client.callTool("subagent_delegate", edit);
+      const details = rejected.content[0].text;
+      assert.equal(rejected.isError, true);
+      assert.match(details, /\[Scope recovery\]/, details);
+      const files = JSON.parse(details.match(/in order to original allowedPaths: (\[.*?\])/)[1]);
+      assert.deepEqual([...files].sort(), ["commit.rs", "store.rs", "tests.rs"].map(name => capture + "/" + name));
+      const checkout = details.match(/Worktree: ([^\]\n]+)/)[1];
+      const status = cwd => git(["status", "--porcelain"], { cwd, stdio: "pipe", encoding: "utf8" }).trim();
+      assert.equal(status(checkout), "");
+      const retry = { ...task, prompt: "[BUILD_TAURI] verify restored files", continueJobId: details.match(/continueJobId=([\w-]+)/)[1],
+        allowedPaths: [...task.allowedPaths, ...files] };
+      const cleanup = await client.callTool("subagent_worktree_cleanup", { jobId: retry.continueJobId });
+      assert.match(cleanup.content[0].text, /Pending scope recovery/);
+      for (const change of [{ allowedPaths: [capture + "/**"] }, { strictVerification: false }, { allowedPaths: task.allowedPaths }]) {
+        const refused = await client.callTool("subagent_delegate", { ...retry, ...change });
+        assert.match(refused.content[0].text, /matching original cwd/);
+      }
+      const restored = await client.callTool("subagent_delegate", retry);
+      assert.equal(restored.isError, false, restored.content[0].text);
+      for (const name of files) {
+        assert.equal(fs.readFileSync(path.join(checkout, name), "utf8").trim(), "edited " + path.basename(name));
+      }
+      assert.equal(status(cwd), "");
+      const mixed = await client.callTool("subagent_delegate", { ...edit, prompt: edit.prompt + " [EDIT_FILE]" });
+      const mixedText = mixed.content[0].text;
+      assert.match(mixedText, /\[Scope recovery\]/);
+      const mixedDir = mixedText.match(/Worktree: ([^\]\n]+)/)[1];
+      assert.equal(status(mixedDir), "?? app.txt");
+      fs.writeFileSync(path.join(mixedDir, "app.txt"), "changed externally");
+      const changed = await client.callTool("subagent_delegate", { ...retry,
+        continueJobId: mixedText.match(/continueJobId=([\w-]+)/)[1] });
+      assert.match(changed.content[0].text, /worktree changed/i);
+      assert.equal(status(mixedDir), "?? app.txt");
       const result = await client.callTool("subagent_delegate", task);
       const msg = result.content[0].text;
       assert.equal(result.isError, false, msg);

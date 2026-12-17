@@ -246,6 +246,8 @@ function sanitizePersistedJob(raw) {
     deadlineAt: Number.isFinite(raw.deadlineAt) ? raw.deadlineAt : null,
     network: raw.network ?? null,
     continuationPolicy: typeof raw.continuationPolicy === "string" ? raw.continuationPolicy : null,
+    continuationScope: raw.continuationScope ?? null,
+    scopeRecovery: raw.scopeRecovery ?? null,
     continuedFrom: typeof raw.continuedFrom === "string" ? raw.continuedFrom : null,
     timings: raw.timings ?? null,
     phase: typeof raw.phase === "string" ? raw.phase : null,

@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.9.0)
+# AGY Subagent Hub (`subagent-hub` v4.9.1)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,12 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.9.1 目录范围与越界恢复
+
+- 派单前，Hub 在实际执行目录中检查 `allowedPaths` 和 `forbiddenPaths`。已存在的普通目录（例如 `src-tauri/src/continuous_capture`）自动按 `/**` 匹配。新目录请显式写 `dir/**`。普通文件仍精确匹配，目录识别不跟随符号链接，也不扩展 `allowUiPaths`。续接沿用首次确定的范围。
+- 独立临时工作树因 `onViolation: "fail"` 失败时，Hub 仍回滚越界文件。若结果同时显示 `[Scope recovery]` 和 `continueJobId`，已回滚的普通文件可恢复。先对照原需求核实每个文件，再把提示中的文件按原顺序追加到原 `allowedPaths`，单独调用 `subagent_delegate`。保留原 cwd、禁写规则、验证与权限配置。禁止用通配符替代清单。续接会检查工作树指纹，恢复改动后需重新审查和测试。
+- 恢复限于白名单遗漏导致的新增或修改，合计最多 8 MiB，追加后的清单仍须符合范围限制。禁写命中、共享目录、持久会话、组合快照、工作树中有忽略文件或暂存冲突等情形不提供该入口。生成的 Tauri schema 仍单独处理。Git 对象由工作树私有引用保留，清理工作树后不再提供恢复。待恢复时普通清理会被拒绝，确认放弃才可用 `force: true`。
 
 ## 4.9.0 需求任务树与 Luna 观察
 

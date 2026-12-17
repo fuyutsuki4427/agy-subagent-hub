@@ -1,6 +1,7 @@
 import { auditInstructions } from "./audit-policy.mjs";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import fs from "node:fs";
 import { readValidatedLocalContractFiles } from "./local-path-guard.mjs";
 
 export const UI_PROTECTED_PATTERNS = Object.freeze([
@@ -263,9 +264,22 @@ export function normalizeViolationAction(raw) {
   return normalized;
 }
 
-/**
- * Build a validated write-scope & UI-protection policy.
- */
+// Resolve once, before dispatch. A missing path stays literal even if the worker creates it.
+function expandDirectories(patterns, cwd) {
+  if (!cwd) return patterns;
+  return patterns.map(pattern => {
+    if (/[?*]/.test(pattern)) return pattern;
+    let current = cwd;
+    for (const segment of pattern.split("/")) {
+      if (!segment || segment === "." || segment.toLowerCase() === ".git") return pattern;
+      current = path.join(current, segment);
+      const stat = fs.lstatSync(current, { throwIfNoEntry: false });
+      if (!stat?.isDirectory() || stat.isSymbolicLink()) return pattern;
+    }
+    return pattern + "/**";
+  });
+}
+
 export function buildScopePolicy({
   protectUi = false,
   allowedPaths,
@@ -273,10 +287,11 @@ export function buildScopePolicy({
   allowUiPaths,
   onViolation = "warn",
   cwdRelPrefix = "",
+  cwd,
 } = {}) {
   const uiProtected = protectUi === true;
-  const rawAllowed = validatePathPatterns(allowedPaths, "allowedPaths");
-  const rawForbidden = validatePathPatterns(forbiddenPaths, "forbiddenPaths");
+  const rawAllowed = expandDirectories(validatePathPatterns(allowedPaths, "allowedPaths"), cwd);
+  const rawForbidden = expandDirectories(validatePathPatterns(forbiddenPaths, "forbiddenPaths"), cwd);
   const rawAllowUi = validatePathPatterns(allowUiPaths, "allowUiPaths");
   const action = normalizeViolationAction(onViolation);
   const cleanPrefix = toMatchPath(cwdRelPrefix).replace(/\/+$/, "");
