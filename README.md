@@ -315,6 +315,7 @@ git clone https://github.com/fuyutsuki4427/agy-subagent-hub.git "$HOME\.gemini\c
 | `CODEX_QUOTA_RESERVE_WEEKLY_PCT` | `5` | 周额度安全保留水位（%） |
 | `CODEX_QUOTA_ESTIMATE_SCALE` | `1.0` | 调整任务预估权重，不改变服务端额度 |
 | `CODEX_QUOTA_PREFLIGHT_MAX_AGE_MS` | `30000` | 派单前允许复用的额度缓存时长 |
+| `CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA` | `true` | 订阅路线的 Sol 是否升级为 GPT-6.3 Astra。中转路线仍保持 GPT-6.2 Sol。面板开关会写入共享路由设置 |
 | `CODEX_PRICE_MULTIPLIER` | `0.15` | Relay 通道估算费用倍率 |
 | `PORT` | `3789` | 独立预览监听 `127.0.0.1`；`0` 由系统分配端口 |
 | `SUBAGENT_VIZ_TOKEN` | 随机生成 | 独立预览页面使用的 API 请求校验值，不用于把调度台开放到公网 |

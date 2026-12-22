@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+
 /**
  * Subscription-first model routing, dual-route Astra support, audit defaults, and
  * pre-dispatch 5h/weekly quota sufficiency estimation for subagent-hub.
@@ -43,6 +46,7 @@ export const DEFAULT_RESERVE_5H_PCT = 10;
 export const DEFAULT_RESERVE_WEEKLY_PCT = 5;
 export const DEFAULT_ESTIMATE_SCALE = 1.0;
 export const DEFAULT_PREFLIGHT_MAX_AGE_MS = 30_000;
+export const DEFAULT_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA = true;
 
 const MODEL_WEIGHT_BY_FAMILY = Object.freeze({
   sol: 1.0,
@@ -189,10 +193,12 @@ export function taskProfile({ taskType, kind = "delegate", preset, model, route 
 }
 
 export function nextSolAttempt(channel, model, effort) {
-  if (!["subscription", "relay"].includes(channel) ||
-      model !== (channel === "relay" ? DEFAULT_RELAY_MODEL : DEFAULT_SUBSCRIPTION_MODEL)) return null;
+  if (!["subscription", "relay"].includes(channel)) return null;
+  const upgradedSubscriptionSol = channel === "subscription" && model === ASTRA_SUBSCRIPTION_MODEL;
+  if (!upgradedSubscriptionSol && model !== (channel === "relay" ? DEFAULT_RELAY_MODEL : DEFAULT_SUBSCRIPTION_MODEL)) return null;
   if (effort === "low") return { model, effort: "medium" };
   if (effort === "medium") return { model, effort: "high" };
+  if (upgradedSubscriptionSol && effort === "high") return null;
   if (effort === "high") return {
     model: channel === "relay" ? ASTRA_RELAY_MODEL : ASTRA_SUBSCRIPTION_MODEL, effort: "medium",
   };
@@ -226,6 +232,15 @@ export function resolveRoutingConfig(env = process.env) {
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
 
+  let fileSetting;
+  const settingsFile = typeof env?.CODEX_ROUTING_SETTINGS_FILE === "string" && env.CODEX_ROUTING_SETTINGS_FILE.trim()
+    ? path.resolve(env.CODEX_ROUTING_SETTINGS_FILE.trim()) : null;
+  if (settingsFile) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
+      fileSetting = parsed?.subscriptionSolUpgradeToAstra;
+    } catch {}
+  }
   return {
     reserve5hPct: parseBoundedNumber(env?.CODEX_QUOTA_RESERVE_5H_PCT, DEFAULT_RESERVE_5H_PCT, 0, 100),
     reserveWeeklyPct: parseBoundedNumber(env?.CODEX_QUOTA_RESERVE_WEEKLY_PCT, DEFAULT_RESERVE_WEEKLY_PCT, 0, 100),
@@ -234,7 +249,17 @@ export function resolveRoutingConfig(env = process.env) {
       parseBoundedNumber(env?.CODEX_QUOTA_PREFLIGHT_MAX_AGE_MS, DEFAULT_PREFLIGHT_MAX_AGE_MS, 0, 300_000)
     ),
     allowedSubscriptionPlans: allowedSubscriptionPlans.length > 0 ? allowedSubscriptionPlans : ["plus"],
+    subscriptionSolUpgradeToAstra: fileSetting === undefined
+      ? (env?.CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA === undefined
+        ? DEFAULT_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA
+        : /^(1|true|yes|on)$/i.test(String(env.CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA).trim()))
+      : fileSetting === true,
   };
+}
+
+export function resolveSubscriptionModel(spec, config = resolveRoutingConfig()) {
+  if (config?.subscriptionSolUpgradeToAstra && spec?.family === "sol") return ASTRA_SUBSCRIPTION_MODEL;
+  return spec?.officialModel ?? spec?.relayModel;
 }
 
 export function normalizeRoute(rawRoute) {
@@ -731,9 +756,11 @@ export function decideTaskRoute({
     };
   }
 
+  const canUseSubscription = requestedRoute !== "relay" && spec.explicitChannel !== "relay";
+  const effectiveSubscriptionModel = canUseSubscription ? resolveSubscriptionModel(spec, config) : spec.officialModel;
   const estimate = estimateTaskQuotaCost(
     {
-      family: spec.family,
+      family: canUseSubscription && config.subscriptionSolUpgradeToAstra && spec.family === "sol" ? "astra" : spec.family,
       reasoningEffort,
       sandbox,
       preset,
@@ -766,7 +793,7 @@ export function decideTaskRoute({
       model: spec.relayModel,
       requestedModel: spec.requested,
       requestedRoute,
-      preferredOfficialModel: spec.officialModel,
+      preferredOfficialModel: effectiveSubscriptionModel,
       fallbackRelayModel: spec.relayModel,
       reason,
       reasonDetail:
@@ -797,7 +824,7 @@ export function decideTaskRoute({
       model: spec.relayModel,
       requestedModel: spec.requested,
       requestedRoute,
-      preferredOfficialModel: spec.officialModel,
+      preferredOfficialModel: effectiveSubscriptionModel,
       fallbackRelayModel: spec.relayModel,
       reason: subStatus.ineligibleReason,
       reasonDetail: unknown ? "Could not determine subscription status; using my-codex relay." :
@@ -822,7 +849,7 @@ export function decideTaskRoute({
       model: spec.relayModel,
       requestedModel: spec.requested,
       requestedRoute,
-      preferredOfficialModel: spec.officialModel,
+      preferredOfficialModel: effectiveSubscriptionModel,
       fallbackRelayModel: spec.relayModel,
       reason: "ordinary_usage_disallowed",
       reasonDetail: "Official Plus ordinary usage is disallowed or rate limit already reached; falling back to my-codex.",
@@ -839,10 +866,10 @@ export function decideTaskRoute({
     if (requestedRoute === "subscription") {
       return {
         channel: "subscription",
-        model: spec.officialModel,
+        model: effectiveSubscriptionModel,
         requestedModel: spec.requested,
         requestedRoute,
-        preferredOfficialModel: spec.officialModel,
+        preferredOfficialModel: effectiveSubscriptionModel,
         fallbackRelayModel: spec.relayModel,
         reason: "explicit_route_subscription_unverified_quota",
         reasonDetail: "Plus account confirmed; rate-limit window unavailable but route='subscription' was explicitly requested.",
@@ -858,7 +885,7 @@ export function decideTaskRoute({
       model: spec.relayModel,
       requestedModel: spec.requested,
       requestedRoute,
-      preferredOfficialModel: spec.officialModel,
+      preferredOfficialModel: effectiveSubscriptionModel,
       fallbackRelayModel: spec.relayModel,
       reason: "quota_unavailable",
       reasonDetail: "Could not verify official Plus 5h/weekly remaining quota; failing safe to my-codex relay.",
@@ -879,14 +906,14 @@ export function decideTaskRoute({
     }
     return {
       channel: "subscription",
-      model: spec.officialModel,
+      model: effectiveSubscriptionModel,
       requestedModel: spec.requested,
       requestedRoute,
-      preferredOfficialModel: spec.officialModel,
+      preferredOfficialModel: effectiveSubscriptionModel,
       fallbackRelayModel: spec.relayModel,
       reason: quotaSufficient ? "explicit_route_subscription" : "explicit_route_subscription_low_quota",
       reasonDetail: quotaSufficient
-        ? `Explicit Plus subscription route (${spec.officialModel}); estimated ${estimate.estimated5hPct}% 5h / ${estimate.estimatedWeeklyPct}% wk.`
+        ? `Explicit Plus subscription route (${effectiveSubscriptionModel}); estimated ${estimate.estimated5hPct}% 5h / ${estimate.estimatedWeeklyPct}% wk.`
         : `Explicit Plus subscription route forced despite low remaining buffer (effective 5h=${effectiveRemaining5hPct ?? "N/A"}%, wk=${effectiveRemainingWeeklyPct ?? "N/A"}%).`,
       sufficientForSubscription: quotaSufficient,
       estimate,
@@ -900,10 +927,10 @@ export function decideTaskRoute({
   if (quotaSufficient) {
     return {
       channel: "subscription",
-      model: spec.officialModel,
+      model: effectiveSubscriptionModel,
       requestedModel: spec.requested,
       requestedRoute,
-      preferredOfficialModel: spec.officialModel,
+      preferredOfficialModel: effectiveSubscriptionModel,
       fallbackRelayModel: spec.relayModel,
       reason: "plus_subscription_sufficient",
       reasonDetail: `Plus quota sufficient (effective 5h ${effectiveRemaining5hPct ?? "N/A"}% >= est ${estimate.estimated5hPct}% + reserve ${config.reserve5hPct}%; weekly ${effectiveRemainingWeeklyPct ?? "N/A"}% >= est ${estimate.estimatedWeeklyPct}% + reserve ${config.reserveWeeklyPct}%).`,
@@ -939,7 +966,7 @@ export function decideTaskRoute({
     model: spec.relayModel,
     requestedModel: spec.requested,
     requestedRoute,
-    preferredOfficialModel: spec.officialModel,
+    preferredOfficialModel: effectiveSubscriptionModel,
     fallbackRelayModel: spec.relayModel,
     reason,
     reasonDetail: `Plus quota insufficient (${shortfalls.join("; ")}); falling back to ${spec.relayModel}.`,

@@ -83,6 +83,9 @@ const __dirname = path.dirname(__filename);
 const SERVER_PATH = path.join(__dirname, "subagent-mcp-server.mjs");
 const WAIT_SCRIPT_PATH = path.join(__dirname, "wait-job.mjs");
 
+// Keep the legacy routing expectations explicit. The product default is enabled.
+process.env.CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA = "false";
+
 // ============================================================================
 // Mock app-server mode (invoked by MCP integration tests via CODEX_APP_SERVER_ARGV_JSON)
 // ============================================================================
@@ -1384,6 +1387,7 @@ if (process.argv.includes("--mock-app-server")) {
 
   await test("v2.4 Routing Policy: Plus-first, 5h/weekly estimation, in-flight reservation, non-Plus relay-only, 6.3-Astra dual-route & cache downgrade", async () => {
     const cfg = resolveRoutingConfig({
+      CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA: "false",
       CODEX_QUOTA_RESERVE_5H_PCT: "10",
       CODEX_QUOTA_RESERVE_WEEKLY_PCT: "5",
       CODEX_QUOTA_ESTIMATE_SCALE: "1.0",
@@ -1450,6 +1454,28 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(solHealthy.model, DEFAULT_SUBSCRIPTION_MODEL);
     assert.equal(solHealthy.sufficientForSubscription, true);
     assert.equal(solHealthy.reason, "plus_subscription_sufficient");
+
+    const upgradedCfg = resolveRoutingConfig({
+      CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA: "true",
+      CODEX_QUOTA_RESERVE_5H_PCT: "10",
+      CODEX_QUOTA_RESERVE_WEEKLY_PCT: "5",
+    });
+    const upgradedSol = decideTaskRoute({
+      model: "sol", reasoningEffort: "high", quota: plusHealthyQuota, config: upgradedCfg,
+    });
+    assert.equal(upgradedSol.channel, "subscription");
+    assert.equal(upgradedSol.model, ASTRA_SUBSCRIPTION_MODEL);
+    assert.equal(upgradedSol.fallbackRelayModel, DEFAULT_RELAY_MODEL);
+    assert.ok(upgradedSol.estimate.estimated5hPct > solHealthy.estimate.estimated5hPct);
+    const upgradedSolRelay = decideTaskRoute({
+      model: "sol", route: "relay", reasoningEffort: "high", quota: plusHealthyQuota, config: upgradedCfg,
+    });
+    assert.equal(upgradedSolRelay.channel, "relay");
+    assert.equal(upgradedSolRelay.model, DEFAULT_RELAY_MODEL);
+    const explicitUpgradedSubscription = decideTaskRoute({
+      model: "gpt-6.2-sol", route: "subscription", reasoningEffort: "medium", quota: plusHealthyQuota, config: upgradedCfg,
+    });
+    assert.equal(explicitUpgradedSubscription.model, ASTRA_SUBSCRIPTION_MODEL);
 
     // 3. 5h quota low -> heavy sol falls back to relay, light terra still fits on Plus
     const low5hQuota = {

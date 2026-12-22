@@ -1339,7 +1339,11 @@ function createServer() {
     customArgv: parseCustomArgvEnv(),
   };
 
-  const routingConfig = resolveRoutingConfig();
+  const routingSettingsFile = path.join(config.dataDir, "routing-settings.json");
+  const getRoutingConfig = () => resolveRoutingConfig({
+    ...process.env,
+    CODEX_ROUTING_SETTINGS_FILE: routingSettingsFile,
+  });
 
   const quotaCache = createQuotaCache({
     dataDir: config.dataDir,
@@ -1705,7 +1709,7 @@ function createServer() {
 
     const quota = needsQuotaCheck
       ? await awaitWithSignal(
-          quotaCache.getForPreflight({ maxAgeMs: routingConfig.preflightMaxAgeMs, force: forceRefresh }).catch(() => null),
+          quotaCache.getForPreflight({ maxAgeMs: getRoutingConfig().preflightMaxAgeMs, force: forceRefresh }).catch(() => null),
           signal
         )
       : quotaCache.getCached();
@@ -1727,7 +1731,7 @@ function createServer() {
         taskCount,
         quota,
         inFlightReservation: getInFlightSubscriptionReservation(),
-        config: routingConfig,
+        config: getRoutingConfig(),
       });
 
     const decision = decideWithCurrentReservation();
@@ -4122,7 +4126,7 @@ function createServer() {
       warmWorkers: warmPool.size(),
       localQueue: localSlotQueue.getStatus(),
       strataLifecycle: strataLifecycle.getStatus(),
-      routingPolicy: routingConfig,
+      routingPolicy: getRoutingConfig(),
       inFlightSubscriptionReservation: getInFlightSubscriptionReservation(),
       sessions: sessions.list(warmPool, { includeAll: true }).filter((rec) => includeAll || isConversationVisible(rec, conversationId)),
       directSessions: persistedDirectList,
@@ -4200,6 +4204,7 @@ function createServer() {
 
   const handleAppQuota = async (args) => {
     const quota = await quotaCache.get({ force: args?.force === true });
+    const routingConfig = getRoutingConfig();
     const subStatus = evaluateSubscriptionStatus(quota, routingConfig);
     const inFlightReservation = getInFlightSubscriptionReservation();
     const strataCfg = resolveStrataConfig();

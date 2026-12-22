@@ -734,6 +734,7 @@ if (isDirectCli) {
       "./routing-policy.mjs"
     );
     const { readAppServerRateLimits } = await import("./codex-app-client.mjs");
+    const { resolveDataDir } = await import("./state-store.mjs");
     const route = normalizeRoute(opts.route);
     const profile = taskProfile({ ...opts, route, kind: mode });
     const requestedModel = profile.model;
@@ -755,12 +756,14 @@ if (isDirectCli) {
       promptChars: typeof opts.prompt === "string" ? opts.prompt.length : 0,
       imagesCount: Array.isArray(opts.images) ? opts.images.length : 0,
       quota,
-      config: resolveRoutingConfig(),
+      config: resolveRoutingConfig({
+        ...process.env,
+        CODEX_ROUTING_SETTINGS_FILE: path.join(resolveDataDir(), "routing-settings.json"),
+      }),
     });
     opts.model = decision.model;
     opts.reasoningEffort = resolvedEffort;
     if (decision.channel === "local") {
-      const { resolveDataDir } = await import("./state-store.mjs");
       const dataDir = resolveDataDir();
       const strataCfg = resolveStrataConfig();
       opts.extraConfigOverrides = buildLocalProviderOverrides({

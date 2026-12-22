@@ -2869,6 +2869,12 @@ export function buildUiHtml() {
       const models = data.modelStats || [];
       const sessions = data.sessions || [];
       const mult = typeof s.multiplier === 'number' ? s.multiplier : 1.0;
+      const routingUpgrade = data?.meta?.settings?.subscriptionSolUpgradeToAstra === true;
+      const latestJob = (data.jobs || []).slice().sort((a, b) =>
+        Date.parse(b.finishedAt || b.startedAt || 0) - Date.parse(a.finishedAt || a.startedAt || 0))[0] || null;
+      const actualModel = latestJob?.modelShort || latestJob?.model || '暂无任务';
+      const actualRoute = latestJob?.route || null;
+      const actualRouteLabel = actualRoute === 'subscription' ? 'Plus 订阅' : actualRoute === 'relay' ? 'my-codex 中转' : actualRoute === 'local' ? '本地 Strata' : actualRoute || '未知';
 
       const modelRows = models.map((m) => \`
         <tr>
@@ -2954,6 +2960,7 @@ export function buildUiHtml() {
             <button type="button" id="refresh-health-btn" class="mini-btn" \${state.loadingHealth ? 'disabled' : ''}>\${state.loadingHealth ? '自检中...' : '刷新自检/额度'}</button>
           </div>
           \${quotaTiles.length ? '<div class="quota-strip">' + quotaTiles.join('') + '</div>' : '<div class="empty-state" style="padding:10px">点击右上角“刷新自检/额度”读取网关延迟、官方窗口额度与 Doctor 状态</div>'}
+          <div class="quota-strip" style="margin-top:8px"><div class="quota-tile"><div class="quota-tile-info"><div class="quota-tile-title">当前实际模型 <strong>\${esc(actualModel)}</strong> <span class="badge \${actualRoute === 'subscription' ? 'b-ok' : actualRoute === 'relay' ? 'b-purple' : 'b-muted'}">\${esc(actualRouteLabel)}</span></div><div class="quota-tile-sub">最近一次任务的实际执行模型和路线</div></div></div><div class="quota-tile"><div class="quota-tile-info"><div class="quota-tile-title">订阅路线模型升级 <span class="badge \${routingUpgrade ? 'b-ok' : 'b-muted'}">\${routingUpgrade ? '已开启' : '已关闭'}</span></div><div class="quota-tile-sub">开启后，Sol 任务在 Plus 订阅路线使用 GPT-6.3 Astra，中转路线仍使用 GPT-6.2 Sol</div></div><button type="button" id="toggle-subscription-sol-upgrade" class="mini-btn\${routingUpgrade ? ' active' : ''}">切换</button></div></div>
         </div>\`;
 
       const totalCostSafe = Math.max(0.000001, s.actualCostUsd || 0);
@@ -3123,6 +3130,12 @@ export function buildUiHtml() {
       }
       if (state.error) banner += '<div class="scope-banner">刷新失败：' + esc(state.error) + '，当前显示上次数据。</div>';
       const preferences = state.data.meta.settings;
+      const latestRoutingJob = (state.data.jobs || []).slice().sort((a, b) =>
+        Date.parse(b.finishedAt || b.startedAt || 0) - Date.parse(a.finishedAt || a.startedAt || 0))[0] || null;
+      const latestRoutingModel = latestRoutingJob?.modelShort || latestRoutingJob?.model || '暂无任务';
+      const latestRoutingRoute = latestRoutingJob?.route === 'subscription' ? 'Plus 订阅' : latestRoutingJob?.route === 'relay' ? 'my-codex 中转' : latestRoutingJob?.route === 'local' ? '本地 Strata' : '未知路线';
+      const routingEnabled = preferences.subscriptionSolUpgradeToAstra === true;
+      banner += '<div class="scope-banner">当前实际模型 <strong>' + esc(latestRoutingModel) + '</strong> · ' + esc(latestRoutingRoute) + ' · 订阅 Sol→Astra <strong>' + (routingEnabled ? '已开启' : '已关闭') + '</strong> <button type="button" id="toggle-subscription-sol-upgrade-global" class="mini-btn">切换</button></div>';
       if (state.tab !== 'flow' || !state.data.threads.length) {
         banner += '<div class="filter-bar">' + metadataButton(preferences) + '</div>';
       }
@@ -3163,6 +3176,8 @@ export function buildUiHtml() {
       });
       document.getElementById('toggle-metadata')?.addEventListener('click', () =>
         saveSettingsPatch({ metadataOnly: !state.data?.meta?.settings?.metadataOnly }));
+      document.getElementById('toggle-subscription-sol-upgrade-global')?.addEventListener('click', () =>
+        saveSettingsPatch({ subscriptionSolUpgradeToAstra: !state.data?.meta?.settings?.subscriptionSolUpgradeToAstra }));
 
       mainEl.querySelectorAll('[data-trans-view]').forEach((btn) => {
         btn.addEventListener('click', () => {
@@ -3239,6 +3254,10 @@ export function buildUiHtml() {
           }
         });
       }
+
+      const upgradeBtn = document.getElementById('toggle-subscription-sol-upgrade');
+      if (upgradeBtn) upgradeBtn.addEventListener('click', () =>
+        saveSettingsPatch({ subscriptionSolUpgradeToAstra: !state.data?.meta?.settings?.subscriptionSolUpgradeToAstra }));
 
       mainEl.querySelectorAll('[data-preset-mult]').forEach((btn) => {
         btn.addEventListener('click', () => saveMultiplier(btn.dataset.presetMult));

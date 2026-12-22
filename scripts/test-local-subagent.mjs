@@ -746,6 +746,12 @@ await test("Sidecar translation never inherits legacy automatic consent or sends
       projects: { [projectKey]: { autoTranslate: true, allowCloudTranslation: true } },
     }));
     assert.equal(collector.loadSettings().translationView, "bilingual");
+    assert.equal(collector.loadSettings().subscriptionSolUpgradeToAstra, true);
+    collector.saveSettings({ subscriptionSolUpgradeToAstra: true });
+    assert.equal(collector.loadSettings().subscriptionSolUpgradeToAstra, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "routing-settings.json"), "utf8")).subscriptionSolUpgradeToAstra, true);
+    collector.saveSettings({ subscriptionSolUpgradeToAstra: false });
+    assert.equal(collector.loadSettings().subscriptionSolUpgradeToAstra, false);
     assert.equal(collector.collect().threads[0].autoTranslate, false);
     assert.equal((await collector.translateJob({ flowId: id, automatic: true })).skipped, true);
     collector.saveSettings({ projectKey, autoTranslate: true });

@@ -227,11 +227,12 @@ export function resolvePluginPaths(env = process.env) {
   const translationCacheFile = sidecarDataDir
     ? path.join(sidecarDataDir, 'translation-cache.luna-relay.json')
     : path.join(codexDataDir, 'codex_viz_translations.luna-relay.json');
+  const routingSettingsFile = path.join(codexDataDir, 'routing-settings.json');
 
   const brainDir = path.join(appDataRoot, 'brain');
   const codexHomeDir = env.CODEX_HOME ? path.resolve(env.CODEX_HOME) : path.join(home, '.codex');
 
-  return { appDataRoot, codexDataDir, settingsFile, translationCacheFile, brainDir, codexHomeDir };
+  return { appDataRoot, codexDataDir, settingsFile, routingSettingsFile, translationCacheFile, brainDir, codexHomeDir };
 }
 
 function shortModelName(model) {
@@ -1533,6 +1534,7 @@ export function createCodexVizCollector(env = process.env) {
 
   function loadSettings() {
     const raw = readJsonSafe(paths.settingsFile, {});
+    const routing = readJsonSafe(paths.routingSettingsFile, {});
     const relayPreferences = raw?.translationModel === TRANSLATION_MODEL;
     return {
       multiplier: sanitizeMultiplier(raw?.multiplier ?? defaultMultiplier),
@@ -1543,6 +1545,8 @@ export function createCodexVizCollector(env = process.env) {
       metadataLocked: env.SUBAGENT_HISTORY_MODE === 'metadata',
       projects: relayPreferences && raw.projects && typeof raw.projects === 'object' ? raw.projects : {},
       translationView: sanitizeTranslationView(raw?.translationView),
+      subscriptionSolUpgradeToAstra: routing?.subscriptionSolUpgradeToAstra === undefined
+        ? true : routing.subscriptionSolUpgradeToAstra === true,
     };
   }
 
@@ -1572,6 +1576,11 @@ export function createCodexVizCollector(env = process.env) {
     if (current.metadataLocked) next.metadataOnly = readJsonSafe(paths.settingsFile, {}).metadataOnly === true;
     fs.mkdirSync(path.dirname(paths.settingsFile), { recursive: true });
     writeJsonAtomic(paths.settingsFile, next);
+    if (patch.subscriptionSolUpgradeToAstra !== undefined) {
+      writeJsonAtomic(paths.routingSettingsFile, {
+        subscriptionSolUpgradeToAstra: patch.subscriptionSolUpgradeToAstra === true,
+      });
+    }
     observer.prune();
     lastOverview = null;
     return loadSettings();
