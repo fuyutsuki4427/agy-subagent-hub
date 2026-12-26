@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createDashboard } from './dashboard-ui.mjs';
 
-export const UI_VERSION = 26;
+export const UI_VERSION = 27;
 const dashboardCss = readFileSync(new URL('./dashboard.css', import.meta.url), 'utf8');
 
 export function buildUiHtml() {
@@ -1894,6 +1894,7 @@ export function buildUiHtml() {
     function getAvatarSrc(key) {
       const raw = String(key || '');
       const baseKey = raw.startsWith('gemini_') ? 'gemini_base' : (raw.startsWith('qwen_') ? 'qwen_base' : 'gpt_base');
+      if (state.data?.meta?.settings?.avatarExpressions === false) return state.avatars?.[baseKey] || '';
       return state.avatars?.[raw] || state.avatars?.[baseKey] || '';
     }
 
@@ -2506,7 +2507,7 @@ export function buildUiHtml() {
         const failure = state.translateErrByFlow[selKey];
         const curTranslateErr = !translationDisabled && (autoTrans || failure?.manual) && failure?.message;
         const autoLabel = state.confirmingKey === 'auto-trans:' + sel.projectKey ? '确认自动中转？' :
-          (autoTrans ? '自动翻译: 开' : '自动翻译: 关');
+          (autoTrans && settings.alwaysAutoTranslate ? '全局自动翻译已开' : autoTrans ? '自动翻译: 开' : '自动翻译: 关');
         const translateLabel = isTranslatingThis ? '翻译中...' :
           state.confirmingKey === 'translate:' + selKey ? '确认发送至中转站？' :
           curTranslateErr ? '重试翻译' : '立即翻译';
@@ -2525,7 +2526,7 @@ export function buildUiHtml() {
                 <button type="button" class="seg-btn\${viewMode === 'bilingual' ? ' active' : ''}" data-trans-view="bilingual">双语</button>
                 <button type="button" class="seg-btn\${viewMode === 'en' ? ' active' : ''}" data-trans-view="en">原文</button>
               </div>
-              <button type="button" id="toggle-auto-trans" class="mini-btn\${autoTrans ? ' active' : ''}" \${!sel.projectKey || translationDisabled ? 'disabled' : ''} title="按项目保存，仅将当前选中会话的待译文本（含本地任务）发送至 Luna 中转站">\${autoLabel}</button>
+              <button type="button" id="toggle-auto-trans" class="mini-btn\${autoTrans ? ' active' : ''}" \${!sel.projectKey || sel.relayBlocked || translationDisabled || settings.alwaysAutoTranslate ? 'disabled' : ''} title="按项目保存，仅将当前选中会话的待译文本（含本地任务）发送至 Luna 中转站">\${autoLabel}</button>
               <button type="button" id="translate-job-btn" class="mini-btn" \${isTranslatingThis || translationDisabled || sel.summaryOnly ? 'disabled' : ''} title="将本会话的待译文本发送至 Luna 中转站">\${translateLabel}</button>
             </div>
             <span class="trans-meta"\${curTranslateErr ? ' style="color:var(--err)"' : ''}>\${esc(transSummary)}</span>
@@ -3100,6 +3101,24 @@ export function buildUiHtml() {
       ]);
     }
 
+    const globalOptions = [
+      ['avatarExpressions', '表情差分'],
+      ['alwaysAutoTranslate', '始终自动翻译', '所选会话的待译内容'],
+      ['alwaysObserver', '始终开启 Luna 观察', '所选需求和任务记录摘要'],
+    ];
+
+    function globalControls(settings) {
+      return '<div class="filter-bar">全局设置' + globalOptions.map(([key, label, payload]) => {
+        const on = settings[key];
+        const paused = payload && (settings.metadataOnly || settings.translationDisabled);
+        const title = payload ? '覆盖所有项目，关闭后恢复项目设置。' + payload + '（含本地任务）将发送到 Luna 中转站' : '关闭后所有角色使用默认头像';
+        const status = state.confirmingKey === key ? '确认所有项目？' : on ? (paused ? '已暂停' : '开') : '关';
+        return '<button type="button" id="toggle-' + key + '" class="mini-btn' + (on ? ' active' : '') +
+          '" aria-pressed="' + on + '" title="' + title + '"' + (paused && !on ? ' disabled' : '') +
+          '>' + label + ' · ' + status + '</button>';
+      }).join('') + '</div>';
+    }
+
     function render(force = true) {
       dashboard.sync();
       renderHeader();
@@ -3136,6 +3155,7 @@ export function buildUiHtml() {
       const latestRoutingRoute = latestRoutingJob?.route === 'subscription' ? 'Plus 订阅' : latestRoutingJob?.route === 'relay' ? 'my-codex 中转' : latestRoutingJob?.route === 'local' ? '本地 Strata' : '未知路线';
       const routingEnabled = preferences.subscriptionSolUpgradeToAstra === true;
       banner += '<div class="scope-banner">当前实际模型 <strong>' + esc(latestRoutingModel) + '</strong> · ' + esc(latestRoutingRoute) + ' · 订阅 Sol→Astra <strong>' + (routingEnabled ? '已开启' : '已关闭') + '</strong> <button type="button" id="toggle-subscription-sol-upgrade-global" class="mini-btn">切换</button></div>';
+      banner += globalControls(preferences);
       if (state.tab !== 'flow' || !state.data.threads.length) {
         banner += '<div class="filter-bar">' + metadataButton(preferences) + '</div>';
       }
@@ -3174,6 +3194,18 @@ export function buildUiHtml() {
         state.confirmingKey = null;
         render(true);
       });
+      for (const [key, label, payload] of globalOptions) {
+        document.getElementById('toggle-' + key)?.addEventListener('click', () => {
+          const enable = !state.data.meta.settings[key];
+          if (enable && payload && !confirmRelay(key, '再次点击为所有项目启用「' + label + '」，' +
+              payload + '（含本地任务）将发送至 Luna 中转站')) return;
+          if (key === 'alwaysAutoTranslate') {
+            state.autoAttempts.clear();
+            state.translateErrByFlow = {};
+          }
+          saveSettingsPatch({ [key]: enable });
+        });
+      }
       document.getElementById('toggle-metadata')?.addEventListener('click', () =>
         saveSettingsPatch({ metadataOnly: !state.data?.meta?.settings?.metadataOnly }));
       document.getElementById('toggle-subscription-sol-upgrade-global')?.addEventListener('click', () =>

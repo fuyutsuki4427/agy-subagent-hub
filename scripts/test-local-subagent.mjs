@@ -792,6 +792,10 @@ await test("subagent_viz: 14 distinct avatars, renderMdInline XSS immunity, grou
   ];
   const resolvedUris = new Set(all14Keys.map((k) => sandbox.getAvatarSrc(k)));
   assert.equal(resolvedUris.size, 14, "all 14 avatar expressions must resolve to distinct WebP data URIs");
+  sandbox.state.data = { meta: { settings: { avatarExpressions: false } } };
+  for (const key of all14Keys) {
+    assert.equal(sandbox.getAvatarSrc(key), pack.avatars[key.split("_")[0] + "_base"]);
+  }
 
   // 2. renderMdInline blocks backtick attribute-breakout XSS and URL emphasis mangling
   const xssAttempt = '[click](https://a.com/`x" onclick="alert(1)`/**bold**)';
@@ -1427,6 +1431,17 @@ await test("Sidecar translation UI confirms local transfers, clears automatic er
   assert.equal(attempts.length, 2);
   await click("translate-snippets-btn");
   assert.deepEqual(attempts[2].flowIds, ["conv:demo"]);
+  await click("toggle-avatarExpressions");
+  assert.equal(collector.loadSettings().avatarExpressions, false);
+  for (const key of ["alwaysAutoTranslate", "alwaysObserver"]) {
+    await click("toggle-" + key);
+    assert.equal(collector.loadSettings()[key], false);
+    await click("toggle-" + key);
+    assert.equal(collector.loadSettings()[key], true);
+    assert.match(element("main").innerHTML, key === "alwaysObserver" ? /全局观察已开/ : /全局自动翻译已开/);
+    await click("toggle-" + key);
+    assert.equal(collector.loadSettings()[key], false);
+  }
 }));
 
 await test("Sidecar runtime reselects filtered details and ties mutation buttons to one job", () => withTempDir(async (dir) => {

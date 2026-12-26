@@ -168,7 +168,7 @@ export function createDashboard({
     const settings = state.data.meta.settings;
     const enabled = flow.observerEnabled;
     const blocked = settings.metadataOnly || settings.translationDisabled || flow.relayBlocked || !flow.projectKey;
-    const label = blocked ? '当前项目或视图限制中转' : enabled ? '关闭观察' : '开启观察';
+    const label = blocked ? '当前项目或视图限制中转' : settings.alwaysObserver ? '全局观察已开' : enabled ? '关闭观察' : '开启观察';
     const error = failure?.key === flow.digestKey && failure?.message;
     const active = flow.status === 'running';
     let mood = 'happy';
@@ -180,11 +180,11 @@ export function createDashboard({
     const prompt = enabled ? '' : blocked ? '' : '<div class="luna-note">按项目开启，所选需求和任务记录摘要（含本地任务）将发往 Luna 中转站。</div>';
     return `<section class="luna-panel">
       <div class="luna-line">
-        <span aria-hidden="true" class="moon ${mood}"><i></i></span>
+        <span aria-hidden="true" class="moon ${settings.avatarExpressions === false ? 'happy' : mood}"><i></i></span>
         <strong>Luna</strong>
         ${enabled ? '<select id="luna-style" class="filter-select" aria-label="解说风格">' + style + '</select>' : ''}
         ${error ? '<button class="mini-btn" id="luna-retry">重试</button>' : ''}
-        <button type="button" id="luna-enable" class="mini-btn" ${blocked ? 'disabled' : ''}>${label}</button>
+        <button type="button" id="luna-enable" class="mini-btn" ${blocked || settings.alwaysObserver ? 'disabled' : ''}>${label}</button>
       </div>
       ${enabled ? '<p class="observation" aria-live="polite">' + esc(message) + '</p>' + chat(flow) : prompt}
     </section>`;

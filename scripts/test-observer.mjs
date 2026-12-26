@@ -79,6 +79,33 @@ test('Observation has independent consent and yields to active relay jobs in oth
   assert.equal(collector.overview().threads[0].digest, null);
 });
 
+test('Global dashboard options persist, respect relay restrictions and restore project choices', t => {
+  const { dir, store, env } = workspace(t);
+  for (const jobId of ['one', 'two']) {
+    store.upsertJob({ jobId, cwd: path.join(dir, jobId), conversationId: jobId, model: 'sol',
+      status: 'completed', ok: true, startedAt: at(1) });
+  }
+  const collector = createCodexVizCollector(env);
+  assert.equal(collector.loadSettings().avatarExpressions, true);
+  const [one, two] = collector.overview().threads;
+  collector.saveSettings({ projectKey: one.projectKey, observer: true, autoTranslate: false });
+  collector.saveSettings({ projectKey: two.projectKey, observer: false, autoTranslate: true });
+  collector.saveSettings({ avatarExpressions: false, alwaysAutoTranslate: true, alwaysObserver: true });
+  const reopened = createCodexVizCollector(env);
+  assert.equal(reopened.loadSettings().avatarExpressions, false);
+  assert.ok(reopened.overview().threads.every(f => f.autoTranslate && f.observerEnabled));
+  for (const restriction of [{ SUBAGENT_POLICY_JSON: '{"denyRelay":true}' },
+    { SUBAGENT_HISTORY_MODE: 'metadata' }, { SUBAGENT_DISABLE_TRANSLATION: '1' }]) {
+    const blocked = createCodexVizCollector({ ...env, ...restriction });
+    assert.ok(blocked.overview().threads.every(f => !f.autoTranslate && !f.observerEnabled));
+  }
+  reopened.saveSettings({ alwaysAutoTranslate: false, alwaysObserver: false });
+  for (const flow of reopened.overview().threads) {
+    assert.equal(flow.autoTranslate, flow.projectKey === two.projectKey);
+    assert.equal(flow.observerEnabled, flow.projectKey === one.projectKey);
+  }
+});
+
 function sampleFlow() {
   return {
     id: 'flow', projectKey: 'project', style: '轻松', request: { title: '示例' }, status: 'running',

@@ -1541,6 +1541,9 @@ export function createCodexVizCollector(env = process.env) {
       translationModel: TRANSLATION_MODEL,
       translationDisabled: /^(1|true|yes|on)$/i.test(String(env.SUBAGENT_DISABLE_TRANSLATION || '').trim()),
       autoTranslate: relayPreferences && raw.autoTranslate === true,
+      avatarExpressions: raw?.avatarExpressions !== false,
+      alwaysAutoTranslate: relayPreferences && raw.alwaysAutoTranslate === true,
+      alwaysObserver: relayPreferences && raw.alwaysObserver === true,
       metadataOnly: raw?.metadataOnly === true || env.SUBAGENT_HISTORY_MODE === 'metadata',
       metadataLocked: env.SUBAGENT_HISTORY_MODE === 'metadata',
       projects: relayPreferences && raw.projects && typeof raw.projects === 'object' ? raw.projects : {},
@@ -1572,6 +1575,9 @@ export function createCodexVizCollector(env = process.env) {
         : {}),
     };
     delete next.metadataLocked;
+    for (const key of ['avatarExpressions', 'alwaysAutoTranslate', 'alwaysObserver']) {
+      if (typeof patch[key] === 'boolean') next[key] = patch[key];
+    }
     delete next.translationDisabled;
     if (current.metadataLocked) next.metadataOnly = readJsonSafe(paths.settingsFile, {}).metadataOnly === true;
     fs.mkdirSync(path.dirname(paths.settingsFile), { recursive: true });
@@ -2289,8 +2295,8 @@ export function createCodexVizCollector(env = process.env) {
       const preferences = projectKey && projects[projectKey] || {};
       const relayBlocked = turns.some(turn => deniesRelay(policy, turn.originRepoRoot || turn.cwd));
 
-      const observerEnabled = !!projectKey && !relayBlocked && !settings.metadataOnly &&
-        !settings.translationDisabled && preferences.observer === true;
+      const canRelay = !!projectKey && !relayBlocked && !settings.metadataOnly && !settings.translationDisabled;
+      const observerEnabled = canRelay && (settings.alwaysObserver || preferences.observer === true);
       const style = styles.includes(preferences.style) ? preferences.style : '轻松';
       const request = summarizeRequest(turns, anyRunning);
       for (const turn of turns) delete turn.request;
@@ -2301,8 +2307,7 @@ export function createCodexVizCollector(env = process.env) {
         digest: digestKey ? observer.cached(digestKey) : null,
         projectKey,
         relayBlocked,
-        autoTranslate: !relayBlocked && !settings.metadataOnly && !settings.translationDisabled && !!projectKey &&
-          (preferences.autoTranslate ?? settings.autoTranslate) === true,
+        autoTranslate: canRelay && (settings.alwaysAutoTranslate || (preferences.autoTranslate ?? settings.autoTranslate) === true),
         jobId: latest.jobId,
         jobIds: turns.map((t) => t.jobId),
         runningJobIds,
