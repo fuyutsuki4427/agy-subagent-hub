@@ -255,6 +255,7 @@ function sanitizePersistedJob(raw) {
     timings: raw.timings ?? null,
     phase: typeof raw.phase === "string" ? raw.phase : null,
     strictVerification: raw.strictVerification === true,
+    scopePolicy: raw.scopePolicy ?? null,
     failureKind: typeof raw.failureKind === "string" ? raw.failureKind : undefined,
     environment: raw.environment && typeof raw.environment === "object" ? raw.environment : undefined,
     verifyOnly: raw.verifyOnly === true,

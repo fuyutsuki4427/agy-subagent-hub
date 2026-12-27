@@ -743,7 +743,11 @@ if (process.argv.includes("--mock-app-server")) {
       }
     };
 
-    return { call, callWithId, notify, callTool, notifications, getStderr: () => stderr, close };
+    const crash = async () => {
+      child.kill();
+      await closed;
+    };
+    return { call, callWithId, notify, callTool, notifications, getStderr: () => stderr, close, crash };
   }
 
   // --- Unit Tests ---
@@ -2638,7 +2642,7 @@ ${cargo}"`;
       const check = await client.callTool("subagent_worktree_integrate", { jobId: continueJobId, mode: "check" });
       assert.equal(check.structuredContent.clean, true);
       assert.equal(check.structuredContent.canApply, false);
-      assert.deepEqual(check.structuredContent.blockers.map(b => b.code), ["environment", "delivery", "verification"]);
+      assert.deepEqual(check.structuredContent.blockers.map(b => b.code), ["environment", "delivery", "verification", "writer_not_successful"]);
       const peer = createMcpClient({ ...mockEnv, SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, worktreeInputs }] }) },
         ["--data-dir", tmpDataDir]);
       try {

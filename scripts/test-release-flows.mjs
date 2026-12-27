@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createStateStore } from "./state-store.mjs";
+import { normalizeCwdKey } from "./local-path-guard.mjs";
+import { orderWriters, writerBlockers } from "./integration-policy.mjs";
 import { HUB_VERSION } from "./version.mjs";
 
 // Shared by the upgrade tests. Each case has a private data directory and Git repository.
@@ -64,5 +66,67 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
     } finally {
       await Promise.all([original.close(), peer.close()]);
     }
+  });
+
+  await test("Integration rejects unsuccessful, stale, ambiguous and mismatched writers", () => {
+    const target = { originRepoRoot: integrationRoot, worktreeBase: "base" };
+    const writer = { ...target, kind: "delegate", jobId: "a", status: "completed", ok: true, startedAt: new Date().toISOString() };
+    const blocked = rows => writerBlockers(orderWriters(rows), target, "a", "apply").map(b => b.code);
+    assert.deepEqual(blocked([writer]), []);
+    assert.deepEqual(blocked([]), ["writer_unknown"]);
+    for (const status of ["failed", "timed_out", "interrupted", "cancelled", "running", "completed"]) {
+      assert.deepEqual(blocked([{ ...writer, status, ok: false }]), ["writer_not_successful"]);
+    }
+    const later = { ...writer, jobId: "b" };
+    assert.ok(blocked([writer, later]).includes("writer_ambiguous"));
+    assert.deepEqual(blocked([writer, { ...later, continuedFrom: "a" }]), ["stale_writer"]);
+    assert.deepEqual(blocked([{ ...writer, worktreeBase: "another" }]), ["writer_ambiguous"]);
+  });
+
+  await test("Four interrupted writer combinations preserve partial edits and cannot apply through either integration mode", async () => {
+    const { cwd, run, start, store } = await fixture("interrupted");
+    const ids = [];
+    const client = await start();
+    const head = run("rev-parse", "HEAD");
+    const index = run("ls-files", "--stage");
+    try {
+      for (const strictVerification of [false, true]) {
+        for (const manifest of [false, true]) {
+          const response = await client.callTool("subagent_delegate", {
+            cwd, worktree: true, sandbox: "workspace-write", strictVerification, waitMs: 0,
+            prompt: "[PARTIAL_BEFORE_HANG] [SILENT_HANG]", route: "subscription",
+            ...(manifest ? { deliverables: [{ path: "app.txt" }] } : {}),
+          });
+          ids.push(JSON.parse(response.content[0].text).jobId);
+        }
+      }
+      const started = () => ids.every(id => {
+        const dir = store.getJob(id)?.worktreePath;
+        return dir && fs.readFileSync(path.join(dir, "app.txt"), "utf8") === "partial";
+      });
+      for (let attempt = 0; attempt < 100 && !started(); attempt++) await new Promise(r => setTimeout(r, 50));
+      assert.ok(started());
+    } finally { await client.crash(); }
+    const peer = await start();
+    try {
+      for (const jobId of ids) {
+        const job = store.getJob(jobId);
+        assert.equal(job.status, "interrupted");
+        const check = await peer.callTool("subagent_worktree_integrate", { jobId, mode: "check" });
+        assert.equal(check.structuredContent?.clean, true, check.content[0].text);
+        assert.equal(check.structuredContent.canApply, false);
+        assert.ok(check.structuredContent.blockers.some(b => b.code === "writer_not_successful"));
+        for (const mode of ["apply", "cherry-pick"]) {
+          const rejected = await peer.callTool("subagent_worktree_integrate", { jobId, mode, cleanupAfter: true });
+          assert.equal(rejected.isError, true);
+          assert.match(rejected.content[0].text, /interrupted/);
+        }
+        assert.equal(fs.readFileSync(path.join(job.worktreePath, "app.txt"), "utf8"), "partial");
+        assert.equal(store.getWorktreeIntegration(normalizeCwdKey(job.worktreePath)), null);
+      }
+      assert.equal(run("rev-parse", "HEAD"), head);
+      assert.equal(run("ls-files", "--stage"), index);
+      assert.equal(run("status", "--porcelain"), "");
+    } finally { await peer.close(); }
   });
 }

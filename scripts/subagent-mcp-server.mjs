@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
+import { orderWriters, writerBlockers } from "./integration-policy.mjs";
 import { HUB_VERSION as SERVER_VERSION } from "./version.mjs";
 import { fileURLToPath } from "node:url";
 import {
@@ -1618,9 +1619,8 @@ function createServer() {
     }
   };
 
-  const worktreeWriters = key => stateStore.loadJobs().filter(record => record.sandbox === "workspace-write" &&
-    record.worktreePath && normalizeCwdKey(record.worktreePath) === key)
-    .sort((left, right) => Date.parse(right.startedAt) - Date.parse(left.startedAt));
+  const worktreeWriters = key => orderWriters(stateStore.loadJobs().filter(record =>
+    record.sandbox === "workspace-write" && record.worktreePath && normalizeCwdKey(record.worktreePath) === key));
 
   const assertWorktreeIdle = (worktreePath) => {
     const key = normalizeCwdKey(worktreePath);
@@ -1774,6 +1774,7 @@ function createServer() {
     timings: job.timings ?? null,
     phase: job.phase,
     strictVerification: job.strictVerification,
+    scopePolicy: job.scopePolicy,
     verificationMode: job.verificationMode,
     attempts: job.attempts,
     outputSnapshot: job.outputSnapshot,
@@ -4869,7 +4870,9 @@ function createServer() {
         conversationId,
         toolName: "subagent_worktree_integrate",
       });
-      if (!current.worktreePath || normalizeCwdKey(current.worktreePath) !== targetKey) {
+      if (!current.worktreePath || normalizeCwdKey(current.worktreePath) !== targetKey ||
+          !current.originRepoRoot || normalizeCwdKey(current.originRepoRoot) !== originKey ||
+          current.worktreeBase !== initial.worktreeBase) {
         throw new Error("subagent_worktree_integrate: worktree registration changed; retry the request");
       }
       assertWorktreeIdle(current.worktreePath);
@@ -4887,6 +4890,7 @@ function createServer() {
         block("origin_busy", localHolder ? "Target has an active direct workspace-write job." : "Target repository is locked by another write operation.");
       const writers = worktreeWriters(targetKey);
       const latest = writers[0];
+      if (latest) assertJobConversationScope(latest, conversationId);
       if (writers.some(writer => writer.scopeRecovery) && !latest?.ok)
         block("scope", "Scope recovery requires a successful continuation before integration.");
       if (latest?.failureKind === "input_integrity" || latest?.failureKind === "snapshot_changed")
@@ -4909,10 +4913,21 @@ function createServer() {
       if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
           latest.verificationSignal?.lastTestPassed !== true || latest.verificationSignal.warning))
         block("verification", "Strict verification requires a successful verified writer on the current worktree.");
-      if (mode === "cherry-pick" && writers.some(writer => writer.snapshotSources?.length))
-        block("composition", "Composed snapshots require apply so parent changes are included.");
+      blockers.push(...writerBlockers(writers, current, jobId, mode));
+      let expectedSnapshot = enforce || deliveryGate ? latest?.outputSnapshot : null;
+      let manualChanges = false;
+      if (latest?.ok && !expectedSnapshot && latest.outputSnapshot) {
+        const checkpoint = await worktreeCheckpoint(current.worktreePath);
+        expectedSnapshot = checkpoint.fingerprint;
+        manualChanges = expectedSnapshot !== latest.outputSnapshot;
+        if (manualChanges && latest.scopePolicy?.active) {
+          const changes = await collectFrozenGitDiff(current.worktreePath, current.worktreeBase);
+          if (!changes?.allChangedFiles || evaluatePathScope(changes.allChangedFiles, latest.scopePolicy, {
+            repoRoot: current.worktreePath, cwd: latest.cwd, coordinateSpace: "repo",
+          }).length) block("scope", "Manual changes need review: missing or out-of-scope change evidence.");
+        }
+      }
       if (mode !== "check" && blockers.length) throw Error(blockers.map(b => b.reason).join(" "));
-      const expectedSnapshot = enforce || deliveryGate ? latest.outputSnapshot : null;
       const res = await integrateDetachedWorktree({
         worktreePath: current.worktreePath,
         originRepoRoot: current.originRepoRoot,
@@ -4936,6 +4951,9 @@ function createServer() {
       }
       integrationPayload = {
         ...res, worktreePath: current.worktreePath, originRepoRoot: current.originRepoRoot,
+        latestWriterId: latest?.jobId ?? null,
+        verificationScope: manualChanges ? "manual_changes" : enforce ? "source" : "manual_acceptance",
+        targetVerified: false,
         ...(jobId ? { jobId } : {}), ...(sessionKey ? { sessionKey } : {}),
         receiptSaved: false, cleanedUp: false, cleanupStatus: cleanupAfter ? "retained" : "not_requested",
       };
