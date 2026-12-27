@@ -1503,7 +1503,8 @@ export function createCodexVizCollector(env = process.env) {
       const settings = loadSettings();
       const project = settings.projects[flow.projectKey];
       return !settings.metadataOnly && !settings.translationDisabled && !flow.relayBlocked &&
-        !!flow.projectKey && project?.observer === true && (project.style || '轻松') === flow.style;
+        !!flow.projectKey && (settings.alwaysObserver || project?.observer === true) &&
+        (styles.includes(project?.style) ? project.style : '轻松') === flow.style;
     },
   });
 

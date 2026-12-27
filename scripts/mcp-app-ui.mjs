@@ -105,7 +105,7 @@ export function buildMonitorAppHtml() {
       </div>
     </header>
     <div class="sidecar-banner">
-      <span>💡 <strong>主力三角色调度台</strong>（气泡群聊 / 双语直译 / 并发瀑布图 / 14 表情头像）：在右侧栏打开 <code class="mono">子代理调度台</code></span>
+      <span>💡 <strong>主力三角色调度台</strong>（气泡群聊 / 双语直译 / 并发瀑布图 / 14 表情头像与 Luna 专属头像）：在右侧栏打开 <code class="mono">子代理调度台</code></span>
       <span class="mono" style="font-size:11px;color:var(--muted)">sidecar://subagent-hub/subagent_viz/</span>
     </div>
     <main id="root"></main>

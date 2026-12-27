@@ -582,9 +582,9 @@ await test("stdio MCP direct returns specific timeout and failure details", () =
   }));
 }));
 
-await test("subagent_viz: avatar pack loads all 14 avatars (4 Gemini + 5 GPT + 5 Qwen4) and UI compiles cleanly", () => {
+await test("subagent_viz: avatar pack loads all 15 avatars (4 Gemini + 5 GPT + 5 Qwen4 + Luna) and UI compiles cleanly", () => {
   const pack = loadAvatarPack(path.join(pluginRoot, "sidecars", "subagent_viz"));
-  assert.equal(pack.count, 14, `expected 14 avatars, got ${pack.count}`);
+  assert.equal(pack.count, 15, `expected 15 avatars, got ${pack.count}`);
   for (const key of ["qwen_base", "qwen_working", "qwen_success", "qwen_timeout", "qwen_error"]) {
     assert.ok(pack.avatars[key]?.startsWith("data:image/webp;base64,"), `missing ${key}`);
   }
@@ -770,7 +770,7 @@ await test("Sidecar translation never inherits legacy automatic consent or sends
   });
 }));
 
-await test("subagent_viz: 14 distinct avatars, renderMdInline XSS immunity, grouped activeCancelJobId, and standalone CSRF guard", () => withTempDir((tmpData) => {
+await test("subagent_viz: 15 distinct avatars, renderMdInline XSS immunity, grouped activeCancelJobId, and standalone CSRF guard", () => withTempDir((tmpData) => {
   const html = buildUiHtml();
   const pack = loadAvatarPack(path.join(pluginRoot, "sidecars", "subagent_viz"));
 
@@ -784,16 +784,16 @@ await test("subagent_viz: 14 distinct avatars, renderMdInline XSS immunity, grou
   vm.createContext(sandbox);
   vm.runInContext(`${escMatch[0]}\n${mdMatch[0]}\n${avMatch[0]}`, sandbox);
 
-  // 1. Every single one of the 14 avatar mood keys resolves to its own distinct WebP image
-  const all14Keys = [
-    "gemini_base", "gemini_thinking", "gemini_steer", "gemini_alert",
+  // 1. Every single one of the 15 avatar mood keys resolves to its own distinct WebP image
+  const all15Keys = [
+    "luna_base", "gemini_base", "gemini_thinking", "gemini_steer", "gemini_alert",
     "gpt_base", "gpt_working", "gpt_success", "gpt_timeout", "gpt_error",
     "qwen_base", "qwen_working", "qwen_success", "qwen_timeout", "qwen_error",
   ];
-  const resolvedUris = new Set(all14Keys.map((k) => sandbox.getAvatarSrc(k)));
-  assert.equal(resolvedUris.size, 14, "all 14 avatar expressions must resolve to distinct WebP data URIs");
+  const resolvedUris = new Set(all15Keys.map((k) => sandbox.getAvatarSrc(k)));
+  assert.equal(resolvedUris.size, 15, "all 15 avatar expressions must resolve to distinct WebP data URIs");
   sandbox.state.data = { meta: { settings: { avatarExpressions: false } } };
-  for (const key of all14Keys) {
+  for (const key of all15Keys) {
     assert.equal(sandbox.getAvatarSrc(key), pack.avatars[key.split("_")[0] + "_base"]);
   }
 
@@ -1439,6 +1439,13 @@ await test("Sidecar translation UI confirms local transfers, clears automatic er
     await click("toggle-" + key);
     assert.equal(collector.loadSettings()[key], true);
     assert.match(element("main").innerHTML, key === "alwaysObserver" ? /全局观察已开/ : /全局自动翻译已开/);
+    if (key === "alwaysObserver") {
+      assert.match(element("main").innerHTML, /data-av-key="luna_base"/);
+      assert.match(element("main").innerHTML, /<option>可爱<\/option>/);
+      element("luna-style").change({ target: { value: "可爱" } });
+      await new Promise(setImmediate);
+      assert.equal(collector.overview().threads[0].style, "可爱");
+    }
     await click("toggle-" + key);
     assert.equal(collector.loadSettings()[key], false);
   }

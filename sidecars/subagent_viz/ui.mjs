@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createDashboard } from './dashboard-ui.mjs';
 
-export const UI_VERSION = 27;
+export const UI_VERSION = 28;
 const dashboardCss = readFileSync(new URL('./dashboard.css', import.meta.url), 'utf8');
 
 export function buildUiHtml() {
@@ -1448,6 +1448,7 @@ export function buildUiHtml() {
       gemini_thinking: { name: 'Gemini 主代理', mood: '审视与审查', fallback: 'G', tone: 'gemini' },
       gemini_steer: { name: 'Gemini 主代理', mood: '中途纠偏提醒', fallback: 'G', tone: 'warn' },
       gemini_alert: { name: 'Gemini 主代理', mood: '紧急中断 / 警报', fallback: 'G', tone: 'err' },
+      luna_base: { name: 'Luna', mood: '月光观察员', fallback: '☾', tone: 'luna' },
       gpt_base: { name: 'GPT 子代理', mood: '冷静待命', fallback: 'C', tone: 'gpt' },
       gpt_working: { name: 'GPT 子代理', mood: '深度思考 / 执行中', fallback: 'C', tone: 'run' },
       gpt_success: { name: 'GPT 子代理', mood: '圆满交付', fallback: 'C', tone: 'ok' },
@@ -1523,7 +1524,7 @@ export function buildUiHtml() {
     const refreshBtn = document.getElementById('refresh-btn');
     const tabBtns = document.querySelectorAll('.tab-btn');
     const dashboard = (${createDashboard.toString()})({
-      state, mainEl, esc, fmtDur, fmtNum, fmtTime, statusBadge, selectedFlow, renderMiniJobAvatar,
+      state, mainEl, esc, fmtDur, fmtNum, fmtTime, statusBadge, selectedFlow, renderMiniJobAvatar, renderAvatarBtn,
       getActiveContext, saveSettingsPatch, fetchOverview, render, showToast,
     });
 
@@ -1893,7 +1894,7 @@ export function buildUiHtml() {
 
     function getAvatarSrc(key) {
       const raw = String(key || '');
-      const baseKey = raw.startsWith('gemini_') ? 'gemini_base' : (raw.startsWith('qwen_') ? 'qwen_base' : 'gpt_base');
+      const baseKey = raw.startsWith('luna_') ? 'luna_base' : raw.startsWith('gemini_') ? 'gemini_base' : (raw.startsWith('qwen_') ? 'qwen_base' : 'gpt_base');
       if (state.data?.meta?.settings?.avatarExpressions === false) return state.avatars?.[baseKey] || '';
       return state.avatars?.[raw] || state.avatars?.[baseKey] || '';
     }

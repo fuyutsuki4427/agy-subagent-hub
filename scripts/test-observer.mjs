@@ -72,6 +72,13 @@ test('Observation has independent consent and yields to active relay jobs in oth
   });
   assert.equal(collector.observe(data).status, 'deferred');
   assert.equal(collector.observe({ ...data, action: 'ask', question: '进度如何' }).status, 'deferred');
+  collector.saveSettings({ projectKey, observer: false, style: '可爱' });
+  collector.saveSettings({ alwaysObserver: true });
+  assert.equal(collector.observe(data).status, 'deferred');
+  assert.equal(collector.observe({ ...data, action: 'ask', question: '进度如何' }).status, 'deferred');
+  collector.saveSettings({ alwaysObserver: false });
+  assert.throws(() => collector.observe(data), /未开启/);
+  collector.saveSettings({ alwaysObserver: true });
   const blocked = createCodexVizCollector({ ...env, SUBAGENT_POLICY_JSON: '{"denyRelay":true}' });
   assert.throws(() => blocked.observe(data), /未开启/);
   collector.saveSettings({ metadataOnly: true });

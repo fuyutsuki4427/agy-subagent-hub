@@ -67,38 +67,10 @@
 }
 #luna-answer { white-space: pre-wrap; line-height: 1.7; overflow-wrap: anywhere; }
 .luna-links:not(:empty) { margin-top: 7px; }
-.moon {
-  display: inline-grid; place-items: center; width: 25px; height: 25px; border-radius: 50%;
-  background: radial-gradient(circle at 30% 22%, #ffefd4, #d5b6ff 65%, #9670fb);
-  color: #362257;
-}
-.moon i {
-  display: block;
-  position: relative;
-  width: 4px;
-  height: 4px;
-  margin-top: -4px;
-  border-radius: 50%;
-  box-shadow: -5px 0 currentColor, 5px 0 currentColor;
-}
-.moon i::before {
-  content: '';
-  position: absolute;
-  top: 4px;
-  left: -2px;
-  width: 8px;
-  height: 4px;
-  border-bottom: 1.5px solid;
-  border-radius: 50%;
-}
-.moon.busy i::before { border-radius: 0; width: 5px; left: 0; }
-.moon.alert i::before { transform: rotate(180deg); top: 6px; }
-.moon.alert { background: linear-gradient(125deg, #ffe9ab, #ffb586); }
+.chat-av-btn.tone-luna { background: linear-gradient(135deg, #ffe6a8, #b394ff 65%, #8974e5); }
 @media (prefers-reduced-motion: no-preference) {
-  .moon.busy, .need-tasks .tone-run { animation: luna-breathe 2.6s ease-in-out infinite; }
-  .moon i { animation: luna-blink 5s infinite; }
+  .need-tasks .tone-run { animation: luna-breathe 2.6s ease-in-out infinite; }
   @keyframes luna-breathe { 50% { transform: translateY(-2px); } }
-  @keyframes luna-blink { 0%, 94%, 100% { transform: scaleY(1); } 97% { transform: scaleY(.12); } }
 }
 .task-detail .chat-room-head { margin: 12px 0; }
 .task-detail .chat-duo { flex: 1 1 210px; }
