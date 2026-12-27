@@ -11,6 +11,10 @@ const cacheKeys = {
 };
 
 export const delegateOptions = {
+  deliverables: { type: "array", description: "Required Git changes. Repo-relative file and optional literal expected on an added line.",
+    items: { type: "object", additionalProperties: false, required: ["path"], properties: {
+      path: { type: "string" }, added: { type: "string", description: "New test name or feature symbol" },
+    } } },
   networkGraceSec: { type: "number", minimum: 0, maximum: 180, description: "Cloud reconnect grace 0-180s. Default 180s, or 0 with explicit timeoutSec." },
   verificationMode: { type: "string", enum: ["auto", "static", "targeted", "deferred"],
     description: "Prompt guidance only. targeted requires verificationCommands. Default auto." },
@@ -37,7 +41,37 @@ export function validateDelegateOptions(args, delegate = true) {
   if (["static", "deferred"].includes(mode) && args.strictVerification) {
     throw Error("strictVerification requires auto or targeted verification");
   }
+  if (args.deliverables !== undefined) {
+    if (args.sandbox !== "workspace-write" || !args.deliverables.length || args.deliverables.length > 24) {
+      throw Error("deliverables requires 1-24 items on a workspace-write delegate");
+    }
+    for (const item of args.deliverables) {
+      if (item.path.length > 320 || /[\\:\0-\x1f*?]/.test(item.path) ||
+          item.path.split("/").some(part => !part || part === "." || part === ".." || /^\.git$/i.test(part) || /[. ]$/.test(part)) ||
+          (item.added !== undefined && (!item.added.trim() || item.added.length > 160 || /[\r\n\0]/.test(item.added)))) {
+        throw Error("Invalid deliverable: use a repository-relative file path with / and a single-line added literal");
+      }
+    }
+  }
   if (isolateCaches.length && args.sandbox !== "workspace-write") throw Error("isolateCaches requires workspace-write");
+}
+
+export function deliveryInstructions(items) {
+  if (!items) return "";
+  return "\n\n[REQUIRED CHANGES] " + JSON.stringify(items) +
+    "\nEach file must change. Include each added literal on a new line of code or a test. Report evidence by file. For any unmet requirement start a line with [UNDELIVERED] and describe it.";
+}
+
+// Keep the legacy prompt fallback narrow: running tests alone never implies adding them.
+export function declaredOmission(prompt, reply) {
+  if (/^\s*\[UNDELIVERED\]/im.test(reply)) return "Worker reported [UNDELIVERED]";
+  const request = prompt.replace(/\b(?:do not|don't|never|no need to)\s+(?:add|write|create|implement|include)\b/gi, "")
+    .replace(/(?:无需|不要|不必|不需要)(?:新增|添加|编写|补充|增加|补齐)/g, "");
+  const asks = /\b(?:add|write|create|implement|include)\s+(?:[\w-]+\s+){0,6}tests?\b/i.test(request) ||
+    /(?:新增|添加|编写|补充|增加|补齐)[^\n。；]{0,32}(?:测试|用例)/.test(request);
+  const omitted = /\b(?:no (?:new )?(?:[\w-]+ ){0,5}tests? (?:were |was )?(?:added|written)|(?:did not|didn't|could not|couldn't) (?:add|write) (?:[\w-]+ ){0,5}tests?|tests?(?: cases)? (?:were |was )?not (?:added|written))\b/i.test(reply) ||
+    /(?:未|没有|没能)(?:能|有)?(?:新增|添加|编写|补充|增加|补齐)[^\n。；]{0,24}(?:测试|用例)/.test(reply);
+  return asks && omitted ? "Worker reported missing requested tests" : null;
 }
 
 export function verificationInstructions({ verificationMode: mode, verificationCommands }) {

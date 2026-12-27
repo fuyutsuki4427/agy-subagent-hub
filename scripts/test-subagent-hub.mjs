@@ -7,7 +7,8 @@ import path from "node:path";
 import { mock } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { waitBudgetSec } from "./job-protocol.mjs";
-import { scopeSample, buildTools, createBuildCache, scheduleReminders, verificationInstructions } from "./delegate-policy.mjs";
+import { matchReceipts, resolveConversationScope } from "./conversation-scope.mjs";
+import { declaredOmission, scopeSample, buildTools, createBuildCache, scheduleReminders, verificationInstructions } from "./delegate-policy.mjs";
 import { summarizeThroughput } from "./throughput.mjs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createCodexVizCollector, extractParentFollowups } from "../sidecars/subagent_viz/data-collector.mjs";
@@ -543,7 +544,9 @@ if (process.argv.includes("--mock-app-server")) {
             .join("|");
           fs.writeFileSync(path.join(t.cwd, "diamond-join.txt"), joined);
         }
-        const reply = textInput.includes("[MOCK_REPAIR]") && !textInput.includes("Repair pass:") && !textInput.includes("[MISSING_DEP]")
+        if (textInput.includes("[ADD_TEST]")) fs.writeFileSync(path.join(t.cwd, "app.test.js"), "test('platformMigration', () => {});\n");
+        const reply = textInput.includes("[OMIT_TESTS]") ? "108 passed. Dedicated new platform-specific test cases were not added beyond the updated compatibility fixtures."
+          : textInput.includes("[MOCK_REPAIR]") && !textInput.includes("Repair pass:") && !textInput.includes("[MISSING_DEP]")
           ? "[TEST_REPAIR] assertion failed"
           : textInput.includes("[MOCK_BLOCK]") && !textInput.includes("Resolve this blocker")
           ? "[TECHNICAL_BLOCKER] test evidence" : JSON.stringify({
@@ -861,6 +864,22 @@ if (process.argv.includes("--mock-app-server")) {
     assert.deepEqual(interactions.map((it) => it.action), [
       "dispatch", "completed", "parent_accept", "wait", "completed", "wait", "completed",
     ]);
+  }));
+
+  await test("Dashboard honors stored receipt scope and rejects conflicting transcript association", () => withTranscriptCollector(({
+    collector, writeTranscript, jobsFile,
+  }) => {
+    const jobId = "receipted-job";
+    writeTranscript("transcript.jsonl", [
+      plannerStep("", [{ name: "subagent_wait", args: { jobId } }]),
+      { type: "GENERIC", content: JSON.stringify({ jobId, status: "completed", output: "wrong conversation" }) },
+    ]);
+    fs.writeFileSync(jobsFile, JSON.stringify([{ jobId, status: "completed", ok: true, observedConversationId: "actual" }]));
+    assert.equal(collector.collect({ scope: "current", conversationId: "test-conversation" }).jobs.length, 0);
+    const [job] = collector.collect({ scope: "current", conversationId: "actual" }).jobs;
+    assert.equal(job.conversationId, "actual");
+    assert.equal(job.scopeSource, "transcript");
+    assert.doesNotMatch(JSON.stringify(collector.collect().jobs), /wrong conversation/);
   }));
 
   await test("Persisted job backfills leave cached transcript interactions intact", () => withTranscriptCollector(({
@@ -2161,6 +2180,119 @@ ${cargo}"`;
       CODEX_DEFAULT_WAIT_MS: "20000",
     };
     client = createMcpClient(mockEnv, ["--data-dir", tmpDataDir]);
+
+    await test("Only original, unambiguous dispatch receipts attribute a job", async () => {
+      const brain = path.join(integrationRoot, "receipt-test");
+      const id = "00000000-1111-2222-3333-444444444444";
+      const first = "10000000-1111-2222-3333-444444444444";
+      const second = "20000000-1111-2222-3333-444444444444";
+      const write = (conv, tool) => {
+        const dir = path.join(brain, conv, ".system_generated", "logs");
+        fs.mkdirSync(dir, { recursive: true });
+        const call = { name: "call_mcp_tool", args: { ServerName: '"subagent-hub_subagent-hub"', ToolName: JSON.stringify(tool) } };
+        fs.writeFileSync(path.join(dir, "transcript.jsonl"), [
+          plannerStep(id, [{ name: "read_file" }, call]), { type: "GENERIC", content: id },
+          { type: "GENERIC", content: "Duration: 30s\n" + JSON.stringify({ jobIds: [id] }) },
+        ].map(row => JSON.stringify(row)).join("\n"));
+      };
+      write(first, "subagent_batch");
+      write(second, "subagent_wait");
+      assert.equal((await matchReceipts(brain, new Set([id]), 0)).get(id), first);
+      write(second, "subagent_batch");
+      assert.equal((await matchReceipts(brain, new Set([id]), 0)).get(id), null);
+      assert.equal(resolveConversationScope({ cascade_id: first, sessionId: "shared" }).conversationId, first);
+      assert.equal(resolveConversationScope({ "com.google.antigravity": { conversationId: second } }).conversationId, second);
+      assert.equal(resolveConversationScope({ progressToken: first }, {}).conversationId, null);
+    });
+
+    await test("Missing host scope: persist receipt attribution without granting access", async () => {
+      const root = path.join(integrationRoot, "host");
+      const dir = path.join(root, "plugin_data", "subagent-hub");
+      const conv = "30000000-1111-2222-3333-444444444444";
+      const logDir = path.join(root, "brain", conv, ".system_generated", "logs");
+      fs.mkdirSync(logDir, { recursive: true });
+      const host = createMcpClient({ ...mockEnv, ANTIGRAVITY_CONVERSATION_ID: "", SUBAGENT_RECEIPTS: "true" }, ["--data-dir", dir]);
+      try {
+        const response = await host.callTool("subagent_delegate", { cwd: tmpGitDir, prompt: "receipt", waitMs: 0 });
+        const { jobId } = JSON.parse(response.content[0].text);
+        const call = { name: "call_mcp_tool", args: { ServerName: "subagent-hub", ToolName: "subagent_delegate" } };
+        fs.writeFileSync(path.join(logDir, "transcript.jsonl"), JSON.stringify(plannerStep("", [call])) + "\n" +
+          JSON.stringify({ type: "GENERIC", content: response.content[0].text }));
+        let recent;
+        for (let n = 0; n < 30; n++) {
+          await new Promise(r => setTimeout(r, 100));
+          recent = JSON.parse((await host.callTool("subagent_sessions")).content[0].text).recentJobs.find(j => j.jobId === jobId);
+          if (recent?.conversationId) break;
+        }
+        assert.equal(recent?.conversationId, conv);
+        assert.equal(recent.scopeSource, "transcript");
+        assert.equal((await host.callTool("subagent_wait", { jobId }, { conversation_id: conv })).isError, true);
+        assert.equal((await host.callTool("subagent_wait", { jobId })).isError, false);
+      } finally { await host.close(); }
+    });
+
+    await test("Async writers yield to independent work, then allow blocking collection", async () => {
+      const meta = { "com.google.antigravity/cascadeId": "writer-A" };
+      const run = await client.callTool("subagent_delegate", {
+        cwd: tmpGitDir, prompt: "[SLOW] work", sandbox: "workspace-write", worktree: true, waitMs: 0,
+      }, meta);
+      const { jobId, message } = JSON.parse(run.content[0].text);
+      assert.match(message, /independent work/);
+      const wrong = await client.callTool("subagent_wait", { jobId, waitMs: 0 }, { cascadeId: "writer-B" });
+      assert.equal(wrong.isError, true);
+      for (const args of [{ jobId }, { jobIds: [jobId], mode: "all" }]) {
+        const check = await client.callTool("subagent_wait", { ...args, waitMs: 60000 }, meta);
+        const pending = JSON.parse(check.content[0].text);
+        assert.equal(pending.status, "running");
+        assert.match(pending.message, /blocked:true/);
+      }
+      const done = await client.callTool("subagent_wait", { jobId, blocked: true, waitMs: 60000 }, meta);
+      assert.match(done.content[0].text, /Exit: 0/);
+      await client.callTool("subagent_worktree_cleanup", { jobId, force: true }, meta);
+    });
+
+    await test("Delivery gate catches missing tests, rejects weakening and checks the continued snapshot", async () => {
+      assert.ok(declaredOmission("新增平台专项测试", "未添加平台测试"));
+      assert.equal(declaredOmission("Run existing tests", "No new tests were added"), null);
+      assert.equal(declaredOmission("Add tests", "All new tests passed"), null);
+      assert.equal(declaredOmission("Do not add tests", "No tests were added"), null);
+      assert.ok(declaredOmission("implement feature", "[UNDELIVERED] missing API"));
+      const task = { cwd: tmpGitDir, sandbox: "workspace-write", worktree: true, waitMs: 20000, prompt: "[EDIT_FILE] Add thorough unit tests" };
+      const legacy = await client.callTool("subagent_delegate", { ...task, prompt: task.prompt + " [OMIT_TESTS]" });
+      assert.equal(legacy.isError, true);
+      assert.match(legacy.content[0].text, /missing requested tests/);
+      const legacyId = legacy.content[0].text.match(/continueJobId=([\w-]+)/)[1];
+      await client.callTool("subagent_worktree_cleanup", { jobId: legacyId, force: true });
+      const deliverables = [{ path: "app.txt", added: "edited-by-mock" }, { path: "app.test.js", added: "platformMigration" }];
+      const failed = await client.callTool("subagent_delegate", { ...task, deliverables });
+      assert.equal(failed.isError, true, failed.content[0].text);
+      assert.match(failed.content[0].text, /Missing change evidence: .*app.test.js/);
+      const id = failed.content[0].text.match(/continueJobId=([\w-]+)/)[1];
+      const apply = await client.callTool("subagent_worktree_integrate", { jobId: id, mode: "apply" });
+      assert.match(apply.content[0].text, /Incomplete delivery/);
+      const retry = { ...task, continueJobId: id, prompt: "[ADD_TEST] finish" };
+      assert.equal((await client.callTool("subagent_delegate", retry)).isError, true);
+      const done = await client.callTool("subagent_delegate", { ...retry, deliverables });
+      assert.equal(done.isError, false, done.content[0].text);
+      const jobId = done.content[0].text.match(/Job: ([\w-]+)/)[1];
+      fs.appendFileSync(path.join(done.content[0].text.match(/Worktree: ([^\]\n]+)/)[1], "app.txt"), "external edit");
+      const stale = await client.callTool("subagent_worktree_integrate", { jobId, mode: "apply" });
+      assert.equal(stale.isError, true);
+      await client.callTool("subagent_worktree_cleanup", { jobId, force: true });
+      const mixed = await client.callTool("subagent_batch", { cwd: tmpGitDir, waitMs: 20000, tasks: [
+        { id: "edit", prompt: "[EDIT_FILE]", sandbox: "workspace-write", worktree: true, deliverables },
+        { id: "consumer", dependsOn: ["edit"], prompt: "must not run" },
+      ] });
+      const [edit, consumer] = JSON.parse(mixed.content[0].text).tasks;
+      assert.equal(edit.ok, false);
+      assert.equal(consumer.status, "failed");
+      assert.match(JSON.stringify(consumer), /Skipped task/);
+      await client.callTool("subagent_worktree_cleanup", { jobId: edit.jobId, force: true });
+      const bad = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks: [
+        { id: "bad", prompt: "skip", sandbox: "workspace-write", deliverables: [{ path: "../secret" }] },
+      ] });
+      assert.match(bad.content[0].text, /Invalid deliverable/);
+    });
 
     await test("Bound scope samples, override cache policy and slice waits independently", () => {
       const sample = scopeSample(Array(6564).fill("x".repeat(400)), x => x);

@@ -872,6 +872,43 @@ export async function inspectWorktreeChanges({ worktreePath, worktreeBase = null
   };
 }
 
+// Only inspect actual Git changes. A pre-existing dirty file is not a reliable
+// baseline for added lines. Continuations instead use their original clean base.
+export async function missingDeliverables(items, before, changes, continuationBase) {
+  const missing = [];
+  const seen = new Map();
+  const paths = new Map(changes?.filter(f => f.status !== "!!").map(f => [f.path, f.status]));
+  async function addedLines(file) {
+    const root = before.repoRoot;
+    const absolute = path.join(root, file);
+    try {
+      const stat = fs.lstatSync(absolute);
+      if (!stat.isFile() || fs.realpathSync(absolute) !== path.join(fs.realpathSync(root), file)) return null;
+      if (paths.get(file) === "??") {
+        if (stat.size > 2 * 1024 * 1024) return null;
+        const text = fs.readFileSync(absolute, "utf8");
+        return text.includes("\0") ? null : text;
+      }
+      const diff = await runGitCapture(root, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "-U0", continuationBase || before.head, "--", file]);
+      if (!diff.ok) return null;
+      const lines = diff.stdout.split("\n");
+      const hunk = lines.findIndex(line => line.startsWith("@@ "));
+      return hunk === -1 ? null : lines.slice(hunk).filter(line => line.startsWith("+")).map(line => line.slice(1)).join("\n");
+    } catch { return null; }
+  }
+  for (const item of items) {
+    const file = item.path;
+    if (!seen.has(file)) {
+      const eligible = before?.head && paths.has(file) && (continuationBase || !before.entries.has(file));
+      seen.set(file, eligible ? await addedLines(file) : null);
+    }
+    const added = seen.get(file);
+    if (!added?.trim() || (item.added && !added.includes(item.added))) missing.push(item);
+  }
+  return missing;
+}
+
 export async function worktreeCheckpoint(worktreePath) {
   const [head, status, index] = await Promise.all([
     probeHeadCommit(worktreePath),

@@ -3,7 +3,7 @@ name: subagent-hub
 description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.9.1
+# Subagent Hub 4.10.0
 
 Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
 
@@ -12,6 +12,11 @@ Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, S
 - For large components, write a small working skeleton, then patch behavior, markup and styles in separate, testable steps. Prefer one substantial write per response. Aim for at most 200–300 new lines or about 10 KB of generated edits, whichever comes first. Use smaller patches for dense code. Keep ordinary small edits together.
 - After an interrupted generation, EOF, timeout or handoff, check the target diff and relevant lines on disk before retrying. Keep completed work, resume at the first missing piece and halve the next patch after a repeated failure. Check outstanding job IDs before requesting any more work. Never replay a whole file or batch just because the stream ended.
 - Near 120–150K context, review context pressure. If needed, compact with a short checkpoint of decisions, paths, completed edits, pending job IDs and remaining checks. Reuse focused excerpts and verify the assembled UI and interactions yourself.
+
+## Parallel implementation and acceptance
+
+- Dispatch background writers with waitMs:0. Continue independent frontend, tests or documentation without polling. Do not put a wait or waitCommand in the same turn as edits. At a real milestone collect once with waitMs:0. Only when the next step depends on the result and nothing independent remains use subagent_wait({jobId,blocked:true,waitMs:60000}) or the returned waitCommand.
+- Translate required files, features and new tests into deliverables on each writer, e.g. [{path:"src/db/tests.rs",added:"platform_migration"}]. Use repo-relative paths and unique new test names or implementation symbols. Pair with strictVerification:true for executable tests. Check the actual diff and assertions. For [Incomplete delivery] inspect missing evidence, continue with the unchanged checklist where eligible, and rerun verification before integration.
 
 ## Time and recovery
 
@@ -32,7 +37,7 @@ Gemini chooses whether, how many, how deep and when to follow up. Use the shapes
 
 - Requested Git audit only: subagent_review({cwd,uncommitted:true,prompt,waitMs:60000}) for working changes. Sol medium. Use the requested revision.
 - For an independently requested review alongside discovery, add {id:"audit",kind:"review",uncommitted:true,prompt:scope} to the batch. Never schedule an audit just for discovery.
-- Completed results are already claimed. Check each status. For a running short batch use subagent_wait({jobIds,mode:"all",waitMs:60000}) with returned IDs, then only runningJobs IDs. Single: use jobId. Never redispatch on timeout. Read further pages only if needed via readWith or resultOffset=nextOffset. Avoid progress-only turns.
+- Completed results are already claimed. Check each status. For a running short read-only batch use subagent_wait({jobIds,mode:"all",waitMs:60000}) with returned IDs, then only runningJobs IDs. Single: use jobId. Never redispatch on timeout. Read further pages only if needed via readWith or resultOffset=nextOffset. Avoid progress-only turns.
 - When the user asks why, include one targeted definition lookup for unexplained codes/enums in permitted project dictionaries, even known ignored business files if allowed. Pass that scope to Scout. If still unresolved and not searched, verify once locally. Respect explicit boundaries, exclude secrets/builds/dependencies, cite file:line or mark unknown.
 
 **Independent acceptance.** Use evidence according to risk. Keep or overturn conclusions independently. Gemini decides whether to integrate GPT code or act on GPT audits. Compare actual diffs and findings against user requirements, surrounding code and tests. Verify triggers and reproduce material concerns when feasible. Accept, adapt, reject or defer each material claim. Explain important disagreements and unknowns. Never apply fixes or approve a change solely on GPT's verdict.

@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.9.1)
+# AGY Subagent Hub (`subagent-hub` v4.10.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,13 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.10.0 后台等待、交付检查与会话归属
+
+- 后台写任务以 `waitMs:0` 派发。先做独立工作，在阶段节点用 `waitMs:0` 领取结果。若 `subagent_wait` 包含运行中的写任务，超过 5 秒的等待默认立即返回进度。确实需要阻塞时传 `{"jobId":"…","blocked":true,"waitMs":60000}`。短只读调查、取消、续读和中途指导沿用原策略。外部 `waitCommand` 仍会阻塞调用方，只在没有独立工作时执行。
+- 在单次委派或批次的写任务里设置 `deliverables`，例如 `[{"path":"src/db.rs","added":"fn migrate_platforms"},{"path":"tests/db.rs","added":"fn migrates_legacy_platforms"}]`。每项检查仓库相对路径及新增的非空文本，可用 `added` 指定新增行必须包含的字面量。最多 24 项，使用正斜线和干净的 Git 基线。删除、只有旧代码、无法读取或超过检查上限的差异均不能充当新增证据。用例名称只能定位改动，仍需审查断言并通过 `strictVerification:true` 检查测试执行。
+- 缺项、写入者声明 `[UNDELIVERED]`，或明确要求新增测试而答复声明未添加时，任务会以 `[Incomplete delivery]` 失败，阻止应用和下游复用。自然语言识别限于常见中英文表述。按回执检查工作树，符合续接条件时原样保留清单及顺序，补齐后重新验证。共享目录写入不会自动撤销。
+- 优先使用宿主 MCP 元数据中的会话或 Cascade 标识。默认 `plugin_data` 布局下若缺失，插件在派单后异步查找最近一分钟更新的宿主日志，最多尝试三次，每份仅检查末尾 512 KiB。仅按原始派单回执中的任务编号匹配，冲突不归属。匹配结果以 `observedConversationId` 单独保存在本机，供调度台和 `subagent_sessions` 展示，标为 `transcript`。它不参与任务授权，也不能替代宿主提供的会话隔离。可设置 `SUBAGENT_RECEIPTS=false` 关闭此回填。
 
 ## 4.9.1 目录范围与越界恢复
 
@@ -410,7 +417,7 @@ MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT
 - Git 审查统一使用包含明确范围和审计规则的只读执行，支持未提交改动、`base` 或 `commit`。`base` 与 `commit` 互斥。
 ### 等待、认领与续读
 
-1. `waitMs` 控制本次调用等待多久（默认 15,000 毫秒，最大 150,000 毫秒）；`timeoutSec` 控制任务执行预算（委派默认 900 秒，直连与审查默认 300 秒）。等待结束不等于任务超时。排队时间还可能拉长批次总耗时。
+1. 写任务长等待需显式传 `blocked:true`，详见上方 4.10.0 说明。`waitMs` 控制本次调用等待多久（默认 15,000 毫秒，最大 150,000 毫秒）；`timeoutSec` 控制任务执行预算（委派默认 900 秒，直连与审查默认 300 秒）。等待结束不等于任务超时。排队时间还可能拉长批次总耗时。
 2. `waitCommand` 等待完成信号，并在需要时只读查询 SQLite。退出码 `0` 表示满足等待条件，**不表示执行成功**；`2` 表示等待超时。它不领取正文，也不取消任务。
 3. 调用 `subagent_wait` 传 `jobId` 或 `jobIds`（最多 16 个）。`mode:"any"` 等至少一个结束，`"all"` 在等待预算内等全部结束。检查每个结果及 `hasErrors`；下一次只传 `runningJobs` 中的 `jobId`。同步调用已经返回的结果也算已认领。
 4. 结果回包以 512 KiB 为预算，与上游工件的大小限制相互独立。批量项标记 `paged:true` 时，把 `readWith` 直接作为 `subagent_wait` 参数；若单任务已返回第一页，则从 `nextOffset` 继续。逐页拼接 `output` 至 `nextOffset:null` 后再解析。偏移量是 UTF-16 位置，不是字节数。

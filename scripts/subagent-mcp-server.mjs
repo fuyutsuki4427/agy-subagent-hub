@@ -4,7 +4,8 @@ import { setTimeout as delayRetry } from "node:timers/promises";
 import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
 import { createRecoveryTracker } from "./command-diagnostics.mjs";
 import { createHash, randomUUID } from "node:crypto";
-import { buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
+import { createReceiptTracker, resolveConversationScope } from "./conversation-scope.mjs";
+import { deliveryInstructions, declaredOmission, buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
 import { summarizeThroughput } from "./throughput.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -43,6 +44,7 @@ import {
   assertManagedWorktreeValid,
   captureGitSnapshot,
   collectFrozenGitDiff,
+  missingDeliverables,
   createDetachedWorktree,
   inspectWorktreeChanges,
   integrateDetachedWorktree,
@@ -186,6 +188,10 @@ function jobTokenUsage(usage) {
     contextWindow: usage.context_window ?? null,
   };
 }
+
+const WRITER_HINT = "Continue independent work now. Do not poll or run waitCommand alongside edits. At a milestone collect with waitMs:0. Only when blocked, use blocked:true with waitMs:60000 or waitCommand, then collect with waitMs:0. Never redispatch.";
+const waitHint = (writer) => writer ? WRITER_HINT :
+  "For short groups wait with mode:all. For background jobs use waitCommand only when idle. Exit 0 or 2: collect with waitMs:0. Continue only runningJobs. Never redispatch.";
 
 const WAIT_MS_PROPERTY = {
   type: "number",
@@ -477,6 +483,7 @@ const TOOLS = [
           description: "When jobIds has multiple items: 'all' waits until every job settles (within waitMs); 'any' returns as soon as at least one job settles.",
         },
         waitMs: WAIT_MS_PROPERTY,
+        blocked: { type: "boolean", description: "True only if no independent work remains. Otherwise long writer waits return immediately." },
         steer: {
           type: "string",
           description:
@@ -968,10 +975,10 @@ const TOOLS = [
 
 // Keep the complete schema for validation and opt-in help. Avoid repeating model catalogs on every request.
 const shortHelp = {
-  subagent_delegate: "Use subagent_scout before bulk reads. Execute one backend unit with absolute cwd. Sol medium default.",
+  subagent_delegate: "Use subagent_scout before bulk reads. Background writer: waitMs:0, deliverables for required changes. Continue independent work.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
   subagent_batch: "Gemini chooses 1-8 concurrent scopes. Use {cwd,maxConcurrency,waitMs:60000,tasks:[{id,preset:\"scout\",prompt}]} for independent facts. Review only on request. Isolate writers.",
-  subagent_wait: "Wait and collect by jobId or jobIds. For short groups use mode=all, waitMs=60000. Continue only runningJobs. Also steer or cancel.",
+  subagent_wait: "Work independently first. Check at milestones with waitMs:0. For long writer waits set blocked:true only at a dependency. Continue only runningJobs.",
   subagent_sessions: "Inspect jobs, sessions and queue without inference.",
   subagent_trace: "Page job events and evidence.",
   subagent_worktree_integrate: "Check then apply a verified worktree. Inspect conflicts before cleanup.",
@@ -1057,14 +1064,6 @@ function buildMultiWaitCommand(dataDir, jobIds, mode = "all", timeoutSec = 930) 
   return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --jobs ${quoteCliArg(jobIds.join(","))} --mode ${quoteCliArg(mode)} --timeout ${timeoutSec}`;
 }
 
-function resolveConversationScope(meta) {
-  for (const field of ["com.google.antigravity/conversationId", "com.google.antigravity/conversation-id", "conversationId", "sessionId"]) {
-    const candidate = meta?.[field];
-    if (typeof candidate === "string" && candidate.trim()) return { conversationId: candidate.trim(), scopeSource: field };
-  }
-  const configured = process.env.ANTIGRAVITY_CONVERSATION_ID?.trim();
-  return { conversationId: configured || null, scopeSource: configured ? "environment" : "unknown" };
-}
 
 function delay(ms, signal) {
   if (signal?.aborted) {
@@ -1142,6 +1141,7 @@ function continuationPolicy(args) {
   const scope = [args.allowedPaths, args.forbiddenPaths, args.allowUiPaths, args.protectUi !== false,
     args.onViolation, args.contractFiles, args.verificationMode ?? "auto", args.verificationCommands,
     args.preset ?? "default", args.strictVerification === true, args.networkAccess === true, args.extraWriteRoots];
+  if (args.deliverables) scope.push(args.deliverables.map(({ path, added }) => [path, added]));
   return createHash("sha256").update(JSON.stringify(scope)).digest("hex");
 }
 
@@ -1577,6 +1577,17 @@ function createServer() {
     jobHistory.set(persisted.jobId, persisted);
   }
 
+  const trackReceipt = createReceiptTracker(config.dataDir, (id, observed) => {
+    if (!stateStore.recordReceipt(id, observed)) return;
+    for (const item of [jobs.get(id), jobHistory.get(id)]) {
+      if (item && !item.conversationId) item.observedConversationId = observed;
+    }
+  });
+  const displayScope = record => ({
+    conversationId: record.conversationId || record.observedConversationId || null,
+    scopeSource: record.conversationId ? record.scopeSource : record.observedConversationId ? "transcript" : "unknown",
+  });
+
   const activeWriteRepos = new Map(); // Normalized non-worktree repo root/cwd -> { jobId, cwd, startedAt }
   const acquireWorktreeLock = (worktreePath, jobId) => {
     const lock = stateStore.tryAcquireRepoWriteLock(normalizeCwdKey(worktreePath), { jobId, cwd: worktreePath });
@@ -1761,6 +1772,7 @@ function createServer() {
     snapshotSources: job.snapshotSources,
     seedTree: job.seedTree ?? null,
     scopeSource: job.scopeSource,
+    observedConversationId: job.observedConversationId ?? jobHistory.get(job.id)?.observedConversationId ?? null,
     kind: job.kind,
     status: job.status,
     ok: job.ok,
@@ -1796,6 +1808,7 @@ function createServer() {
     scopeViolations: job.scopeViolations ?? [],
     scopeViolationsTotal: job.scopeViolations?.length ?? 0,
     verificationSignal: job.verificationSignal ?? null,
+    delivery: job.delivery ?? null,
     prompt: process.env.SUBAGENT_STORE_PROMPTS !== "false" && job.prompt ? job.prompt.slice(0, 16_000) : null,
     error: job.error ?? null,
     liveThinkingSummary: job.liveThinkingSummary ?? null,
@@ -2270,8 +2283,7 @@ function createServer() {
             waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--job", job.id, "--timeout", String(waitBudgetSec([job]))],
             waitCommand: buildWaitCommand(config.dataDir, job.id, waitBudgetSec([job])),
             waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
-            message:
-              "Run waitCommand. Exit 0 or 2: call subagent_wait(jobId, waitMs: 0). A slice ending does not cancel the job. Do not redispatch.",
+            message: waitHint(job.sandbox === "workspace-write"),
           },
           null,
           2
@@ -2977,6 +2989,7 @@ function createServer() {
         prompt: args.prompt,
       });
       created.strictVerification = args.strictVerification === true;
+      if (args.deliverables) created.delivery = { required: args.deliverables, ok: false };
       if (source) created.continuedFrom = source.jobId;
       created.verificationMode = args.verificationMode ?? "auto";
       created.attempts = [];
@@ -3124,7 +3137,7 @@ function createServer() {
           beforeGitSnapshot = await captureGitSnapshot(runCwd);
         }
         if (sandbox === "workspace-write" && !beforeGitSnapshot?.head &&
-            (job.strictVerification || (initialScopePolicy.active && initialScopePolicy.onViolation === "fail"))) {
+            (args.deliverables || job.strictVerification || (initialScopePolicy.active && initialScopePolicy.onViolation === "fail"))) {
           throw new Error("Strict verification requires a reliable Git baseline before writing.");
         }
 
@@ -3176,7 +3189,10 @@ function createServer() {
             appendTrace(job, "worktree", "Restored explicitly approved files for fresh verification");
           }
         }
-        const effectivePrompt = composeGuardedPrompt((source
+        const deliveryReminder = sandbox === "workspace-write" && !args.deliverables && !outputSchema
+          ? "Before reporting success, check all requested features, files and tests. If any are missing, start a line with [UNDELIVERED] and explain.\n"
+          : "";
+        const effectivePrompt = composeGuardedPrompt(deliveryReminder + (source
           ? "Continue the partial edits already on disk. Inspect the diff before editing, avoid repeating side effects and run fresh verification.\n"
           : "") + instructions, {
           contractEntries,
@@ -3209,7 +3225,7 @@ function createServer() {
             const handle = await startAppServerTurn({
               access: cache ? { networkAccess: access?.networkAccess ?? false, roots: [...(access?.roots ?? []), cache.root] } : access,
               cacheEnv: cache?.env,
-              prompt: prompt + verificationInstructions(args) +
+              prompt: prompt + deliveryInstructions(args.deliverables) + verificationInstructions(args) +
                 (cache ? "\nUse the supplied cache environment (" + Object.keys(cache.env).join(", ") + "). Do not create substitute caches in the project." : ""),
               images,
               outputSchema,
@@ -3518,6 +3534,21 @@ function createServer() {
             }
           }
 
+          const omission = declaredOmission(args.prompt, res.finalMessage || "");
+          if (args.deliverables || omission) {
+            const combined = args.deliverables && source
+              ? await collectFrozenGitDiff(runCwd, job.worktreeBase) : gitInfo;
+            const missing = args.deliverables ? await missingDeliverables(args.deliverables, beforeGitSnapshot,
+              combined?.allChangedFiles, source?.worktreeBase) : [];
+            job.delivery = { required: args.deliverables ?? [], missing, omission, ok: !omission && !missing.length };
+            if (!job.delivery.ok) {
+              const reason = [omission, missing.length ? "Missing change evidence: " + JSON.stringify(missing) : null]
+                .filter(Boolean).join(". ");
+              appendTrace(job, "delivery", reason);
+              res = { ...res, ok: false, exitCode: res.exitCode || 2, errors: [...(res.errors ?? []), "[Incomplete delivery] " + reason] };
+            }
+          }
+
           // Auto-clean freshly created empty detached worktree if an ephemeral turn failed or was cancelled with 0 changes
           if (!persist && createdFreshWorktree && !res.ok && !job.scopeRecovery && job.worktreePath && job.originRepoRoot) {
             const changedTotal = gitInfo?.allChangedFiles?.length ?? gitInfo?.changedFiles?.length ?? 0;
@@ -3727,6 +3758,7 @@ function createServer() {
                     route: refreshedJob.route,
                     sandbox: refreshedJob.sandbox,
                     cwd: refreshedJob.cwd,
+                    message: waitHint(refreshedJob.sandbox === "workspace-write"),
                     waitCommand: buildWaitCommand(config.dataDir, jobId, waitBudgetSec([refreshedJob])),
                   },
                   null,
@@ -3885,7 +3917,13 @@ function createServer() {
     if (args.images !== undefined && steer === undefined) {
       throw new Error("subagent_wait: images is only allowed when steer is provided");
     }
-    const waitMs = clampWaitMs(args.waitMs, config.defaultWaitMs);
+    const requestedWait = clampWaitMs(args.waitMs, config.defaultWaitMs);
+    // A long wait in the same host turn as an edit stalls the entire turn.
+    const waitForTargets = ids => !cancel && steer === undefined && !args.blocked &&
+      (args.blocked === false || requestedWait > 5000) && ids.some(id => {
+        const job = jobs.get(id) ?? stateStore.getJob(id);
+        return job?.sandbox === "workspace-write" && job.status === "running" && isConversationVisible(job, conversationId);
+      }) ? 0 : requestedWait;
     const singleId = typeof args.jobId === "string" ? args.jobId.trim() : "";
     const hasBatchIds = Array.isArray(args.jobIds);
     if (args.resultOffset !== undefined) {
@@ -3898,7 +3936,7 @@ function createServer() {
 
     if (!hasBatchIds) {
       if (!singleId) throw new Error("subagent_wait: jobId (or jobIds) is required");
-      return singleResult(singleId, await handleWaitSingle(singleId, { cancel, steer, images: args.images, waitMs }, requestSignal, reportProgress, conversationId), stateStore.markPaged);
+      return singleResult(singleId, await handleWaitSingle(singleId, { cancel, steer, images: args.images, waitMs: waitForTargets([singleId]) }, requestSignal, reportProgress, conversationId), stateStore.markPaged);
     }
 
     const ids = [...new Set([...(singleId ? [singleId] : []), ...args.jobIds.map((x) => String(x ?? "").trim()).filter(Boolean)])];
@@ -3908,6 +3946,7 @@ function createServer() {
     if (ids.length > 16) {
       throw new Error("subagent_wait: jobIds supports at most 16 jobIds per call");
     }
+    const waitMs = waitForTargets(ids);
     if (steer !== undefined && ids.length > 1) {
       throw new Error("subagent_wait: steer only supports a single jobId");
     }
@@ -4010,6 +4049,7 @@ function createServer() {
           jobId: id,
           status: "running",
           kind: live?.kind ?? persisted?.kind ?? "delegate",
+          sandbox: live?.sandbox ?? persisted?.sandbox ?? null,
           model: live?.model ?? persisted?.model ?? null,
           route: live?.route ?? persisted?.route ?? null,
           worktreePath: live?.worktreePath ?? persisted?.worktreePath ?? null,
@@ -4032,6 +4072,7 @@ function createServer() {
       runningJobs,
       ...(pendingIds.length > 0
         ? {
+            message: waitHint(runningJobs.some(j => j.sandbox === "workspace-write")),
             waitCommand: buildMultiWaitCommand(config.dataDir, pendingIds, waitMode, pendingBudget),
             waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", pendingIds.join(","), "--mode", waitMode, "--timeout", String(pendingBudget)],
           }
@@ -4049,6 +4090,7 @@ function createServer() {
     const activeJobs = [...jobs.values()]
       .filter((job) => visible(job) && (!job.settled || allRecent.get(job.id)?.unclaimed !== false))
       .map((job) => ({
+        ...displayScope(job),
         jobId: job.id,
         kind: job.kind,
         sessionKey: job.sessionKey,
@@ -4073,7 +4115,7 @@ function createServer() {
       const running = record.status === "running";
       if (running ? !isOwnerAlive(record.ownerPid, record.ownerInstanceId) : !record.unclaimed) continue;
       activeJobs.push({
-        jobId: record.jobId, kind: record.kind, sessionKey: record.sessionKey, threadId: record.threadId,
+        ...displayScope(record), jobId: record.jobId, kind: record.kind, sessionKey: record.sessionKey, threadId: record.threadId,
         model: record.model, route: record.route, sandbox: record.sandbox, cwd: record.cwd,
         repoRoot: record.repoRoot, worktreePath: record.worktreePath, status: running ? "running" : "completed_unclaimed", remote: true,
         ...(running ? {} : { actualStatus: record.status }),
@@ -4088,7 +4130,7 @@ function createServer() {
       .slice(0, includeDiff ? 30 : 20)
       .map((rec) => ({
         jobId: rec.jobId,
-        scopeSource: rec.scopeSource,
+        ...displayScope(rec),
         kind: rec.kind,
         status: rec.status,
         ok: rec.ok,
@@ -4109,6 +4151,7 @@ function createServer() {
         changedFilesCount: rec.changedFiles?.length ?? 0,
         preset: rec.preset ?? "default",
         verificationMode: rec.verificationMode,
+        ...(rec.delivery ? { deliveryOk: rec.delivery.ok, missingCount: rec.delivery.missing?.length } : {}),
         estimatedCostUsd: rec.estimatedCostUsd ?? null,
         scopeViolationsCount: rec.scopeViolationsTotal ?? rec.scopeViolations?.length ?? 0,
         ...(includeDiff ? { changedFiles: rec.changedFiles ?? [], diffStat: rec.diffStat ?? "" } : {}),
@@ -4743,6 +4786,20 @@ function createServer() {
       const latest = writers[0];
       if (mode !== "check" && writers.some(writer => writer.scopeRecovery) && !latest?.ok)
         throw Error("Scope recovery requires a successful continuation before integration.");
+      const deliveryGate = mode !== "check" && writers.some(writer => writer.delivery);
+      if (deliveryGate) {
+        if (!latest?.ok || !latest.outputSnapshot || latest.delivery?.ok === false) {
+          throw Error("Incomplete delivery: finish the required changes and verify the worktree before integration.");
+        }
+        // Later turns may touch different files. Re-check earlier contracts against the combined worktree.
+        const previous = writers.slice(1).flatMap(writer => writer.delivery?.required ?? []);
+        if (previous.length) {
+          const combined = await collectFrozenGitDiff(current.worktreePath, current.worktreeBase);
+          const missing = await missingDeliverables(previous, { head: current.worktreeBase, repoRoot: current.worktreePath },
+            combined?.allChangedFiles, current.worktreeBase);
+          if (missing.length) throw Error("Incomplete delivery: required changes missing from combined worktree: " + JSON.stringify(missing));
+        }
+      }
       const enforce = mode !== "check" && writers.some((record) => record.strictVerification);
       if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
           latest.verificationSignal?.lastTestPassed !== true || latest.verificationSignal.warning)) {
@@ -4757,7 +4814,7 @@ function createServer() {
         worktreeBase: current.worktreeBase,
         dataDir: config.dataDir,
         mode,
-        expectedSnapshot: enforce ? latest.outputSnapshot : null,
+        expectedSnapshot: enforce || deliveryGate ? latest.outputSnapshot : null,
       });
 
       integrationPayload = {
@@ -5869,6 +5926,7 @@ function createServer() {
                 worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
                 strictVerification: node.task.strictVerification,
+                deliverables: node.task.deliverables,
                 verificationMode: node.task.verificationMode,
                 verificationCommands: node.task.verificationCommands,
                 isolateCaches: node.task.isolateCaches,
@@ -5972,8 +6030,7 @@ function createServer() {
         waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "any", "--timeout", String(batchBudget)],
         waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "any", batchBudget),
         waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
-        message:
-          "For short groups use subagent_wait({jobIds, mode:'all', waitMs:60000}). For background work run waitCommand then collect with waitMs:0 on exit 0 or 2. Continue only runningJobs. Do not redispatch.",
+        message: waitHint(writeTaskCount > 0),
       };
       return {
         content: [{ type: "text", text: JSON.stringify(runningPayload, null, 2) }],
@@ -6154,6 +6211,7 @@ function createServer() {
             result = await handleAppControl(args, controller.signal, conversationId);
           }
           sendResult(id, result);
+          if (!conversationId && /^subagent_(delegate|batch|direct|scout|review)$/.test(toolName)) trackReceipt(result);
         } catch (err) {
           sendResult(id, {
             content: [{ type: "text", text: `Subagent Hub error: ${err?.message || String(err)}` }],

@@ -252,6 +252,7 @@ function sanitizePersistedJob(raw) {
     timings: raw.timings ?? null,
     phase: typeof raw.phase === "string" ? raw.phase : null,
     strictVerification: raw.strictVerification === true,
+    delivery: raw.delivery && typeof raw.delivery === "object" ? raw.delivery : null,
     verificationMode: typeof raw.verificationMode === "string" ? raw.verificationMode : undefined,
     attempts: Array.isArray(raw.attempts) ? raw.attempts.slice(0, 3)
       .filter(a => a && typeof a.model === "string" && typeof a.route === "string")
@@ -259,6 +260,7 @@ function sanitizePersistedJob(raw) {
     outputSnapshot: typeof raw.outputSnapshot === "string" ? raw.outputSnapshot : null,
     snapshotSources: Array.isArray(raw.snapshotSources) ? raw.snapshotSources.slice(0, 12) : [],
     seedTree: typeof raw.seedTree === "string" ? raw.seedTree : null,
+    observedConversationId: typeof raw.observedConversationId === "string" ? raw.observedConversationId : null,
     scopeSource: raw.scopeSource || (raw.conversationId ? "host" : "unknown"),
     kind: typeof raw.kind === "string" ? raw.kind : "delegate",
     status: typeof raw.status === "string" ? raw.status : "failed",
@@ -1485,6 +1487,14 @@ export function createStateStore({ dataDir }) {
     mutateSessions,
     loadJobs,
     getJob,
+    // Atomic metadata patch: do not replay a stale status, claim or worktree state.
+    recordReceipt(jobId, observed) {
+      return withCoordinatorDb(dbPath, db => db.prepare(
+        "UPDATE jobs SET data_json = json_set(data_json, '$.observedConversationId', ?) " +
+        "WHERE job_id = ? AND json_extract(data_json, '$.conversationId') IS NULL " +
+        "AND json_extract(data_json, '$.observedConversationId') IS NULL"
+      ).run(observed, jobId).changes);
+    },
     upsertJob,
     saveJobResult,
     getPersistedJobResult,

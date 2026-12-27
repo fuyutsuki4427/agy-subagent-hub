@@ -1607,8 +1607,14 @@ export function createCodexVizCollector(env = process.env) {
     const multiplier = settings.multiplier;
     const { transcriptJobs, convIds, timelines } = settings.metadataOnly ? { transcriptJobs: new Map(), convIds: [] }
       : transcriptScanner.scanAll(scope === 'current' ? conversationId : null);
-    const persistedJobs = stateStore.loadJobs().filter((record) => scope !== 'current' ||
-      (conversationId && (record.conversationId || transcriptJobs.get(record.jobId)?.conversationId) === conversationId));
+    // A wait for another conversation's ID must not seed a conflicting transcript-only job.
+    const records = stateStore.loadJobs();
+    for (const record of records) {
+      const attributed = record.conversationId || record.observedConversationId;
+      if (attributed && transcriptJobs.get(record.jobId)?.conversationId !== attributed) transcriptJobs.delete(record.jobId);
+    }
+    const persistedJobs = records.filter((record) => scope !== 'current' ||
+      (conversationId && (record.conversationId || record.observedConversationId || transcriptJobs.get(record.jobId)?.conversationId) === conversationId));
     const persistedSessions = stateStore.loadSessions();
     const missingReplies = settings.metadataOnly || deferReplies ? [] : persistedJobs.filter((record) =>
       !transcriptJobs.get(record.jobId)?.interactions?.some((item) => item.role === 'codex' && item.terminalStatus && item.text && !item.meta?.placeholder)
@@ -1666,12 +1672,12 @@ export function createCodexVizCollector(env = process.env) {
           phase: pJob.phase,
           queuedAt: pJob.queuedAt,
           timings: pJob.timings,
-          scopeSource: pJob.conversationId ? pJob.scopeSource : existing?.conversationId ? 'transcript' : 'unknown',
+          scopeSource: pJob.conversationId ? pJob.scopeSource : (pJob.observedConversationId || existing?.conversationId) ? 'transcript' : 'unknown',
           worktreeBase: pJob.worktreeBase,
           kind: pJob.kind || existing?.kind || 'delegate',
           status: resolvedStatus,
           ok: resolvedOk,
-          conversationId: pJob.conversationId || existing?.conversationId || null,
+          conversationId: pJob.conversationId || pJob.observedConversationId || existing?.conversationId || null,
           sessionKey: pJob.sessionKey || existing?.sessionKey || null,
           threadId: pJob.threadId || existing?.threadId || null,
           model: pJob.model || existing?.model || 'gpt-6.2-sol',
