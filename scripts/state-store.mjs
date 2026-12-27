@@ -1,6 +1,7 @@
 import { readDiagnostic } from "./command-diagnostics.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { createRunStore, runSchema, updateStep, recoverRuns } from "./run-store.mjs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -244,6 +245,10 @@ function sanitizePersistedJob(raw) {
     dataPolicy: raw.dataPolicy ?? null,
     recordVersion: Number.isInteger(raw.recordVersion) ? raw.recordVersion : null,
     requestedModel: typeof raw.requestedModel === "string" ? raw.requestedModel : null,
+    runId: typeof raw.runId === "string" ? raw.runId : null,
+    generation: Number.isSafeInteger(raw.generation) ? raw.generation : null,
+    dispatched: raw.dispatched === true,
+    dependsOn: Array.isArray(raw.dependsOn) ? raw.dependsOn : [],
     batchId: typeof raw.batchId === "string" && raw.batchId ? raw.batchId : null,
     stepId: typeof raw.stepId === "string" ? raw.stepId : null,
     queuedAt: typeof raw.queuedAt === "string" ? raw.queuedAt : null,
@@ -356,6 +361,7 @@ const INITIALIZED_DB_PATHS = new Set();
 const COORDINATOR_SCHEMA_SQL = `
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
+  BEGIN IMMEDIATE;
 
   CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
@@ -432,6 +438,8 @@ const COORDINATOR_SCHEMA_SQL = `
     job_id TEXT PRIMARY KEY,
     pruned_at_ms INTEGER NOT NULL
   );
+  ${runSchema}
+  COMMIT;
 `;
 
 function withCoordinatorDb(dbPath, fn) {
@@ -441,8 +449,20 @@ function withCoordinatorDb(dbPath, fn) {
   try {
     db.exec("PRAGMA busy_timeout = 5000;");
     if (!existed || !INITIALIZED_DB_PATHS.has(dbPath)) {
-      db.exec(COORDINATOR_SCHEMA_SQL);
-      INITIALIZED_DB_PATHS.add(dbPath);
+      // Concurrent first opens can collide at the journal-mode switch before
+      // busy_timeout becomes effective. Only retry the idempotent schema transaction.
+      const until = Date.now() + 5000;
+      for (;;) {
+        try {
+          db.exec(COORDINATOR_SCHEMA_SQL);
+          INITIALIZED_DB_PATHS.add(dbPath);
+          break;
+        } catch (error) {
+          try { db.exec("ROLLBACK"); } catch {}
+          if (![5, 6].includes(error.errcode & 255) || Date.now() >= until) throw error;
+          sleepSync(25);
+        }
+      }
     }
     const tx = (txFn) => {
       db.exec("BEGIN IMMEDIATE");
@@ -657,6 +677,7 @@ export function createStateStore({ dataDir }) {
     lastPruneAt = now;
     const rows = db.prepare("SELECT job_id, data_json, result_claimed, result_json IS NOT NULL AS has_result FROM jobs ORDER BY updated_at_ms DESC").all();
     if (rows.length <= MAX_HISTORY_JOBS) return;
+    const pinned = new Set(db.prepare("SELECT DISTINCT job_id FROM run_refs").all().map(r => r.job_id));
     const removeJob = db.prepare("DELETE FROM jobs WHERE job_id = ?");
     const removeCursor = db.prepare("DELETE FROM result_pages WHERE job_id = ?");
     const deleteJob = id => { removeCursor.run(id); removeJob.run(id); };
@@ -678,7 +699,7 @@ export function createStateStore({ dataDir }) {
         continue;
       }
       const keepActive = item.status === "running" && isOwnerAlive(item.ownerPid, item.ownerInstanceId);
-      if (keepActive) continue;
+      if (keepActive || pinned.has(item.jobId)) continue;
 
       let hasLiveWorktree = Boolean(item.worktreePath);
       if (hasLiveWorktree && !fs.existsSync(item.worktreePath)) {
@@ -790,6 +811,7 @@ export function createStateStore({ dataDir }) {
       const stmtUpsert = db.prepare(UPSERT_JOB_SQL);
       const stmtClearPruned = db.prepare("DELETE FROM pruned_jobs WHERE job_id = ?");
       tx(() => {
+        updateStep(db, clean);
         stmtClearPruned.run(clean.jobId);
         stmtUpsert.run(
           clean.jobId,
@@ -832,7 +854,7 @@ export function createStateStore({ dataDir }) {
   const getPersistedJobResult = (jobId, { claim = false } = {}) => {
     if (!isSafeArtifactId(jobId) || !fs.existsSync(dbPath)) return null;
     return withCoordinatorDb(dbPath, (db, tx) =>
-      tx(() => {
+      (claim ? tx : read => read())(() => {
         const row = db
           .prepare("SELECT job_id, data_json, result_json, result_claimed FROM jobs WHERE job_id = ?")
           .get(jobId);
@@ -921,6 +943,7 @@ export function createStateStore({ dataDir }) {
     withCoordinatorDb(dbPath, (db, tx) => {
       const stmtUpsert = db.prepare(UPSERT_JOB_SQL);
       tx(() => {
+        recoverRuns(db, isOwnerAlive);
         const runningRows = db.prepare("SELECT job_id, data_json FROM jobs WHERE status = 'running'").all();
         const now = new Date().toISOString();
         const nowMs = Date.now();
@@ -933,18 +956,22 @@ export function createStateStore({ dataDir }) {
           }
           if (!item || item.status !== "running") continue;
           if (isOwnerAlive(item.ownerPid, item.ownerInstanceId)) continue;
-          item.status = "interrupted";
+          const step = item.runId && db.prepare("SELECT state FROM run_steps WHERE run_id=? AND job_id=?")
+            .get(item.runId, item.jobId);
+          const pending = step && ["queued","waiting_dependencies"].includes(step.state);
+          item.status = pending ? "paused" : "interrupted";
           item.ok = false;
           item.finishedAt = now;
           item.updatedAt = now;
-          item.error = "Previous subagent-hub MCP server process exited before job completed.";
+          item.error = pending ? "Not dispatched. Resume the paused run " + item.runId :
+            "Previous subagent-hub MCP server process exited before job completed.";
           item.trace.push({ ts: now, type: "lifecycle", text: item.error });
           if (item.trace.length > MAX_TRACE_EVENTS) {
             item.trace = item.trace.slice(-MAX_TRACE_EVENTS);
           }
           const interruptedResult = JSON.stringify({
             isError: true,
-            content: [{ type: "text", text: `[Job: ${item.jobId} | Status: interrupted]\n${item.error}` }],
+            content: [{ type: "text", text: `[Job: ${item.jobId} | Status: ${item.status}]\n${item.error}` }],
           });
           stmtUpsert.run(
             item.jobId,
@@ -1187,7 +1214,7 @@ export function createStateStore({ dataDir }) {
           JSON.stringify(payload)
         );
         db.prepare(
-          "DELETE FROM job_artifacts WHERE created_at_ms < ? AND job_id NOT IN (SELECT job_id FROM jobs) AND job_id NOT IN (SELECT job_id FROM job_artifacts ORDER BY created_at_ms DESC LIMIT 80)"
+          "DELETE FROM job_artifacts WHERE created_at_ms < ? AND job_id NOT IN (SELECT job_id FROM jobs) AND job_id NOT IN (SELECT job_id FROM run_refs) AND job_id NOT IN (SELECT job_id FROM job_artifacts ORDER BY created_at_ms DESC LIMIT 80)"
         ).run(now - RESULT_RETENTION_MS);
       });
     });
@@ -1242,11 +1269,12 @@ export function createStateStore({ dataDir }) {
   };
 
   // Worktree integration receipts (protects unintegrated detached commits against accidental cleanup)
-  const recordWorktreeIntegration = ({ worktreeKey, worktreePath, jobId = null, sessionKey = null, targetRepoRoot, mode, headCommit, snapshot = null }) => {
+  const recordWorktreeIntegration = ({ worktreeKey, worktreePath, operationId = null, jobId = null, sessionKey = null, targetRepoRoot, mode, headCommit, snapshot = null }) => {
     if (!worktreeKey) return null;
     const integratedAt = new Date().toISOString();
     const payload = {
       worktreeKey,
+      operationId,
       worktreePath: worktreePath ?? null,
       jobId,
       sessionKey,
@@ -1507,6 +1535,7 @@ export function createStateStore({ dataDir }) {
   };
 
   return {
+    ...createRunStore(fn => withCoordinatorDb(dbPath, fn), SERVER_INSTANCE_ID),
     dataDir: rootDir,
     dbPath,
     signalsDir,

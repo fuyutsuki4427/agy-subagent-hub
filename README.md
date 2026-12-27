@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.13.0)
+# AGY Subagent Hub (`subagent-hub` v4.14.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,14 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.14.0 需求接手、结果重读与应用对账
+
+- `subagent_wait({jobId,readOnlyResult:true})` 重读已保存的同一版结果，可带 resultOffset，保持原领取状态与连续游标。普通领取仍是一次性的。
+- 长任务使用 `subagent_batch({cwd,requestKey:"release-7",version:1,criteria:["..."],waitMs:0,tasks:[...]})`。同一项目、所有者和版本复用请求键时，相同内容返回原编号，改参会报冲突。显式新版本可用 parentRunId 复用仍有效的只读步骤。未提供请求键的批次继续允许重复。
+- 用 `subagent_sessions({includeRuns:true})` 或 `{runId}` 盘点依赖图。重启后核对 reconcile 步骤，`subagent_batch({action:"resume",runId,retryReadOnly:["inspect"],replacements:{"fix":"新续接任务号"}})` 仅继续可执行步骤。等待前驱的旧句柄保留未启动事实。恢复任务受原截止时间和当前授权约束。关闭提示留存时，需要新版本补充原始输入。无可信会话 ID 时，仅本连接及宿主在对应项目 `handoffIds` 中明确列出的编号可接手。
+- 中断树先复查原进程、路径和输入。确认现场后用 `subagent_delegate({continueJobId,inheritPolicy:true,rescue:true,prompt:"补齐并重新验证",waitMs:0})`。旧任务保留 interrupted，新的任务必须通过作用域、交付、验证及合入条件。外部写入等未决副作用需先人工核对。
+- apply 或 cherry-pick 可指定稳定 operationId。Git 写入之前落库，重发时核对目标内容、索引和提交。用原 jobId 及 `mode:"reconcile"` 查询并补齐可证明的回执。目标变化或无法确定时停下检查，避免重复应用。完成验收后用 `subagent_batch({action:"close",runId})` 释放活跃引用。
 
 ## 4.13.0 最小依赖、原树续接与组合验证
 

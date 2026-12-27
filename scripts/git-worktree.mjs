@@ -551,7 +551,7 @@ export async function collectFrozenGitDiff(cwd, base, { beforeSnapshot } = {}) {
  * Discover configured repository filter drivers (`filter.*.smudge|process|clean`) so checkout
  * never executes untrusted repository filter binaries outside the Codex sandbox.
  */
-async function collectFilterDisableFlags(repoRoot) {
+export async function collectFilterDisableFlags(repoRoot) {
   const res = await runGitCapture(repoRoot, [
     "config",
     "--name-only",

@@ -465,4 +465,202 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
       assert.equal(run("rev-list", "--count", "HEAD").trim(), "2");
     } finally { await client.close(); }
   });
+
+  await test("Read-only replay survives a lost response without moving the claim or long-page cursor", async () => {
+    const { cwd, start, store } = await fixture("read-only-replay");
+    const owner = { conversationId: "trusted-A" };
+    const first = await start();
+    const dispatch = { cwd, prompt: "stable result" };
+    const done = await first.callTool("subagent_delegate", dispatch, owner);
+    const jobId = done.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+    const long = await first.callTool("subagent_scout", { cwd, prompt: "中文🚀".repeat(3000), waitMs: 30000 }, owner);
+    const page = JSON.parse(long.content[0].text);
+    const local = await first.callTool("subagent_delegate", dispatch);
+    const anonymous = local.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+    assert.equal((await first.callTool("subagent_wait", { jobId: anonymous, readOnlyResult: true })).isError, false);
+    await first.close();
+    const peer = await start();
+    const wait = (args, meta = owner) => peer.callTool("subagent_wait", args, meta);
+    try {
+      const query = { jobId, readOnlyResult: true };
+      const a = await wait(query);
+      const b = await wait(query);
+      assert.equal(a.content[0].text, done.content[0].text);
+      assert.equal(a.structuredContent.resultVersion, b.structuredContent.resultVersion);
+      assert.match((await wait({ jobId })).content[0].text, /already claimed/);
+      assert.equal((await wait(query, { conversationId: "trusted-B" })).isError, true);
+      assert.equal((await wait({ ...query, cancel: true })).isError, true);
+      assert.equal((await wait({ ...query, jobIds: [jobId] })).isError, true);
+      store.patchJobsByPredicate(j => j.jobId === anonymous, j => { j.observedConversationId = owner.conversationId; });
+      assert.equal((await wait({ jobId: anonymous, readOnlyResult: true }, {})).isError, true);
+      assert.equal((await wait({ jobId: anonymous, readOnlyResult: true })).isError, true);
+      const unread = () => store.loadJobs().find(j => j.jobId === page.jobId).unread;
+      const before = unread();
+      const next = await wait({ ...page.readWith, readOnlyResult: true });
+      const more = JSON.parse(next.content[0].text);
+      assert.equal(more.offset, page.nextOffset);
+      assert.equal(more.readWith.readOnlyResult, true);
+      assert.deepEqual(unread(), before);
+      assert.ok(!(await wait(page.readWith)).isError);
+      assert.notDeepEqual(unread(), before);
+    } finally { await peer.close(); }
+  });
+
+  await test("Durable request keys elect one owner across two MCPs, distinguish revisions and prune only released refs", async () => {
+    const { cwd, start, store } = await fixture("run-idempotent");
+    const a = await start(), b = await start();
+    const meta = { conversationId: "run-owner" };
+    const batch = (client, args) => client.callTool("subagent_batch", args, meta);
+    const request = { cwd, requestKey: "create", waitMs: 0, tasks: [{ id: "a", prompt: "[SLOW] inspect" }] };
+    try {
+      const both = await Promise.all([batch(a, request), batch(b, request)]);
+      assert.ok(both.every(r => !r.isError), JSON.stringify(both));
+      const { runId, jobIds } = both[0].structuredContent;
+      assert.ok(runId);
+      assert.equal(both[1].structuredContent.runId, runId);
+      assert.deepEqual(both[1].structuredContent.jobIds, jobIds);
+      assert.equal((await batch(b, { ...request, tasks: [{ id: "a", prompt: "different" }] })).isError, true);
+      const done = await a.callTool("subagent_wait", { jobId: jobIds[0], waitMs: 20000 }, meta);
+      assert.equal(!!done.isError, false, done.content[0].text);
+      assert.equal(store.loadJobs().length, 1);
+      const replay = await batch(b, request);
+      assert.equal(replay.structuredContent.runId, runId);
+      const next = await batch(b, { ...request, version: 2, parentRunId: runId });
+      assert.notEqual(next.structuredContent.runId, runId);
+      assert.deepEqual(next.structuredContent.jobIds, jobIds);
+      const old = "2025-01-01T00:00:00.000Z";
+      store.patchJobsByPredicate(j => j.jobId === jobIds[0], j => { j.finishedAt = old; });
+      for (let i = 0; i < 90; i++) {
+        store.upsertJob({ jobId: "filler" + i, status: "completed", updatedAt: new Date(Date.now() + i + 1000).toISOString() });
+        store.saveJobArtifact({ jobId: "filler" + i, finalMessage: "ok" });
+      }
+      store.recoverOrphanedJobs();
+      assert.ok(store.getJob(jobIds[0]) && store.getJobArtifact(jobIds[0]));
+      for (const id of [runId, next.structuredContent.runId]) assert.ok(!(await batch(b, { action: "close", runId: id })).isError);
+      store.recoverOrphanedJobs();
+      assert.ok(store.wasPruned(jobIds[0]));
+    } finally { await Promise.all([a.close(), b.close()]); }
+  });
+
+  await test("Interrupted A-B-C preserves graph edges, requires reconciliation and runs only pending generations", async () => {
+    const { cwd, start, store } = await fixture("graph-restart");
+    const meta = { conversationId: "graph-owner" };
+    const first = await start();
+    const result = await first.callTool("subagent_batch", {
+      cwd, requestKey: "restart", waitMs: 0, tasks: [
+        { id: "a", prompt: "first" },
+        { id: "b", prompt: "[SLOW] second", dependsOn: ["a"] },
+        { id: "c", prompt: "last", dependsOn: ["b"] },
+      ],
+    }, meta);
+    const { runId, jobIds } = result.structuredContent;
+    for (let i = 0; i < 150 && !store.getJob(jobIds[1])?.attempts?.length; i++) await new Promise(r => setTimeout(r, 50));
+    assert.ok(store.getJob(jobIds[1])?.attempts?.length);
+    await first.crash();
+    const peer = await start();
+    try {
+      const session = await peer.callTool("subagent_sessions", { runId }, meta);
+      const run = JSON.parse(session.content[0].text).runs[0];
+      assert.deepEqual(run.steps.map(s => s.state), ["completed", "reconcile", "waiting_dependencies"]);
+      assert.deepEqual(run.steps[2].dependsOn, ["b"]);
+      const resume = { action: "resume", runId, waitMs: 0 };
+      const unsafe = await peer.callTool("subagent_batch", resume, meta);
+      assert.equal(unsafe.isError, true);
+      const different = await peer.callTool("subagent_batch", resume, { conversationId: "stranger" });
+      assert.equal(different.isError, true);
+      const resumed = await peer.callTool("subagent_batch", { ...resume, retryReadOnly: ["b"] }, meta);
+      assert.equal(!!resumed.isError, false, resumed.content[0].text);
+      const ids = resumed.structuredContent.jobIds;
+      assert.equal(ids[0], jobIds[0]);
+      assert.notEqual(ids[1], jobIds[1]);
+      assert.notEqual(ids[2], jobIds[2]);
+      const done = await peer.callTool("subagent_wait", { jobIds: ids, mode: "all", waitMs: 30000 }, meta);
+      assert.equal(!!done.isError, false, done.content[0].text);
+      const latest = store.getRun(runId);
+      assert.deepEqual(latest.steps.map(s => s.generation), [1, 2, 2]);
+      assert.equal(latest.state, "completed");
+      assert.equal(store.getJob(jobIds[1]).status, "interrupted");
+      const stale = { ...store.getJob(jobIds[1]), ok: true, status: "completed" };
+      assert.throws(() => store.upsertJob(stale), /generation/);
+    } finally { await peer.close(); }
+  });
+
+  await test("Rescue verifies a new generation, rejects unsafe interrupted edits and reconciles integration exactly once", async () => {
+    const { cwd, store, start, run } = await fixture("rescue");
+    const host = { conversationId: "recovery-owner" };
+    const first = await start({ SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, networkAccess: true }] }) });
+    const ids = [];
+    for (const variant of ["valid", "outside", "ignored", "external"]) {
+      const response = await first.callTool("subagent_delegate", {
+        ...targeted, cwd, waitMs: 0, prompt: "[PARTIAL_BEFORE_HANG] [SILENT_HANG]",
+        strictVerification: variant === "valid" || variant === "outside",
+        deliverables: variant === "valid" || variant === "ignored" ? targeted.deliverables : undefined,
+        ...(variant === "external" ? { networkAccess: true } : {}),
+      }, host);
+      ids.push(JSON.parse(response.content[0].text).jobId);
+    }
+    for (let i = 0; i < 200; i++) {
+      if (ids.every(id => {
+        const dir = store.getJob(id)?.worktreePath;
+        return dir && fs.readFileSync(path.join(dir, "app.txt"), "utf8") === "partial";
+      })) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    await first.crash();
+    const a = await start(), b = await start();
+    try {
+      fs.writeFileSync(path.join(store.getJob(ids[1]).worktreePath, "outside.txt"), "preserve");
+      const ignored = path.join(store.getJob(ids[2]).worktreePath, "private");
+      fs.mkdirSync(ignored);
+      fs.writeFileSync(path.join(ignored, "input"), "unknown");
+      const rescue = id => a.callTool("subagent_delegate", {
+        continueJobId: id, rescue: true, inheritPolicy: true, prompt: "[CHECK-GOOD]", waitMs: 20000,
+      }, host);
+      for (const id of ids.slice(1)) assert.equal((await rescue(id)).isError, true);
+      const saved = await rescue(ids[0]);
+      assert.equal(saved.isError, false, saved.content[0].text);
+      const jobId = saved.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+      assert.equal(store.getJob(jobId).continuedFrom, ids[0]);
+      assert.equal(store.getJob(ids[0]).status, "interrupted");
+      const args = { jobId, mode: "apply", operationId: "apply-once" };
+      const apply = client => client.callTool("subagent_worktree_integrate", args, host);
+      const results = await Promise.all([apply(a), apply(b)]);
+      assert.ok(results.some(r => r.structuredContent?.applied), JSON.stringify(results));
+      const again = await apply(b);
+      assert.equal(again.structuredContent?.reconciliation, "applied", again.content[0].text);
+      assert.equal(again.structuredContent.duplicate, true);
+      assert.equal(run("diff", "--numstat").trim(), "1\t1\tapp.txt");
+      fs.writeFileSync(path.join(cwd, "app.txt"), "later");
+      const stale = await apply(b);
+      assert.equal(stale.structuredContent.reconciliation, "target_changed");
+      assert.equal(fs.readFileSync(path.join(cwd, "app.txt"), "utf8"), "later");
+    } finally { await Promise.all([a.close(), b.close()]); }
+  });
+
+  await test("Plan metadata omits prompts, scopes handoffs, respects cancellation and failFast", async () => {
+    const { cwd, start, store } = await fixture("run-policy");
+    const env = { SUBAGENT_STORE_PROMPTS: "false" };
+    const client = await start(env);
+    try {
+      for (const failFast of [true, false]) {
+        const batch = await client.callTool("subagent_batch", {
+          cwd, requestKey: "policy-" + failFast, failFast, waitMs: 30000,
+          tasks: [{ id: "limited", prompt: "[USAGE_LIMIT_ON_SUBSCRIPTION]", route: "subscription" },
+            { id: "other", prompt: "[SLOW] private-step-input" }, { id: "tail", prompt: "last", dependsOn: ["limited"] }],
+        });
+        const { runId } = batch.structuredContent;
+        const row = store.getRun(runId, true);
+        assert.equal(row.plan, null);
+        assert.ok(!JSON.stringify(row).includes("private-step-input"));
+        assert.equal(row.steps[1].state, failFast ? "cancelled" : "completed");
+        assert.equal(row.steps[2].launched, false);
+        const resume = await client.callTool("subagent_batch", { action: "resume", runId });
+        assert.match(resume.content[0].text, /inputs unavailable/);
+        const peer = await start({ ...env, SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, handoffIds: [runId] }] }) });
+        try {
+          assert.ok(!(await peer.callTool("subagent_sessions", { runId })).isError);
+        } finally { await peer.close(); }
+      }
+    } finally { await client.close(); }
+  });
 }

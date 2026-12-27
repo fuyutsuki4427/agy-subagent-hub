@@ -5,6 +5,9 @@ const prefix = "com.google.antigravity";
 const fields = ["conversationId", "conversation-id", "conversation_id", "cascadeId", "cascade_id"];
 
 export function resolveConversationScope(meta, env = process.env) {
+  const ids = new Set(fields.flatMap(key => [meta?.[prefix + "/" + key], meta?.[prefix]?.[key], meta?.[key]])
+    .filter(value => typeof value === "string" && value.trim()).map(value => value.trim()));
+  if (ids.size > 1) throw Error("Conflicting conversation identifiers.");
   for (const key of fields) {
     for (const [value, source] of [[meta?.[prefix + "/" + key], prefix + "/" + key],
       [meta?.[prefix]?.[key], prefix + "." + key], [meta?.[key], key]]) {
