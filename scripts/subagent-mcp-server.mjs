@@ -1,10 +1,12 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
 import { prepareInputs } from "./worktree-environment.mjs";
+import { buildWorkflowView } from "./workflow-view.mjs";
+import { evidenceSchema, evidenceExcerpt } from "./evidence.mjs";
 import { createIntent, inspectIntent, targetFacts } from "./integration-intent.mjs";
 import { stableDigest } from "./run-store.mjs";
 import { candidatePlan, verifyCandidate, assertCandidateCurrent, confirmTarget } from "./candidate-verification.mjs";
 import { executionContract, inheritExecution, checkExecution, recoveryAction } from "./continuation.mjs";
-import { loadPolicy, projectGrant, combineDataPolicy, enforceDataPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
+import { loadPolicy, relaySpending, projectGrant, combineDataPolicy, enforceDataPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { setTimeout as delayRetry } from "node:timers/promises";
 import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
 import { createRecoveryTracker } from "./command-diagnostics.mjs";
@@ -533,7 +535,7 @@ const TOOLS = [
         runId: { type: "string" },
         version: { type: "number" },
         parentRunId: { type: "string" },
-        acceptance: { type: "string" },
+        acceptance: { type: "string", enum: ["controller_accepted","user_accepted","pending_host"] },
         criteria: { type: "array", items: { type: "string" } },
         retryReadOnly: { type: "array", items: { type: "string" } },
         replacements: { type: "object" },
@@ -1007,7 +1009,12 @@ const dataPolicyProperty = { type: "string", enum: ["no-relay", "local-only"],
 for (const tool of TOOLS) {
   if (["subagent_scout", "subagent_direct", "subagent_delegate", "subagent_batch", "subagent_review", "subagent_quota"].includes(tool.name))
     tool.inputSchema.properties.dataPolicy = dataPolicyProperty;
-  if (tool.name === "subagent_batch") tool.inputSchema.properties.tasks.items.properties.dataPolicy = dataPolicyProperty;
+  if (["subagent_scout","subagent_delegate","subagent_review","subagent_direct"].includes(tool.name))
+    tool.inputSchema.properties.selectedEvidence = evidenceSchema;
+  if (tool.name === "subagent_batch") {
+    tool.inputSchema.properties.tasks.items.properties.dataPolicy = dataPolicyProperty;
+    tool.inputSchema.properties.tasks.items.properties.selectedEvidence = evidenceSchema;
+  }
 }
 const shortHelp = {
   subagent_delegate: "Use subagent_scout before bulk reads. Background writer: waitMs:0, deliverables for required changes. Continue independent work.",
@@ -1027,7 +1034,7 @@ const listedTools = process.env.SUBAGENT_VERBOSE_TOOLS === "1" ? TOOLS : TOOLS.m
   ...tool,
   description: shortHelp[tool.name] ?? tool.description,
   inputSchema: JSON.parse(JSON.stringify(tool.inputSchema, (key, value) =>
-    key === "description" && value.length > 100 ? undefined : value)),
+    key === "description" && value.length > 75 ? undefined : value)),
 }));
 
 function validateToolInput(value, schema, label) {
@@ -2434,7 +2441,13 @@ function createServer() {
     return result === null ? { settled: true, alreadyClaimed: true } : { settled: true, result };
   };
 
-  const loadUpstreamArtifacts = (rawIds, conversationId, toolName) => {
+  const loadUpstreamArtifacts = (rawIds, conversationId, toolName, selections = []) => {
+    if (selections.length > 24) throw Error("Select at most 24 evidence ranges");
+    if (selections.length) {
+      const ids = new Set(selections.map(s => s.jobId));
+      if (rawIds?.some(id => ids.has(id))) throw Error("Choose one handoff mode per source");
+      rawIds = [...(rawIds ?? []), ...ids];
+    }
     if (rawIds === undefined || rawIds === null) return [];
     if (!Array.isArray(rawIds)) {
       throw new Error(`${toolName}: upstreamJobIds must be an array of jobId strings`);
@@ -2474,6 +2487,15 @@ function createServer() {
         if (!persistedJob.worktreePath) art.worktreePath = null;
         art.dataPolicy = combineDataPolicy(art.dataPolicy, persistedJob.dataPolicy,
           deniesRelay(policy, persistedJob.originRepoRoot || persistedJob.cwd) ? "no-relay" : null);
+        const ranges = selections.filter(item => item.jobId === id);
+        if (ranges.length) {
+          assertRecoveryOwner(persistedJob, conversationId);
+          const saved = stateStore.getPersistedJobResult(id);
+          if (!saved) throw Error("Evidence result unavailable. Restore the original source.");
+          art.finalMessage = evidenceExcerpt(saved, ranges);
+          art.diffStat = "";
+          art.changedFiles = [];
+        }
         artifacts.push(art);
         continue;
       }
@@ -3045,7 +3067,7 @@ function createServer() {
       args = { ...args, strictVerification: true, autoEscalate: false };
       contract = executionContract(args, contractEntries);
     }
-    const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_delegate");
+    const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_delegate", args.selectedEvidence);
     dataPolicy = combineDataPolicy(dataPolicy, ...upstreamArtifacts.map(a => a.dataPolicy));
     const images = validateLocalImages(args.images, requestedCwd, { toolName: "subagent_delegate" });
     const outputSchema = validateOutputSchema(args.outputSchema, "subagent_delegate");
@@ -3398,7 +3420,9 @@ function createServer() {
           ? "Before reporting success, check all requested features, files and tests. If any are missing, start a line with [UNDELIVERED] and explain.\n"
           : "";
         const inputNote = job.environment?.files ? "Temporary worktree inputs are read-only. Never edit, stage or commit them.\n" : "";
-        const effectivePrompt = composeGuardedPrompt(inputNote + deliveryReminder + (args.verifyOnly
+        const dissent = sandbox === "workspace-write" && !args.verifyOnly && !outputSchema
+          ? "Keep the user's requirements and public contracts. Equivalent internal changes are allowed in scope. If a reproducible counterexample requires a new contract, permission or data change, pause and start your reply with [PLAN_OBJECTION], trigger, impact and minimal alternative.\n" : "";
+        const effectivePrompt = composeGuardedPrompt(inputNote + deliveryReminder + dissent + (args.verifyOnly
           ? "Verification only. Inspect the retained changes and run all targeted tests. Do not edit files or commit. Report failures without repair.\n"
           : source
           ? "Continue the partial edits already on disk. Inspect the diff before editing, avoid repeating side effects and run fresh verification.\n"
@@ -3551,6 +3575,12 @@ function createServer() {
           }
         }
 
+        if (/^\[PLAN_OBJECTION\]/.test(res.finalMessage?.trimStart() ?? "")) {
+          job.failureKind = "decision_required";
+          res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []),
+            "Controller decision required. Review the counterexample before resuming dependent tasks."] };
+          appendTrace(job, "decision", "Plan objection. Review the original evidence.");
+        }
         // A clean blocker and a scoped repair share one attempt and the original channel.
         let escalationRefusal;
         const blocked = () => /^\[(?:TECHNICAL_BLOCKER|NEEDS_ASTRA)\]/.test(res.finalMessage || "");
@@ -4441,6 +4471,7 @@ function createServer() {
         telemetry: { phase: record.phase || "running", traceCount: record.trace.length },
       });
     }
+    const workflow = buildWorkflowView(stateStore, persisted.filter(visible), { metadataOnly: true });
     const recentJobs = [...allRecent.values()]
       .filter((rec) => includeAll || isConversationVisible(rec, conversationId))
       .sort((a, b) => (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0))
@@ -4450,6 +4481,7 @@ function createServer() {
         ...displayScope(rec),
         hubVersion: rec.hubVersion,
         requestedModel: rec.requestedModel,
+        workflow: workflow.display.get(rec.jobId),
         attempts: rec.attempts,
         dataPolicy: rec.dataPolicy,
         kind: rec.kind,
@@ -4480,7 +4512,7 @@ function createServer() {
         ...(rec.delivery ? { deliveryOk: rec.delivery.ok, missingCount: rec.delivery.missing?.length } : {}),
         estimatedCostUsd: rec.estimatedCostUsd ?? null,
         scopeViolationsCount: rec.scopeViolationsTotal ?? rec.scopeViolations?.length ?? 0,
-        ...(includeDiff ? { changedFiles: rec.changedFiles ?? [], diffStat: rec.diffStat ?? "" } : {}),
+        ...(includeDiff && process.env.SUBAGENT_HISTORY_MODE !== "metadata" ? { changedFiles: rec.changedFiles ?? [], diffStat: rec.diffStat ?? "" } : {}),
         finishedAt: rec.finishedAt,
       }));
 
@@ -4502,7 +4534,9 @@ function createServer() {
       directSessionsCount: persistedDirectList.length,
       activeJobs,
       recentJobs,
-      ...(includeDiff ? { cachedQuota: quotaCache.getCached() } : {}),
+      ...(includeDiff ? { cachedQuota: quotaCache.getCached(), runs: workflow.summaries,
+        relaySpending: relaySpending(dataDir), runtime: { node: process.version, hub: SERVER_VERSION,
+          solUpgrade: getRoutingConfig().subscriptionSolUpgradeToAstra, astraHigh: getRoutingConfig().allowAstraHigh } } : {}),
     };
   };
 
@@ -4513,7 +4547,10 @@ function createServer() {
       const visible = runs.filter(run => {
         try { assertRecoveryOwner(run, conversationId); return true; } catch { return false; }
       });
-      return { content: [{ type: "text", text: JSON.stringify({ runs: visible.map(runSummary) }) }] };
+      const metadataOnly = process.env.SUBAGENT_HISTORY_MODE === "metadata" || process.env.SUBAGENT_STORE_PROMPTS === "false";
+      const { summaries } = buildWorkflowView(stateStore, stateStore.loadJobs(), { runs: visible, metadataOnly });
+      const result = visible.map(run => ({ ...runSummary(run), ...summaries.find(s => s.runId === run.runId) }));
+      return { content: [{ type: "text", text: JSON.stringify(boundStructuredContent({ runs: result })) }] };
     }
     if (args.throughputOnly) {
       const records = stateStore.loadJobs().filter(rec => args.allConversations || isConversationVisible(rec, conversationId));
@@ -5222,8 +5259,12 @@ function createServer() {
       if (writers.some(w => w.highRisk)) risks.push("high_risk");
       if (writers.some(w => w.snapshotSources?.length)) risks.push("composition");
       if (configCheck?.always) risks.push("project_policy");
-      if (configCheck?.paths?.some(p => latest.changedFiles?.some(f => f === p || f.startsWith(p + "/"))))
-        risks.push("shared_contract");
+      if (configCheck?.paths?.length && !blockers.length) {
+        const diff = await collectFrozenGitDiff(current.worktreePath, current.worktreeBase);
+        const changed = diff?.allChangedFiles?.flatMap(file => typeof file === "string" ? [file] : [file.path, file.oldPath]);
+        if (!changed || configCheck.paths.some(p => changed.some(name => name === p || name?.startsWith(p + "/"))))
+          risks.push("shared_contract");
+      }
       if (enforce && !blockers.length) {
         const target = await worktreeCheckpoint(current.originRepoRoot);
         if (target.dirty || target.headCommit !== current.worktreeBase) risks.push("target_drift");
@@ -5355,6 +5396,7 @@ function createServer() {
           }
           stateStore.patchJobsByPredicate(item => item.jobId === latest.jobId, item => { item.targetCheck = check; });
         }
+        operation.durationMs = Date.now() - operation.created;
         operation.targetCheck = integrationPayload.targetCheck;
         operation.phase = integrationPayload.ok ? "complete" : "target_review";
         stateStore.saveOperation(operation);
@@ -5570,7 +5612,7 @@ function createServer() {
     const deadlineAt = Date.now() + timeoutSec * 1000;
     requestSignal?.throwIfAborted();
     const loadedFiles = loadDirectContextFiles(args?.files, cwd, { toolName: "subagent_direct" });
-    const upstreamArtifacts = loadUpstreamArtifacts(args?.upstreamJobIds, conversationId, "subagent_direct");
+    const upstreamArtifacts = loadUpstreamArtifacts(args?.upstreamJobIds, conversationId, "subagent_direct", args.selectedEvidence);
     const effectiveDirectPrompt =
       upstreamArtifacts.length > 0 ? composeGuardedPrompt(prompt, { upstreamArtifacts }) : prompt;
     const job = createJob({
@@ -5787,7 +5829,7 @@ function createServer() {
     if (explicitModelPassed) parseModelRequest(args.model);
     const requestedRoute = normalizeRoute(args.route);
     const reasoningEffort = normalizeReasoningEffort(args.reasoningEffort, DEFAULT_AUDIT_REASONING_EFFORT);
-    const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_review");
+    const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_review", args.selectedEvidence);
     const dataPolicy = combineDataPolicy(args.dataPolicy, ...upstreamArtifacts.map(a => a.dataPolicy),
       deniesRelay(policy, internalOpts.reviewSource?.originRepoRoot || cwd) ? "no-relay" : null);
     const effectiveReviewPrompt =
@@ -6149,8 +6191,8 @@ function createServer() {
       if (normalizedPreset === "scout" && sandbox !== "read-only") {
         throw new Error(`subagent_batch: task "${stepId}" preset 'scout' requires sandbox: 'read-only'`);
       }
-      if (t.upstreamJobIds !== undefined) {
-        loadUpstreamArtifacts(t.upstreamJobIds, conversationId, `subagent_batch(${stepId})`);
+      if (t.upstreamJobIds !== undefined || t.selectedEvidence !== undefined) {
+        loadUpstreamArtifacts(t.upstreamJobIds, conversationId, `subagent_batch(${stepId})`, t.selectedEvidence);
       }
       taskById.set(stepId, {
         ...t,
@@ -6252,16 +6294,29 @@ function createServer() {
       stepDigests.set(id, digest);
       return digest;
     }
+    // A consumer's unchanged instructions do not identify the output of a new writer.
+    // Walk the validated DAG so forward references and shared dependencies behave alike.
+    const reuse = new Map();
+    function reusableJobId(id) {
+      if (!parent || !baseline || baseline !== parent.baseline) return null;
+      if (reuse.has(id)) return reuse.get(id);
+      const task = taskById.get(id);
+      const prior = parent.steps.find(s => s.id === id && s.state === "completed" && s.digest === taskDigest(id));
+      const job = prior && stateStore.getJob(prior.jobId);
+      const eligible = job?.ok && job.sandbox === "read-only" && !task.files?.length &&
+        normalizeCwdKey(task.cwd || defaultCwd) === project && task.dependsOn.every(reusableJobId) &&
+        stateStore.getJobArtifact(prior.jobId)?.usableAsInput === true;
+      const result = eligible ? prior.jobId : null;
+      reuse.set(id, result);
+      return result;
+    }
     const steps = [...taskById.values()].map(task => {
       const digest = taskDigest(task.id);
-      const prior = parent?.steps.find(s => s.id === task.id && s.digest === digest && s.state === "completed");
-      const job = prior && stateStore.getJob(prior.jobId);
-      const reusable = job?.ok && !!baseline && baseline === parent.baseline &&
-        normalizeCwdKey(task.cwd || defaultCwd) === project &&
-        !!stateStore.getJobArtifact(prior.jobId) && job.sandbox === "read-only";
+      const priorId = reusableJobId(task.id);
       const seconds = task.kind === "delegate" ? delegateSeconds(task) : task.timeoutSec ?? 300;
       return { id: task.id, dependsOn: task.dependsOn, deadline: Date.now() + seconds * 1000,
-        digest, reused: reusable, jobId: reusable ? prior.jobId : randomUUID(), refs: task.upstreamJobIds ?? [] };
+        digest, reused: !!priorId, jobId: priorId ?? randomUUID(),
+        refs: [...(task.upstreamJobIds ?? []), ...(task.selectedEvidence ?? []).map(e => e.jobId)] };
     });
     let graph;
     if (recovery) {
@@ -6301,7 +6356,8 @@ function createServer() {
         runId: "batch_" + randomUUID(), cwd: project, owner, version, requestKey: args.requestKey,
         digest: stableDigest(plan), plan: persistedInputs ? plan : null, steps,
         metadata: { baseline, durable: Boolean(args.requestKey || args.parentRunId), inputsRetained: persistedInputs,
-          dataPolicy: combineDataPolicy(...[...taskById.values()].map(t => t.dataPolicy)),
+          dataPolicy: combineDataPolicy(...[...taskById.values()].map(t =>
+            combineDataPolicy(t.dataPolicy, deniesRelay(policy, t.cwd ?? defaultCwd) ? "no-relay" : null))),
           criteria: persistedInputs ? args.criteria ?? [] : [], parentRunId: args.parentRunId },
       });
       if (created.duplicate) return existingRunResponse(created.run);
@@ -6524,6 +6580,7 @@ function createServer() {
                 ...(node.task.maxTokens !== undefined ? { maxTokens: node.task.maxTokens } : {}),
                 ...(node.task.responseFormat !== undefined ? { responseFormat: node.task.responseFormat } : {}),
                 dataPolicy: node.task.dataPolicy,
+                selectedEvidence: node.task.selectedEvidence,
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.timeoutSec !== undefined ? { timeoutSec: node.task.timeoutSec } : {}),
                 waitMs: 0,
@@ -6546,6 +6603,7 @@ function createServer() {
                   ? { prompt: `Inspect the upstream worktree within the audit scope against base ${internalOpts.reviewSource.worktreeBase}, including committed and untracked changes.\n${node.task.prompt ?? ""}` }
                   : node.task.prompt !== undefined ? { prompt: node.task.prompt } : {}),
                 dataPolicy: node.task.dataPolicy,
+                selectedEvidence: node.task.selectedEvidence,
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.model !== undefined ? { model: node.task.model } : {}),
                 ...(node.task.route !== undefined ? { route: node.task.route } : {}),
@@ -6589,6 +6647,7 @@ function createServer() {
                 ...(effectiveContracts !== undefined ? { contractFiles: effectiveContracts } : {}),
                 ...(node.task.preset !== undefined ? { preset: node.task.preset } : {}),
                 dataPolicy: node.task.dataPolicy,
+                selectedEvidence: node.task.selectedEvidence,
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.model !== undefined ? { model: node.task.model } : {}),
                 ...(node.task.route !== undefined ? { route: node.task.route } : {}),

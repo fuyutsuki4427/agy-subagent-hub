@@ -582,7 +582,10 @@ if (process.argv.includes("--mock-app-server")) {
           fs.writeFileSync(path.join(t.cwd, "diamond-join.txt"), joined);
         }
         if (textInput.includes("[ADD_TEST]")) fs.writeFileSync(path.join(t.cwd, "app.test.js"), "test('platformMigration', () => {});\n");
-        const reply = textInput.includes("[UNDELIVERED_INPUTS]") ? "[UNDELIVERED] Missing dependencies"
+        const reply = textInput.includes("[MOCK_OBJECTION]")
+          ? "[PLAN_OBJECTION] Reorder rows: index 1 targets the wrong platform. Use stable id instead."
+          : textInput.endsWith("[MOCK_EVIDENCE]") ? "FACT src/store:17\n" + "detail ".repeat(1600) + "\nRISK stable id unresolved"
+          : textInput.includes("[UNDELIVERED_INPUTS]") ? "[UNDELIVERED] Missing dependencies"
           : textInput.includes("[OMIT_TESTS]") ? "108 passed. Dedicated new platform-specific test cases were not added beyond the updated compatibility fixtures."
           : textInput.includes("[MOCK_REPAIR]") && !textInput.includes("Repair pass:") && !textInput.includes("[MISSING_DEP]")
           ? "[TEST_REPAIR] assertion failed"

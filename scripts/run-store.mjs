@@ -174,6 +174,8 @@ export function createRunStore(access, instanceId) {
     });
   }
 
+  const recentOperations = () => access(db => db.prepare(
+    "SELECT data FROM integration_ops ORDER BY updated DESC LIMIT 100").all().reverse().map(readOperation));
   const readOperation = row => row ? JSON.parse(row.data) : null;
   const getOperation = id => access(db => readOperation(db.prepare("SELECT data FROM integration_ops WHERE id=?").get(id)));
   const lastOperation = key => access(db => readOperation(db.prepare(
@@ -190,5 +192,5 @@ export function createRunStore(access, instanceId) {
     return op;
   }
 
-  return { createRun, getRun, listRuns, resumeRun, claimStep, closeRun, getOperation, lastOperation, saveOperation };
+  return { createRun, getRun, listRuns, resumeRun, claimStep, closeRun, getOperation, lastOperation, saveOperation, recentOperations };
 }

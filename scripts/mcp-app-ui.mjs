@@ -291,7 +291,7 @@ export function buildMonitorAppHtml() {
         projectFilter, changedOnly, confirmKey, hostConnected,
         active.map((j) => [j.jobId, j.status, j.telemetry?.phase, j.telemetry?.traceCount]),
         unclaimed.map((job) => [job.jobId, job.actualStatus]),
-        recent.slice(0, 20).map((j) => [j.jobId, j.status, j.worktreePath, j.changedFilesCount, j.failureKind, j.unread?.remainingChars]),
+        recent.slice(0, 20).map((j) => [j.jobId, j.status, j.worktreePath, j.changedFilesCount, j.failureKind, j.workflow?.label, j.workflow?.runLabel, j.unread?.remainingChars]),
         sessions.map((s) => [s.sessionKey, s.threadId, s.worktreePath, s.warm]),
         quota?.fetchedAt, quota?.gateway?.reachable, quota?.localStrata?.available, quota?.cached, health?.ok, health?.modelCount,
       ]);
@@ -388,8 +388,10 @@ export function buildMonitorAppHtml() {
             '<button class="btn btn-sm" data-apply-wt="' + esc(j.jobId) + '" style="margin-right:4px">' + (confirmKey === applyKey ? "确认合入?" : "合入主仓") + "</button>" +
             '<button class="btn btn-sm btn-danger" data-clean-wt="' + esc(j.jobId) + '">' + (confirmKey === cleanKey ? "确认强删?" : "清理 Worktree") + "</button>"
           : "";
+        const progress = [j.workflow?.runLabel, j.workflow?.label, j.workflow?.durationLabel, ...(j.workflow?.attemptLabels || [])]
+          .filter(Boolean).map(line => '<div style="margin-top:4px;font-size:12px">' + esc(line) + '</div>').join("");
         const stCls = j.ok ? "b-ok" : j.status === "cancelled" ? "b-warn" : "b-err";
-        return '<div class="job-card"><div class="job-top"><div><span class="badge ' + stCls + '">' + esc(j.failureKind || j.status) + '</span> <strong class="mono">' + esc(j.model || "") + '</strong> ' + routeBadge(j) + ' <span class="badge">' + esc(j.sandbox || "") + '</span>' + (j.sessionKey ? ' <span class="badge">#' + esc(j.sessionKey) + "</span>" : "") + '</div><div><span class="mono" style="margin-right:8px;color:var(--muted)">' + fmtDur(j.durationMs) + "</span>" + wtBtn + '</div></div><div style="font-size:11.5px;color:var(--muted)">' + esc(j.cwd || "") + "</div>" + (j.unread ? '<div>待续读 ' + esc(j.unread.remainingChars) + ' 字符</div>' : '') + chipsHtml + (j.diffStat ? '<pre class="diff-pre">' + colorDiff(j.diffStat) + "</pre>" : "") + "</div>";
+        return '<div class="job-card"><div class="job-top"><div><span class="badge ' + stCls + '">' + esc(j.failureKind || j.status) + '</span> <strong class="mono">' + esc(j.model || "") + '</strong> ' + routeBadge(j) + ' <span class="badge">' + esc(j.sandbox || "") + '</span>' + (j.sessionKey ? ' <span class="badge">#' + esc(j.sessionKey) + "</span>" : "") + '</div><div><span class="mono" style="margin-right:8px;color:var(--muted)">' + fmtDur(j.durationMs) + "</span>" + wtBtn + '</div></div><div style="font-size:11.5px;color:var(--muted)">' + esc(j.cwd || "") + "</div>" + progress + (j.unread ? '<div>待续读 ' + esc(j.unread.remainingChars) + ' 字符</div>' : '') + chipsHtml + (j.diffStat ? '<pre class="diff-pre">' + colorDiff(j.diffStat) + "</pre>" : "") + "</div>";
       }).join("") : '<div class="empty">暂无符合筛选条件的历史任务</div>';
 
       const rootEl = document.getElementById("root");
@@ -397,6 +399,9 @@ export function buildMonitorAppHtml() {
       rootEl.innerHTML =
         '<div class="grid-2"><section class="card"><div class="card-head"><span>网关与额度（SWR 缓存）</span></div>' + quotaHtml + '</section>' +
         '<section class="card"><div class="card-head"><span>环境健康自检（Doctor）</span></div>' + healthHtml + "</section></div>" +
+        (telemetry?.runs?.length ? '<section class="card"><div class="card-head">需求进度</div>' +
+          telemetry.runs.slice(0, 5).map(run => '<div class="job-card">' + esc(run.label) +
+            '<div class="mono">' + esc(run.runId) + '</div></div>').join("") + '</section>' : "") +
         '<section class="card"><div class="card-head"><span>实时运行任务（' + active.length + "）</span></div>" + activeHtml + "</section>" +
         '<section class="card"><div class="card-head"><span>最近任务与改动文件（点击芯片在侧栏打开）</span><div class="filter-bar"><select id="proj-filter"><option value="ALL">全部项目</option>' + projects.map((p) => '<option value="' + esc(p) + '"' + (projectFilter === p ? " selected" : "") + ">" + esc(p) + "</option>").join("") + '</select><button id="changed-only-btn" class="btn btn-sm">' + (changedOnly ? "✓ 仅看有改动" : "仅看有改动") + "</button></div></div>" + recentHtml + "</section>";
       window.scrollTo(0, scrollY);

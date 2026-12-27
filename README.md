@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.14.0)
+# AGY Subagent Hub (`subagent-hub` v4.15.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,13 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.15.0 后台派单、证据摘选与需求进度
+
+- 独立调查、审查和隔离写任务显式传 `waitMs:0`。完成后按原编号领取，确实在等待依赖时再用 `blocked:true`。旧客户端显式设置的派单等待时间继续生效。
+- 完整工件使用 `upstreamJobIds`。要精确传递原文，用 `readOnlyResult:true` 取得正文与 `resultVersion`，再传 `selectedEvidence:[{jobId,start,end,resultVersion}]`。区间采用原始结果文本的 UTF-16 偏移，左闭右开。最多 24 段、12 个来源。回执标出省略范围并附带显式风险或未决行。保留完整分页供复核。
+- 执行者发现接口、权限或数据前提有可复现反例时，用 `[PLAN_OBJECTION]` 开头列出触发条件、影响和最小替代。受影响的依赖暂停，主控裁决后提交新版本。范围内的等价实现可以继续。
+- `subagent_sessions({runId})` 与调度台使用同一套进度字段。任务结束、候选通过、实际应用、目标复核与主控或用户验收独立显示。关闭需求时可显式记录 `acceptance` 为 `controller_accepted`、`pending_host` 或 `user_accepted`。并行活跃时间按区间并集计算，任务累计时间单列。中转账目按保留编号去重，订阅用量分窗口展示。
 
 ## 4.14.0 需求接手、结果重读与应用对账
 
@@ -213,11 +220,13 @@ Gemini 始终沿用用户在 Antigravity 模型选择器里的选择。跨模块
   "cwd": "E:/example",
   "prompt": "追踪旧版数据库的打开和迁移路径，列出关键文件行号、测试和缺失证据。",
   "taskType": "complex",
-  "route": "subscription"
+  "route": "subscription",
+  "dataPolicy": "no-relay",
+  "waitMs": 0
 }
 ```
 
-- 专用入口固定 Terra 只读。默认 auto 允许 Plus 不足时回退到中转，禁止中转时指定 subscription。沿用普通任务的 jobId 和等待机制。
+- 专用入口固定 Terra 只读。默认 auto 允许 Plus 不足时回退到中转，整条任务禁止中转时同时指定 subscription 和 no-relay。沿用普通任务的 jobId 和等待机制。
 - 每份 Scout 报告通常控制在 800–1500 Token 或更短，复杂证据可适当放宽，回传正文每页最多 4000 个 UTF-16 代码单元。单次返回用 `jobId` 与 `nextOffset` 作为 `subagent_wait` 的 `jobId` 与 `resultOffset`，批量返回可直接用各条 `readWith`。用 `readWith` 检查并领取余页。普通 `batch-scan` 只选择档位，强制只读和分页须选 Scout。
 - 发现阶段新增输入约 15K 时复核范围，约 30K 时停止广泛读取。两者是给宿主的操作建议，Hub 无法拦截宿主原生读文件操作。
 - **Gemini 独立验收**。对 GPT 实现和审计意见，核对原始需求、实际差异、相关代码、触发条件和测试证据。逐项决定采纳、调整、驳回或待验证，说明重要分歧和剩余风险。禁止仅凭 GPT 结论合入或修改代码。

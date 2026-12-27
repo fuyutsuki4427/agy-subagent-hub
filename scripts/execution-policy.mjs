@@ -111,6 +111,23 @@ export function policyReport(policy, dataDir, cwd) {
       denyRelay: deniesRelay(policy, cwd), tickets: Object.keys(policy.maintenance ?? {}), audit };
   } finally { db.close(); }
 }
+export function relaySpending(dataDir) {
+  const file = path.join(dataDir, "execution.sqlite");
+  if (!fs.existsSync(file)) return null;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout=1000");
+    const sources = db.prepare("SELECT 1 FROM sqlite_master WHERE name='ledger_sources'").get();
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='ledger'").get()) return null;
+    const groups = sources ? db.prepare(`SELECT COALESCE(s.source,'legacy') AS source,l.status,
+      COUNT(*) AS requests, SUM(l.amount) AS usd FROM ledger l LEFT JOIN ledger_sources s USING(id)
+      WHERE l.day=? GROUP BY s.source, l.status`) :
+      db.prepare("SELECT 'legacy' AS source,status,COUNT(*) AS requests,SUM(amount) AS usd FROM ledger WHERE day=? GROUP BY status");
+    const day = today();
+    return { day, groups: groups.all(day) };
+  } finally { db.close(); }
+}
+
 export function budgetStatus(policy, dataDir) {
   const db = dbAt(dataDir);
   try {

@@ -3,9 +3,9 @@ name: subagent-hub
 description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.14.0
+# Subagent Hub 4.15.0
 
-Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
+Keep the user's Gemini model. Gemini owns requirements, interfaces, frontend work, tests of its changes and final acceptance. Forbid relay across all uses with route="subscription" and dataPolicy="no-relay". Local-only work requires local execution and dataPolicy="local-only". Use optional fields only when advertised by tools/list. On older hosts use full inputs and the original wait flow.
 
 ## Frontend edits in Gemini
 
@@ -13,17 +13,25 @@ Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, S
 - After an interrupted generation, EOF, timeout or handoff, check the target diff and relevant lines on disk before retrying. Keep completed work, resume at the first missing piece and halve the next patch after a repeated failure. Check outstanding job IDs before requesting any more work. Never replay a whole file or batch just because the stream ended.
 - Near 120–150K context, review context pressure. If needed, compact with a short checkpoint of decisions, paths, completed edits, pending job IDs and remaining checks. Reuse focused excerpts and verify the assembled UI and interactions yourself.
 
-## Parallel implementation and acceptance
+## Dispatch and collection
 
-- Dispatch background writers and independent scouts with waitMs:0. Continue independent frontend, tests or documentation without polling. Do not put a wait or waitCommand in the same turn as edits. At a real milestone collect once with waitMs:0. Only when the next step depends on the result and nothing independent remains use subagent_wait({jobId,blocked:true,waitMs:60000}) or the returned waitCommand.
-- Identify ignored test dependencies before writing. Declare requiredInputs on detached writers. The host alone grants worktreeInputs. On environment failure preserve retained edits and use continueJobId with verifyOnly:true for unchanged strict targeted tests. For delivery gaps or a code fix use ordinary continuation. Never force-clean as a recovery shortcut. Require canApply:true from check before apply, even if clean is true. See [execution policy](references/execution.md).
-- For strict targeted work include a standalone test. Require fresh success for every listed command after edits. Check latestWriterId, blockers and target behavior. Retain interrupted work for inspection.
-- Translate required files, features and new tests into deliverables on each writer, e.g. [{path:"src/db/tests.rs",added:"platform_migration"}]. Use repo-relative paths and unique new test names or implementation symbols. Pair with strictVerification:true for executable tests. Check the actual diff and assertions. For [Incomplete delivery] inspect missing evidence, continue with the unchanged checklist where eligible, and rerun verification before integration.
+Use absolute cwd. Ask one bounded question per independent scope. Examples for the current service
 
-## Time and recovery
+```js
+subagent_scout({cwd, prompt:"Trace the platform selector and cite the migration tests.", waitMs:0})
+subagent_delegate({cwd, prompt:"Implement the migration and its regression test.", sandbox:"workspace-write", worktree:true, allowedPaths:["db/**","tests/migration.test.cjs"], onViolation:"fail", requiredInputs:["private/dict.json"], deliverables:[{path:"db/migrate.js"},{path:"tests/migration.test.cjs",added:"preservesLegacyRows"}], strictVerification:true, verificationMode:"targeted", verificationCommands:["node --test tests/migration.test.cjs"], waitMs:0})
+subagent_wait({jobId, blocked:true, waitMs:60000})
+```
 
-- For substantial backend writes with tests, use taskType="complex" and omit timeoutSec for the automatic 1800s budget. Ordinary delegates get 900s. Cloud delegates can recover up to 180s of observed network stalls. An explicit timeoutSec disables that allowance unless networkGraceSec is also supplied.
-- A wait slice ending leaves the task running. Check its job ID. On a terminal failure with [Retained worktree], inspect the diff before cleanup. Continue unfinished work through a single subagent_delegate with continueJobId, the original cwd, scope, verification and permission settings, and a focused prompt. For [Scope recovery] only, check every listed file against the authorized task. If all qualify, append those exact files in order to the original allowedPaths. Keep the worktree until recovery or explicit discard. Require new test evidence and independently verify the combined changes. Never silently copy a rejected worktree over the original.
+Use the last call only at a dependency. Otherwise keep working and collect with waitMs:0 at milestones. Never combine waitCommand with edits. Continue only runningJobs from a partial batch. Follow unread/readWith pages until remainingChars=0. To recover a lost response add readOnlyResult:true on one jobId. For compact handoffs select UTF-16 ranges of that result via selectedEvidence:[{jobId,start,end,resultVersion}]. Retain citations, risks and unresolved facts. Use upstreamJobIds for a complete artifact.
+
+## Recovery and acceptance
+
+- Keep requestKey stable on a durable batch. Read subagent_sessions({runId}) after handoff. Reconcile unknown effects. Resume with subagent_batch({action:"resume",runId,waitMs:0}) only after resolving blocked steps. A wait ending leaves execution intact.
+- Fix missing host-authorized inputs first. For retained complete edits use continueJobId, inheritPolicy:true and verifyOnly:true under strict targeted checks. Supply a focused prompt for repairs. For scope recovery approve each path explicitly. Interrupted writers need separate rescue and fresh tests. See [execution](references/execution.md).
+- Require new success for every listed check after edits. Inspect the diff, missing deliverables and actual assertions. Require canApply from check. When candidate_required, verify and recheck. Inspect applied, targetVerified and receiptSaved. Use reconcile after a lost response. Preserve unresolved worktrees.
+- For [PLAN_OBJECTION] evaluate the counterexample before scheduling dependents. Keep user requirements and contracts fixed, allow equivalent in-scope implementations and create a new version when changing assumptions.
+- Ordinary delegates have 900s, complex backend writes use taskType="complex" and the automatic 1800s budget. Explicit timeoutSec disables the 180s network allowance unless networkGraceSec is set.
 
 ## Autonomous discovery
 
@@ -37,12 +45,11 @@ Gemini chooses whether, how many, how deep and when to follow up. Use the shapes
 
 ## Calls and verification
 
-- Requested Git audit only: subagent_review({cwd,uncommitted:true,prompt,waitMs:60000}) for working changes. Sol medium. Use the requested revision.
+- Requested Git audit only: subagent_review({cwd,uncommitted:true,prompt,waitMs:0}) for working changes. Sol medium. Use the requested revision.
 - For an independently requested review alongside discovery, add {id:"audit",kind:"review",uncommitted:true,prompt:scope} to the batch. Never schedule an audit just for discovery.
-- Completed results are already claimed. Check each status. At a dependency use subagent_wait({jobIds,mode:"all",blocked:true,waitMs:60000}) with returned IDs, then only runningJobs IDs. Single: use jobId. Never redispatch on timeout. Follow each unread jobId/resultOffset with subagent_wait and then readWith until remainingChars is zero. Recover cursors from subagent_sessions. Avoid progress-only turns.
 - When the user asks why, include one targeted definition lookup for unexplained codes/enums in permitted project dictionaries, even known ignored business files if allowed. Pass that scope to Scout. If still unresolved and not searched, verify once locally. Respect explicit boundaries, exclude secrets/builds/dependencies, cite file:line or mark unknown.
 
-**Independent acceptance.** Use evidence according to risk. Keep or overturn conclusions independently. Gemini decides whether to integrate GPT code or act on GPT audits. Compare actual diffs and findings against user requirements, surrounding code and tests. Verify triggers and reproduce material concerns when feasible. Accept, adapt, reject or defer each material claim. Explain important disagreements and unknowns. Never apply fixes or approve a change solely on GPT's verdict.
+Independently verify requirements, actual diffs, trigger conditions and test assertions. Accept, adapt, reject or defer material claims and explain unresolved risks.
 
 **Audit convergence.** Use subagent_review or read-only audit-strict/critical-review. Zero confirmed defects is valid. Separate incomplete inspection from a clean result. Before accepting a bug, check reachable triggers, guards, impact and reproduction or static proof. Prioritize P0/P1, normally address P2 and weigh P3 benefit against regression risk. Only accepted Confirmed Bugs are repair candidates within authorization. Verify material risks separately. Never turn suggestions into an automatic repair queue.
 

@@ -1,5 +1,7 @@
 import { readDiagnostic } from "../../scripts/command-diagnostics.mjs";
-import { deniesRelay, loadPolicy } from "../../scripts/execution-policy.mjs";
+import { buildWorkflowView } from "../../scripts/workflow-view.mjs";
+import { BASE_MODEL_PRICING_PER_1M } from "../../scripts/workflow-guards.mjs";
+import { deniesRelay, loadPolicy, relaySpending } from "../../scripts/execution-policy.mjs";
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -77,13 +79,9 @@ function readJsonSafe(filePath, fallback) {
 }
 
 const OPENAI_PRICING_PER_1M = {
-  'gpt-6.2-sol': { input: 2.0, cached: 0.1, output: 10.0 },
-  'gpt-6.1-sol': { input: 2.0, cached: 0.1, output: 10.0 },
-  'gpt-6.3-astra': { input: 8.0, cached: 0.4, output: 40.0 },
-  'gpt-6.2-astra': { input: 8.0, cached: 0.4, output: 40.0 },
+  ...BASE_MODEL_PRICING_PER_1M,
+  'gpt-6.1-sol': BASE_MODEL_PRICING_PER_1M['gpt-6.2-sol'],
   'gpt-6-astra': { input: 10.0, cached: 1.0, output: 50.0 },
-  'gpt-6.1-terra': { input: 0.5, cached: 0.025, output: 2.5 },
-  'gpt-6-luna': { input: 0.1, cached: 0.01, output: 0.5 },
   'gpt-5.4': { input: 2.5, cached: 0.25, output: 15.0 },
   'gpt-5.3-codex': { input: 1.75, cached: 0.175, output: 14.0 },
   'gpt-5.2-codex': { input: 1.75, cached: 0.175, output: 14.0 },
@@ -1631,6 +1629,7 @@ export function createCodexVizCollector(env = process.env) {
     }
     const persistedJobs = records.filter((record) => scope !== 'current' ||
       (conversationId && (record.conversationId || record.observedConversationId || transcriptJobs.get(record.jobId)?.conversationId) === conversationId));
+    const workflow = buildWorkflowView(stateStore, persistedJobs, { metadataOnly: true });
     const persistedSessions = stateStore.loadSessions();
     const missingReplies = settings.metadataOnly || deferReplies ? [] : persistedJobs.filter((record) =>
       !transcriptJobs.get(record.jobId)?.interactions?.some((item) => item.role === 'codex' && item.terminalStatus && item.text && !item.meta?.placeholder)
@@ -1684,6 +1683,8 @@ export function createCodexVizCollector(env = process.env) {
         const merged = {
           jobId: pJob.jobId,
           batchId: pJob.batchId,
+          workflow: workflow.display.get(pJob.jobId),
+          attempts: pJob.attempts,
           dataPolicy: pJob.dataPolicy,
           stepId: pJob.stepId,
           phase: pJob.phase,
@@ -1721,7 +1722,7 @@ export function createCodexVizCollector(env = process.env) {
                   ? Math.max(0, Date.now() - Date.parse(pJob.startedAt))
                   : null),
           diffStat: settings.metadataOnly ? '' : pJob.diffStat || existing?.diffStat || '',
-          changedFiles:
+          changedFiles: settings.metadataOnly ? [] :
             Array.isArray(pJob.changedFiles) && pJob.changedFiles.length > 0
               ? pJob.changedFiles
               : existing?.changedFiles || [],
@@ -1899,6 +1900,39 @@ export function createCodexVizCollector(env = process.env) {
       error: 0,
     };
 
+    function addUsage(sample) {
+      const usage = sample.tokenUsage;
+      const cost = sample.cost;
+      const model = shortModelName(sample.model);
+      const effort = sample.reasoningEffort || '未知';
+      const key = model + ' · ' + effort + ' · ' + sample.route;
+      if (!modelMap.has(key)) modelMap.set(key, { label: key, model, effort, route: sample.route, count: 0,
+        completed: 0, durationSum: 0, durationCount: 0, netTokens: 0, officialUsd: 0, actualUsd: 0, unknown: 0 });
+      const stats = modelMap.get(key);
+      stats.count++;
+      if (sample.ok) stats.completed++;
+      if (Number.isFinite(sample.durationMs)) {
+        stats.durationSum += sample.durationMs;
+        stats.durationCount++;
+      }
+      if (usage) {
+        totalUncachedInput += usage.uncachedInputTokens || 0;
+        totalCachedInput += usage.cachedInputTokens || 0;
+        totalOutput += usage.outputTokens || 0;
+        totalReasoningOutput += usage.reasoningOutputTokens || 0;
+        stats.netTokens += (usage.uncachedInputTokens || 0) + (usage.outputTokens || 0);
+      }
+      if (!cost || cost.isFallbackRate) { stats.unknown++; return; }
+      stats.officialUsd += cost.officialUsd;
+      stats.actualUsd += cost.actualUsd;
+      officialCostUsd += cost.officialUsd;
+      actualCostUsd += cost.actualUsd;
+      uncachedCostUsd += cost.uncachedCostUsd;
+      cachedCostUsd += cost.cachedCostUsd;
+      outputCostUsd += cost.outputCostUsd;
+      cacheSavedUsd += cost.cacheSavedUsd;
+    }
+
     for (const job of visibleJobs) {
       if (job.status === 'running') runningJobs += 1;
       else if (job.ok) completedJobs += 1;
@@ -1910,51 +1944,16 @@ export function createCodexVizCollector(env = process.env) {
       }
 
       job.cost = computeJobCost(job.tokenUsage, job.model, multiplier, job.route);
-
-      if (job.tokenUsage) {
-        totalUncachedInput += job.tokenUsage.uncachedInputTokens || 0;
-        totalCachedInput += job.tokenUsage.cachedInputTokens || 0;
-        totalOutput += job.tokenUsage.outputTokens || 0;
-        totalReasoningOutput += job.tokenUsage.reasoningOutputTokens || 0;
-      }
-
-      if (job.cost) {
-        officialCostUsd += job.cost.officialUsd;
-        actualCostUsd += job.cost.actualUsd;
-        uncachedCostUsd += job.cost.uncachedCostUsd;
-        cachedCostUsd += job.cost.cachedCostUsd;
-        outputCostUsd += job.cost.outputCostUsd;
-        cacheSavedUsd += job.cost.cacheSavedUsd;
-      }
-
-      const mKey = `${shortModelName(job.model)} · ${job.reasoningEffort || 'high'}`;
-      if (!modelMap.has(mKey)) {
-        modelMap.set(mKey, {
-          label: mKey,
-          model: shortModelName(job.model),
-          effort: job.reasoningEffort || 'high',
-          count: 0,
-          completed: 0,
-          durationSum: 0,
-          durationCount: 0,
-          netTokens: 0,
-          officialUsd: 0,
-          actualUsd: 0,
-        });
-      }
-      const mStat = modelMap.get(mKey);
-      mStat.count += 1;
-      if (job.ok) mStat.completed += 1;
-      if (typeof job.durationMs === 'number') {
-        mStat.durationSum += job.durationMs;
-        mStat.durationCount += 1;
-      }
-      if (job.tokenUsage) {
-        mStat.netTokens += (job.tokenUsage.uncachedInputTokens || 0) + (job.tokenUsage.outputTokens || 0);
-      }
-      if (job.cost) {
-        mStat.officialUsd += job.cost.officialUsd;
-        mStat.actualUsd += job.cost.actualUsd;
+      const samples = job.attempts?.length ? job.attempts.map(a => {
+        const u = a.usage;
+        const tokenUsage = u ? { ...u, uncachedInputTokens: Math.max(0, u.inputTokens - (u.cachedInputTokens ?? 0)) } : null;
+        const cost = Number.isFinite(u?.inputTokens) && Number.isFinite(u?.outputTokens)
+          ? computeJobCost(tokenUsage, a.model, multiplier, a.route) : null;
+        return { model: a.model, reasoningEffort: a.effort, ok: a.status === 'completed', route: a.route,
+          durationMs: a.end && a.start ? a.end - a.start : null, tokenUsage, cost };
+      }) : [job];
+      for (const sample of samples) {
+        addUsage(sample);
       }
 
       for (const tr of job.trace || []) {
@@ -2186,6 +2185,8 @@ export function createCodexVizCollector(env = process.env) {
           finishedAt: turn.finishedAt,
           turnIndex,
           jobId: turn.jobId,
+          workflow: turn.workflow,
+          attempts: turn.attempts,
           stepId: turn.stepId,
           phase: turn.phase,
           timings: turn.timings,
@@ -2331,6 +2332,7 @@ export function createCodexVizCollector(env = process.env) {
       const digestKey = observerEnabled ? observationKey({ id: flowId, projectKey, request, style, turns: turnSummaries }) : null;
       threads.push({
         id: flowId,
+        workflow: latest.workflow,
         request, observerEnabled, style, digestKey,
         digest: digestKey ? observer.cached(digestKey) : null,
         projectKey,
@@ -2403,6 +2405,8 @@ export function createCodexVizCollector(env = process.env) {
     });
 
     return {
+      runs: workflow.summaries,
+      relaySpending: relaySpending(paths.codexDataDir),
       meta: {
         activeConversationId: conversationId || null,
         hasCurrentConvJobs,

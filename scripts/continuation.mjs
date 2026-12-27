@@ -4,7 +4,7 @@ const immutable = [
   "sandbox", "allowedPaths", "forbiddenPaths", "allowUiPaths", "protectUi", "onViolation", "contractFiles",
   "deliverables", "strictVerification", "verificationMode", "verificationCommands", "preset", "requiredInputs",
   "networkAccess", "extraWriteRoots", "isolateCaches", "route", "model", "reasoningEffort", "taskType",
-  "upstreamJobIds", "dataPolicy", "highRisk",
+  "upstreamJobIds", "dataPolicy", "highRisk", "selectedEvidence",
 ];
 const sets = new Set(["allowedPaths", "forbiddenPaths", "allowUiPaths", "requiredInputs", "extraWriteRoots", "isolateCaches"]);
 const digest = value => createHash("sha256").update(JSON.stringify(value)).digest("hex");

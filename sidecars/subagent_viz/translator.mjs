@@ -1,4 +1,5 @@
 import { budgetStatus, loadPolicy, reserveRelay } from "../../scripts/execution-policy.mjs";
+import { BASE_MODEL_PRICING_PER_1M } from "../../scripts/workflow-guards.mjs";
 import { LUNA_RELAY_MODEL } from "../../scripts/routing-policy.mjs";
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -10,7 +11,7 @@ const MAX_TRANSLATE_CHARS = 6500;
 const MAX_CACHE_ENTRIES = 2000;
 
 // Magpie gateway pricing per 1M tokens for translation model
-const TRANSLATION_MODEL_PRICING = { uncachedInput: 0.1, cachedInput: 0.01, output: 0.5 };
+const TRANSLATION_MODEL_PRICING = BASE_MODEL_PRICING_PER_1M[TRANSLATION_MODEL.split('/').at(-1)];
 
 function readJsonSafe(filePath, fallback) {
   try {
@@ -102,8 +103,8 @@ function computeTranslationCostUsd(usage) {
   const uncachedPrompt = Math.max(0, promptTokens - cachedTokens);
 
   const cost = (
-    (uncachedPrompt / 1_000_000) * pricing.uncachedInput +
-    (cachedTokens / 1_000_000) * pricing.cachedInput +
+    (uncachedPrompt / 1_000_000) * pricing.input +
+    (cachedTokens / 1_000_000) * pricing.cached +
     (completionTokens / 1_000_000) * pricing.output
   );
 

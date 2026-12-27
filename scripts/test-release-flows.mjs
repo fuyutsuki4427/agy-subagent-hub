@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
+import { createCodexVizCollector } from "../sidecars/subagent_viz/data-collector.mjs";
 import { createStateStore } from "./state-store.mjs";
 import { normalizeCwdKey } from "./local-path-guard.mjs";
 import { orderWriters, writerBlockers } from "./integration-policy.mjs";
@@ -330,7 +331,8 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
   await test("Candidate matrix applies only GOOD and BENIGN and detects target DRIFT using real Node tests", async () => {
     for (const variant of ["GOOD", "RED", "MIXED", "MISSING", "LATE", "DRIFT", "CONFLICT", "BENIGN"]) {
       const { cwd, run, start, store } = await fixture("candidate-" + variant);
-      const project = { cwd, candidateVerification: { tests: ["critical.test.cjs", "smoke.test.cjs"], smoke: ["critical.test.cjs"], always: true } };
+      const project = { cwd, candidateVerification: { tests: ["critical.test.cjs", "smoke.test.cjs"],
+        smoke: ["critical.test.cjs"], paths: ["app.txt"], always: variant !== "GOOD" } };
       const client = await start({ SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [project] }) });
       try {
         const original = await client.callTool("subagent_delegate", { ...targeted, cwd,
@@ -350,6 +352,7 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
         for (let i = 0; i < 2; i++) {
           const check = await integrate("check");
           assert.equal(check.structuredContent?.canApply, false, variant + check.content[0].text);
+          if (variant === "GOOD") assert.ok(check.structuredContent.risks.includes("shared_contract"));
         }
         assert.equal(store.getJob(jobId).candidate, null);
         const verified = await integrate("verify", { waitMs: 30000 });
@@ -661,6 +664,156 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
           assert.ok(!(await peer.callTool("subagent_sessions", { runId })).isError);
         } finally { await peer.close(); }
       }
+    } finally { await client.close(); }
+  });
+
+  await test("Background examples return before completion and evidence ranges retain cited risks with smaller handoffs", async () => {
+    const { cwd, start, store } = await fixture("evidence");
+    const client = await start();
+    try {
+      const reports = [];
+      for (let i = 0; i < 3; i++) {
+        const response = await client.callTool("subagent_scout", { cwd, prompt: "[SLOW] facts " + i + " [MOCK_EVIDENCE]", waitMs: 0 });
+        const { jobId } = JSON.parse(response.content[0].text);
+        reports.push(jobId);
+        assert.equal(store.getJob(jobId).status, "running");
+      }
+      await client.callTool("subagent_wait", { jobIds: reports, mode: "all", blocked: true, waitMs: 20000 });
+      const selections = [];
+      for (const jobId of reports) {
+        const page = await client.callTool("subagent_wait", { jobId, readOnlyResult: true });
+        const output = JSON.parse(page.content[0].text).output;
+        const start = output.indexOf("FACT src/store:17");
+        assert.ok(start >= 0);
+        selections.push({ jobId, start, end: start + 17, resultVersion: page.structuredContent.resultVersion });
+      }
+      for (const n of [0,1,3]) {
+        const ask = args => client.callTool("subagent_delegate", { cwd, prompt: "compare", ...args });
+        const full = await ask({ upstreamJobIds: reports.slice(0,n) });
+        const part = await ask({ selectedEvidence: selections.slice(0,n) });
+        assert.equal(part.isError, false, part.content[0].text);
+        const selected = JSON.parse(part.content[0].text.split("\n").at(-1)).echo;
+        const whole = JSON.parse(full.content[0].text.split("\n").at(-1)).echo;
+        assert.equal(selected.split("FACT src/store:17").length - 1, n);
+        assert.equal(selected.split("RISK stable id unresolved").length - 1, n);
+        if (n) {
+          assert.ok(Buffer.byteLength(selected) < Buffer.byteLength(whole));
+          assert.match(selected, /omitted/);
+        }
+        console.log("Evidence fixture sources / full bytes / selected bytes", n, Buffer.byteLength(whole), Buffer.byteLength(selected));
+      }
+      const stale = await client.callTool("subagent_delegate", { cwd, prompt: "compare",
+        selectedEvidence: [{ ...selections[0], resultVersion: "old" }] });
+      assert.match(stale.content[0].text, /version changed/);
+    } finally { await client.close(); }
+  });
+
+  await test("Reproducible plan objections pause successors without escalating or stopping unrelated steps", async () => {
+    const { cwd, start, store } = await fixture("objection");
+    const client = await start();
+    try {
+      const result = await client.callTool("subagent_batch", { cwd, requestKey: "wrong-index", waitMs: 20000,
+        tasks: [
+          { id: "premise", prompt: "[MOCK_OBJECTION]", autoEscalate: true },
+          { id: "consumer", prompt: "use premise", dependsOn: ["premise"] },
+          { id: "equivalent", prompt: "Use an equivalent implementation within scope" },
+        ] });
+      const { tasks, runId } = result.structuredContent;
+      assert.ok(!tasks[0].ok && !tasks[1].ok && tasks[2].ok);
+      const premise = store.getJob(tasks[0].jobId);
+      assert.equal(premise.attempts.length, 1);
+      assert.equal(premise.failureKind, "decision_required");
+      assert.equal(store.getRun(runId).steps[1].launched, false);
+      const state = JSON.parse((await client.callTool("subagent_sessions", { runId })).content[0].text).runs[0];
+      assert.match(state.next, /裁决/);
+      assert.equal(state.acceptance, null);
+    } finally { await client.close(); }
+  });
+
+  await test("Compact and full tools handle legacy Scout waits and current immediate examples", async () => {
+    const { cwd, start, store } = await fixture("wait-shapes");
+    const compact = await start(), verbose = await start({ SUBAGENT_VERBOSE_TOOLS: "1" });
+    try {
+      const tools = (await compact.call("tools/list", {})).tools;
+      assert.ok(Buffer.byteLength(JSON.stringify(tools)) <= 24173 * 1.1);
+      for (const tool of tools) {
+        const other = (await verbose.call("tools/list", {})).tools.find(t => t.name === tool.name);
+        assert.deepEqual(Object.keys(tool.inputSchema.properties ?? {}), Object.keys(other.inputSchema.properties ?? {}));
+      }
+      for (let i = 0; i < 11; i++) {
+        const client = i % 2 ? verbose : compact;
+        const result = await client.callTool("subagent_scout", { cwd, prompt: "inventory " + i, waitMs: 60000 });
+        assert.match(result.content[0].text, /Job: /);
+      }
+      const running = await compact.callTool("subagent_scout", { cwd, prompt: "[SLOW] background", waitMs: 0 });
+      const { jobId } = JSON.parse(running.content[0].text);
+      assert.equal(store.getJob(jobId).status, "running");
+      const response = await compact.callTool("subagent_wait", { jobId, waitMs: 60000, blocked: true });
+      assert.equal(response.isError, false);
+    } finally { await Promise.all([compact.close(), verbose.close()]); }
+  });
+
+  await test("Shared workflow cards distinguish execution, application and acceptance and deduplicate cost", async () => {
+    const { cwd, store, dataDir, start } = await fixture("cards");
+    const record = { jobId: "a", cwd, startedAt: new Date(0).toISOString(), finishedAt: new Date(1000).toISOString(),
+      status: "completed", ok: true, prompt: "sensitive prompt", sandbox: "workspace-write",
+      dataPolicy: "no-relay", candidate: { ok: true, key: "k" }, runId: null,
+      attempts: [{ start: 0, end: 500, model: "sol", route: "relay", ledgerId: "same", estimatedCostUsd: 0.12 },
+        { start: 500, end: 1000, model: "sol", route: "subscription", estimate: { estimated5hPct: 7, estimatedWeeklyPct: 1.5 } }] };
+    store.upsertJob(record);
+    store.saveOperation({ id: "operation", writer: "a", phase: "target_review", root: cwd, key: "key", after: {},
+      patch: "fixture", targetCheck: { ok: false } });
+    const later = { ...record, jobId: "b", startedAt: new Date(500).toISOString(), finishedAt: new Date(1500).toISOString(),
+      attempts: [record.attempts[0], { start: 500, end: 1000, model: "unknown", route: "relay", ledgerId: "pending" }] };
+    store.upsertJob(later);
+    const { summarizeAttempts } = await import("./workflow-view.mjs");
+    const stats = summarizeAttempts([record, later, record]);
+    assert.equal(stats.activeMs, 1500);
+    assert.equal(stats.taskMs, 2000);
+    assert.equal(stats.unknownRelay, 1);
+    assert.equal(stats.relayEstimateUsd, 0.12);
+    assert.equal(stats.controllerTokens, null);
+    const collector = createCodexVizCollector({ SUBAGENT_HUB_DATA_DIR: dataDir, SUBAGENT_HISTORY_MODE: "metadata",
+      ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dataDir,"sidecar_data","sample","data") });
+    const panel = collector.collect();
+    assert.doesNotMatch(JSON.stringify(panel), /sensitive prompt/);
+    const client = await start();
+    try {
+      const receipt = await client.callTool("subagent_sessions", {});
+      const jobs = JSON.parse(receipt.content[0].text).recentJobs;
+      const a = jobs.find(j => j.jobId === "a").workflow;
+      assert.equal(a.applied, true);
+      assert.equal(a.targetVerified, false);
+      assert.equal(a.next, "目标复核失败");
+      assert.equal(jobs.find(j => j.jobId === "b").workflow.next, "核对业务条件");
+      assert.equal(panel.jobs.find(j => j.jobId === "a").workflow.label, a.label);
+      assert.equal(fs.existsSync(path.join(dataDir, "execution.sqlite")), false);
+    } finally { await client.close(); }
+  });
+
+  await test("A revision reuses independent facts but rechecks every consumer of a fresh writer", async () => {
+    const { cwd, start } = await fixture("recheck-consumers");
+    const client = await start();
+    try {
+      const request = {
+        cwd, requestKey: "review-revision", waitMs: 30000,
+        tasks: [
+          { id: "review", kind: "review", dependsOn: ["writer"], dependencyMode: "review" },
+          { id: "writer", prompt: "[EDIT_FILE]", sandbox: "workspace-write", worktree: true },
+          { id: "facts", prompt: "unchanged facts" },
+        ],
+      };
+      const first = await client.callTool("subagent_batch", request);
+      assert.equal(!!first.isError, false, first.content[0].text);
+      const second = await client.callTool("subagent_batch", {
+        ...request, parentRunId: first.structuredContent.runId, version: 2,
+      });
+      assert.equal(!!second.isError, false, second.content[0].text);
+      const oldIds = first.structuredContent.tasks.map(t => t.jobId);
+      const newIds = second.structuredContent.tasks.map(t => t.jobId);
+      assert.notEqual(newIds[1], oldIds[1]);
+      assert.equal(newIds[2], oldIds[2]);
+      assert.notEqual(newIds[0], oldIds[0]);
     } finally { await client.close(); }
   });
 }

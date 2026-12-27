@@ -92,6 +92,7 @@ export function summarizeTask(job) {
   return {
     title: taskTitle(job) || '任务 ' + job.jobId.slice(0, 8),
     handoff: handoff(job),
+    next: job.workflow?.next,
     commands: actions.filter(step => step.kind === 'cmd').length,
     edits: actions.filter(step => step.kind === 'patch').length,
     lastAction: compact(actions.at(-1)?.textZh || actions.at(-1)?.text, 144),

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createDashboard } from './dashboard-ui.mjs';
 
-export const UI_VERSION = 29;
+export const UI_VERSION = 30;
 const dashboardCss = readFileSync(new URL('./dashboard.css', import.meta.url), 'utf8');
 
 export function buildUiHtml() {
@@ -2784,9 +2784,12 @@ export function buildUiHtml() {
             <span>\${esc(detailTitle)}</span>
             <div class="task-buttons">\${actionBtns}\${statusBadge(sel)}<span>\${esc(target?.brief.handoff || '')}</span></div>
           </div>
+          \${target?.workflow ? '<div class="meta-item"><span class="meta-k">' + esc(target.workflow.runLabel || '执行进度') + '</span><span class="meta-v">' + esc(target.workflow.label) + '</span></div>' : ''}
           <details class="fold" data-fold="technical"><summary>技术详情与用量 · \${esc(sel.modelShort)} · \${fmtDur(sel.durationMs)}</summary>
           <div class="meta-grid">
             <div class="meta-item"><span class="meta-k">目标模型 / 推理深度</span><span class="meta-v">\${esc(target?.modelShort || sel.modelShort)} · \${esc(target?.reasoningEffort || sel.reasoningEffort || 'high')}</span></div>
+            \${target?.workflow?.durationLabel ? '<div class="meta-item"><span class="meta-k">用时</span><span class="meta-v">' + esc(target.workflow.durationLabel) + '</span></div>' : ''}
+            \${(target?.workflow?.attemptLabels || []).map((line,i) => '<div class="meta-item"><span class="meta-k">尝试 ' + (i+1) + '</span><span class="meta-v">' + esc(line) + '</span></div>').join('')}
             \${networkInfo(target)}
             \${target?.accountWindow ? '<div class="meta-item"><span class="meta-k">账户窗口变化（非本任务用量）</span><span class="meta-v">5h ' + esc(target.accountWindow.used5hPct ?? '—') + ' / 周 ' + esc(target.accountWindow.usedWeeklyPct ?? '—') + ' 个百分点</span></div>' : ''}
             <div class="meta-item"><span class="meta-k">本次用时 / 需求累计计算</span><span class="meta-v">\${fmtDur(sel.durationMs)} / \${fmtDur(group.computeMs)}</span></div>
@@ -2896,7 +2899,7 @@ export function buildUiHtml() {
           <td>\${m.count} (\${m.completed}✓)</td>
           <td>\${fmtDur(m.avgDurationMs)}</td>
           <td>\${fmtNum(m.netTokens)}</td>
-          <td><strong>\${fmtUsd(m.actualUsd)}</strong></td>
+          <td><strong>\${m.route === 'subscription' ? '订阅窗口' : m.route === 'local' ? '本地' : m.unknown === m.count ? '待核' : fmtUsd(m.actualUsd)}</strong></td>
         </tr>\`).join('');
 
       const sessionRows = sessions.map((sess) => {
@@ -2988,14 +2991,18 @@ export function buildUiHtml() {
 
       return \`
         \${healthQuotaCard}
+        \${data.relaySpending?.groups?.length ? '<section class="card"><div class="card-title">中转账本 · ' + esc(data.relaySpending.day) + '</div>' +
+          data.relaySpending.groups.map(row => '<div class="meta-item"><span class="meta-k">' +
+            esc(({translation:'翻译',observer:'观察',question:'问答',legacy:'旧记录',delegate:'委派',review:'审查',standalone:'未关联'})[row.source] || row.source) +
+            ' · ' + esc(row.requests) + ' 次</span><span class="meta-v">' + (row.status === 'held' ? '保留 / 用量待核 ' : '已结算估值 ') + fmtUsd(row.usd) + '</span></div>').join('') + '</section>' : ''}
 
         <div class="card">
           <div class="card-title">
-            <span>API 费用估算（OpenAI 官方标准计费）</span>
+            <span>中转费用估算 · 按面板倍率</span>
             <span class="badge \${mult < 1 ? 'b-ok' : 'b-muted'}">倍率 ×\${mult}</span>
           </div>
           <div class="cost-hero">
-            <span class="cost-main-val">\${fmtUsd(s.actualCostUsd)}</span>
+            <span class="cost-main-val">\${models.some(m => m.route === 'relay' && m.unknown < m.count) ? fmtUsd(s.actualCostUsd) : '—'}</span>
             <span class="cost-official-ref">
               \${mult !== 1 ? ('官方原价 ' + fmtUsd(s.officialCostUsd) + ' · ') : ''}缓存已省 \${fmtUsd(s.cacheSavedUsd)}
             </span>
@@ -3046,7 +3053,7 @@ export function buildUiHtml() {
 
         <div class="card">
           <div class="card-title"><span>模型与推理深度分布</span></div>
-          \${models.length ? \`<table class="stat-table"><thead><tr><th>模型 · 深度</th><th>次数</th><th>均耗</th><th>净Token</th><th>费用</th></tr></thead><tbody>\${modelRows}</tbody></table>\` : '<div class="empty-state">暂无统计数据</div>'}
+          \${models.length ? \`<table class="stat-table"><thead><tr><th>模型 · 深度</th><th>尝试次数</th><th>均耗</th><th>净Token</th><th>费用</th></tr></thead><tbody>\${modelRows}</tbody></table>\` : '<div class="empty-state">暂无统计数据</div>'}
         </div>
 
         <div class="card">

@@ -35,7 +35,7 @@ const MAX_PATTERN_LENGTH = 256;
 
 // Effective Magpie list prices (USD per 1M tokens: uncached input / cached input / output+reasoning)
 // Default multiplier is 0.15x matching references/models-and-cache.md; override via CODEX_PRICE_MULTIPLIER.
-const BASE_MODEL_PRICING_PER_1M = Object.freeze({
+export const BASE_MODEL_PRICING_PER_1M = Object.freeze({
   "gpt-6.2-sol": { input: 2.0, cached: 0.1, output: 10.0 },
   "gpt-6.3-astra": { input: 8.0, cached: 0.4, output: 40.0 },
   "gpt-6.2-astra": { input: 8.0, cached: 0.4, output: 40.0 },
