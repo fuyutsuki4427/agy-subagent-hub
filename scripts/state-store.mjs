@@ -240,6 +240,9 @@ function sanitizePersistedJob(raw) {
         : scopeViolations.length;
   return {
     jobId: raw.jobId,
+    hubVersion: typeof raw.hubVersion === "string" ? raw.hubVersion : null,
+    recordVersion: Number.isInteger(raw.recordVersion) ? raw.recordVersion : null,
+    requestedModel: typeof raw.requestedModel === "string" ? raw.requestedModel : null,
     batchId: typeof raw.batchId === "string" && raw.batchId ? raw.batchId : null,
     stepId: typeof raw.stepId === "string" ? raw.stepId : null,
     queuedAt: typeof raw.queuedAt === "string" ? raw.queuedAt : null,
@@ -267,7 +270,7 @@ function sanitizePersistedJob(raw) {
     scopeSource: raw.scopeSource || (raw.conversationId ? "host" : "unknown"),
     kind: typeof raw.kind === "string" ? raw.kind : "delegate",
     status: typeof raw.status === "string" ? raw.status : "failed",
-    ok: Boolean(raw.ok),
+    ok: raw.ok === true,
     ownerPid: Number.isSafeInteger(raw.ownerPid) ? raw.ownerPid : null,
     ownerInstanceId: typeof raw.ownerInstanceId === "string" && raw.ownerInstanceId ? raw.ownerInstanceId : null,
     conversationId: typeof raw.conversationId === "string" && raw.conversationId ? raw.conversationId : null,

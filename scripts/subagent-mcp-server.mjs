@@ -1759,6 +1759,9 @@ function createServer() {
 
   const toPersistedJobRecord = (job) => ({
     jobId: job.id,
+    hubVersion: SERVER_VERSION,
+    recordVersion: 1,
+    requestedModel: job.requestedModel,
     batchId: job.batchId ?? null,
     stepId: job.stepId ?? null,
     queuedAt: job.queuedAt ?? null,
@@ -2106,6 +2109,7 @@ function createServer() {
     sessionKey = null,
     threadId = null,
     model,
+    requestedModel = model,
     route = null,
     routeReason = null,
     routeEstimate = null,
@@ -2133,6 +2137,7 @@ function createServer() {
       sessionKey,
       threadId,
       model,
+      requestedModel,
       route: route ?? inferChannelFromModelId(model),
       routeReason,
       routeEstimate,
@@ -2764,6 +2769,7 @@ function createServer() {
         sessionKey: sessionKey ?? existing?.sessionKey ?? null,
         threadId: targetThreadId,
         model: compact.model,
+        requestedModel: compact.requestedModel,
         route: compact.channel,
         routeReason: compact.reason,
         routeEstimate: compact.estimate
@@ -2995,6 +3001,7 @@ function createServer() {
         sessionKey: sessionKey ?? existing?.sessionKey ?? null,
         threadId: targetThreadId ?? null,
         model: committedRouting.model,
+        requestedModel: committedRouting.requestedModel,
         route: committedRouting.channel,
         routeReason: committedRouting.reason,
         routeEstimate: committedRouting.estimate
@@ -4228,6 +4235,8 @@ function createServer() {
       .map((rec) => ({
         jobId: rec.jobId,
         ...displayScope(rec),
+        hubVersion: rec.hubVersion,
+        requestedModel: rec.requestedModel,
         kind: rec.kind,
         status: rec.status,
         ok: rec.ok,
@@ -5426,6 +5435,7 @@ function createServer() {
         cwd,
         conversationId,
         model: reserved.model,
+        requestedModel: reserved.requestedModel,
         route: reserved.channel,
         routeReason: reserved.reason,
         routeEstimate: reserved.estimate

@@ -666,7 +666,9 @@ if (process.argv.includes("--mock-app-server")) {
   // ==========================================================================
   const results = [];
 
+  const match = process.argv.find(arg => arg.startsWith("--match="))?.slice(8);
   async function test(name, fn) {
+    if (match && !new RegExp(match, "i").test(name)) return;
     const t0 = Date.now();
     try {
       await fn();
@@ -4771,6 +4773,8 @@ ${cargo}"`;
       );
       assert.equal(fs.existsSync(wt3Dir), false);
     });
+    const { testReleaseFlows } = await import("./test-release-flows.mjs");
+    await testReleaseFlows({ test, createMcpClient, mockEnv, git, integrationRoot });
   } finally {
     await client?.close();
     const closed = new Promise((resolve) => offlineServer.close(resolve));
@@ -4781,5 +4785,5 @@ ${cargo}"`;
 
   const failed = results.filter((r) => !r.ok);
   console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);
-  process.exitCode = failed.length === 0 ? 0 : 1;
+  process.exitCode = results.length && failed.length === 0 ? 0 : 1;
 }
