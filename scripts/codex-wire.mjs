@@ -1,3 +1,4 @@
+import { reportedTestCount } from "./verification-report.mjs";
 import { displayCommand, failureDiagnostic } from "./command-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -449,6 +450,7 @@ export function createCodexWire({
         : {}),
     };
     if (typeof item.command === "string" || Array.isArray(item.command)) projected.command = item.command;
+    if (item.type === "commandExecution") projected.testCount = reportedTestCount(item.aggregatedOutput);
     if (Array.isArray(item.changes)) projected.changes = item.changes.slice(0, 30);
     if (item.type === "reasoning") projected.summary = formatActivityDetail(item, "completed");
     if (typeof item.text === "string") {
@@ -844,7 +846,8 @@ export function createCodexWire({
             diagnostic: failureDiagnostic(item),
             commandResult: {
               command: item.command ?? "",
-              outcome: item.status && !["completed", "failed"].includes(item.status) ? item.status :
+              testCount: item.testCount ?? reportedTestCount(item.aggregatedOutput),
+              outcome: item.status === "failed" && (item.exitCode ?? item.exit_code) === 0 ? "failed" : item.status && !["completed", "failed"].includes(item.status) ? item.status :
                 (item.exitCode ?? item.exit_code) != null ? `exit=${item.exitCode ?? item.exit_code}` : "unknown",
             },
           } : {}),

@@ -3,7 +3,7 @@ name: subagent-hub
 description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.11.0
+# Subagent Hub 4.11.1
 
 Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
 
@@ -17,6 +17,7 @@ Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, S
 
 - Dispatch background writers and independent scouts with waitMs:0. Continue independent frontend, tests or documentation without polling. Do not put a wait or waitCommand in the same turn as edits. At a real milestone collect once with waitMs:0. Only when the next step depends on the result and nothing independent remains use subagent_wait({jobId,blocked:true,waitMs:60000}) or the returned waitCommand.
 - Identify ignored test dependencies before writing. Declare requiredInputs on detached writers. The host alone grants worktreeInputs. On environment failure preserve retained edits and use continueJobId with verifyOnly:true for unchanged strict targeted tests. For delivery gaps or a code fix use ordinary continuation. Never force-clean as a recovery shortcut. Require canApply:true from check before apply, even if clean is true. See [execution policy](references/execution.md).
+- For strict targeted work include a standalone test. Require fresh success for every listed command after edits. Check latestWriterId, blockers and target behavior. Retain interrupted work for inspection.
 - Translate required files, features and new tests into deliverables on each writer, e.g. [{path:"src/db/tests.rs",added:"platform_migration"}]. Use repo-relative paths and unique new test names or implementation symbols. Pair with strictVerification:true for executable tests. Check the actual diff and assertions. For [Incomplete delivery] inspect missing evidence, continue with the unchanged checklist where eligible, and rerun verification before integration.
 
 ## Time and recovery

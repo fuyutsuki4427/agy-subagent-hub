@@ -763,7 +763,55 @@ export function isTestLikeCommand(cmd) {
  * Uncapped live verification tracker updated on every completed `commandExecution` event
  * (prevents early Red test runs from being evicted by the 200-event `job.trace` ring buffer).
  */
-export function createVerificationTracker({ preset = "default" } = {}) {
+function commandIdentity(command, cwd) {
+  const { cmd, subCwd } = unwrapShellCommand(command);
+  const directory = path.resolve(cwd || ".", subCwd);
+  const normalizedDir = process.platform === "win32" ? directory.toLowerCase() : directory;
+  // Preserve case and whitespace in quoted arguments and test filters.
+  const invocation = cmd.replace(/^("[^"]+"|'[^']+'|\S+)/, bin =>
+    process.platform === "win32" ? bin.toLowerCase().replace(/\.(exe|cmd|bat)(?=["']?$)/, "") : bin);
+  return createHash("sha256").update(normalizedDir + "\0" + invocation).digest("hex");
+}
+
+export function requiredCommandKinds(commands) {
+  const kinds = commands.map((command, index) => {
+    const test = classifyTestCommand(command);
+    const { cmd } = unwrapShellCommand(command);
+    if (test.isTest && !test.ambiguousChained) return "test";
+    if (!hasUnquotedShellChaining(cmd) &&
+        /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)? (?:run )?(?:build|lint|check|typecheck)|cargo (?:check|build|clippy)|go (?:build|vet)|(?:npx )?tsc|dotnet build)(?:\s|$)/i.test(cmd)) return "check";
+    throw Error("Unsupported strict verificationCommands item #" + (index + 1) + ". Use standalone test or build/check commands.");
+  });
+  if (!kinds.includes("test")) throw Error("Strict targeted verification requires at least one recognized test command.");
+  return kinds;
+}
+
+export function verificationPassed(record) {
+  const signal = record.verificationSignal;
+  if (signal?.lastTestPassed !== true || signal.warning) return false;
+  if (record.verificationMode !== "targeted") return true;
+  const items = signal.required;
+  return Array.isArray(items) && items.some(item => item.kind === "test") && items.every(item =>
+    item.state === "passed" && item.edit === signal.edit && item.attempt === signal.attempt);
+}
+
+export function createVerificationTracker({ preset = "default", commands, cwd: root = "" } = {}) {
+  const kinds = commands ? requiredCommandKinds(commands) : [];
+  const required = (commands ?? []).map((command, index) => ({
+    id: index + 1, key: commandIdentity(command, root), kind: kinds[index], state: "missing",
+  }));
+  const seen = new Set();
+  let attempt = 0;
+  let edit = 0;
+  function invalidate() {
+    lastTestPassed = null;
+    for (const item of required) if (item.state !== "missing") item.state = "stale";
+  }
+  function startAttempt() {
+    seen.clear();
+    attempt++;
+    invalidate();
+  }
   let commandsRun = 0;
   let testCommandsRun = 0;
   let passedTestCommands = 0;
@@ -773,25 +821,31 @@ export function createVerificationTracker({ preset = "default" } = {}) {
   let lastTestPassed = null;
   const failedByKey = new Set();
 
-  const recordCommandCompletion = ({ command = "", outcome = "", cwd = "" } = {}) => {
+  const recordCommandCompletion = ({ command = "", outcome = "", cwd = root, itemId, testCount = null, traceOnly = false } = {}) => {
+    if (itemId && seen.has(itemId)) return;
+    if (itemId) seen.add(itemId);
     commandsRun += 1;
     const classified = classifyTestCommand(command);
-    if (!classified.isTest) return;
-    if (classified.ambiguousChained) {
-      ambiguousTestCommands += 1;
-      lastTestPassed = null;
-      return;
-    }
-
     const exitMatch = /^exit=(-?\d+)$/.exec(String(outcome).trim());
-    if (!exitMatch || [124, 126, 127, 130, 137, 143].includes(Number(exitMatch[1]))) {
+    const uncertain = classified.ambiguousChained || !exitMatch || [124, 126, 127, 130, 137, 143].includes(Number(exitMatch?.[1]));
+    const zero = classified.isTest && testCount === 0;
+    const key = commandIdentity(command, cwd);
+    if (!traceOnly) {
+      for (const item of required) {
+        if (item.key !== key) continue;
+        const state = uncertain ? "unknown" : zero ? "no_tests" : outcome === "exit=0" ? "passed" : "failed";
+        Object.assign(item, { state, edit, attempt, testCount });
+      }
+    }
+    if (!classified.isTest) return;
+    if (uncertain || zero) {
       ambiguousTestCommands += 1;
       lastTestPassed = null;
       return;
     }
     testCommandsRun += 1;
     const passed = Number(exitMatch[1]) === 0;
-    const pairKey = `${String(cwd || "").toLowerCase()}\0${classified.key}`;
+    const pairKey = key;
 
     if (passed) {
       passedTestCommands += 1;
@@ -809,7 +863,7 @@ export function createVerificationTracker({ preset = "default" } = {}) {
   const recordTraceText = (traceText, cwd = "") => {
     const m = /^completed:\s+\[([^\]]+)\](?:\s+\$\s+([\s\S]*))?$/.exec(String(traceText ?? ""));
     if (!m) return;
-    recordCommandCompletion({ outcome: m[1].trim(), command: (m[2] ?? "").trim(), cwd });
+    recordCommandCompletion({ outcome: m[1].trim(), command: (m[2] ?? "").trim(), cwd, traceOnly: true });
   };
 
   const snapshot = () => {
@@ -826,7 +880,12 @@ export function createVerificationTracker({ preset = "default" } = {}) {
         warning = "tdd-hardening ran tests but did not observe a same-command Fail -> Pass (Red -> Green) transition";
       }
     }
+    const incomplete = required.filter(item => item.state !== "passed");
+    if (incomplete.length) {
+      warning = "Required verification: " + incomplete.map(item => "#" + item.id + " " + item.state).join(", ");
+    }
     return {
+      ...(required.length ? { edit, attempt, required: required.map(item => ({ ...item })) } : {}),
       commandsRun,
       testCommandsRun,
       passedTestCommands,
@@ -839,9 +898,10 @@ export function createVerificationTracker({ preset = "default" } = {}) {
   };
 
   const recordEdit = () => {
-    lastTestPassed = null;
+    edit++;
+    invalidate();
   };
-  return { recordCommandCompletion, recordTraceText, recordEdit, snapshot };
+  return { recordCommandCompletion, recordTraceText, recordEdit, startAttempt, snapshot };
 }
 
 /**

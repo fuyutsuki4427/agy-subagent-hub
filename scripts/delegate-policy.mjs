@@ -1,3 +1,4 @@
+import { requiredCommandKinds } from "./workflow-guards.mjs";
 import { validateInputs } from "./worktree-environment.mjs";
 import fs from "node:fs";
 import os from "node:os";
@@ -43,6 +44,7 @@ export function validateDelegateOptions(args, delegate = true) {
     if (!commands?.length || commands.length > 8 || commands.some(c => !c.trim() || c.length > 1024 || /[\r\n\0]/.test(c))) {
       throw Error("targeted requires 1-8 single-line verificationCommands (max 1024 characters each)");
     }
+    if (args.strictVerification) requiredCommandKinds(commands);
   } else if (commands !== undefined) throw Error("verificationCommands requires targeted mode");
   if (mode !== "auto" && args.preset?.trim().toLowerCase() === "tdd-hardening") throw Error("tdd-hardening requires auto verification");
   if (["static", "deferred"].includes(mode) && args.strictVerification) {

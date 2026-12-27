@@ -111,6 +111,7 @@ import {
   composeGuardedPrompt,
   isCargoBuild,
   classifyTestCommand,
+  verificationPassed,
   createVerificationTracker,
   estimateMagpieCostUsd,
   evaluatePathScope,
@@ -2048,14 +2049,12 @@ function createServer() {
           if (test.isTest && !test.ambiguousChained) {
             job.environmentFailure = evt.commandResult.outcome !== "exit=0" &&
               /ENOENT|(?:ERR_)?MODULE_NOT_FOUND|cannot find (?:module|package)|ModuleNotFoundError|FileNotFoundError|No module named|command not found|not recognized as (?:a|the) name/i.test(evt.diagnostic?.summary ?? "");
-            if (job.requiredTests && evt.commandResult.outcome === "exit=0" &&
-                normalizeCwdKey(evt.itemCwd || job.cwd) === normalizeCwdKey(job.cwd)) job.requiredTests.delete(test.testCommand);
           }
           if (isCargoBuild(evt.commandResult.command)) {
             if (evt.commandResult.outcome === "exit=0") job.cargoSucceeded = true;
             else if (/^exit=[1-9]\d*$/.test(evt.commandResult.outcome)) job.cargoFailed = true;
           }
-          job.verificationTracker.recordCommandCompletion({ ...evt.commandResult, cwd: evt.itemCwd || job.cwd || "" });
+          job.verificationTracker.recordCommandCompletion({ ...evt.commandResult, itemId: evt.itemId, cwd: evt.itemCwd || job.cwd || "" });
         } else {
           job.verificationTracker.recordTraceText(traceText, evt.itemCwd || job.cwd || "");
         }
@@ -2468,8 +2467,7 @@ function createServer() {
 
     if (args.requiredInputs && !args.continueJobId && (!useWorktree || args.worktreePolicy === "preferred"))
       throw Error("requiredInputs requires worktree:true or required isolation");
-    if (args.verifyOnly && (!args.continueJobId || !args.strictVerification || args.verificationMode !== "targeted" ||
-        args.verificationCommands.some(cmd => !classifyTestCommand(cmd).isTest || classifyTestCommand(cmd).ambiguousChained))) {
+    if (args.verifyOnly && (!args.continueJobId || !args.strictVerification || args.verificationMode !== "targeted")) {
       throw Error("verifyOnly requires continueJobId and strict targeted test commands");
     }
     const lookup = { sessionKey, threadId: explicitThreadId, cwd: requestedCwd, conversationId };
@@ -3021,10 +3019,7 @@ function createServer() {
         prompt: args.prompt,
       });
       created.strictVerification = args.strictVerification === true;
-      if (args.verifyOnly) {
-        created.verifyOnly = true;
-        created.requiredTests = new Set(args.verificationCommands.map(cmd => classifyTestCommand(cmd).testCommand));
-      }
+      created.verifyOnly = args.verifyOnly === true;
       if (args.deliverables) created.delivery = { required: args.deliverables, ok: false };
       if (source) created.continuedFrom = source.jobId;
       created.verificationMode = args.verificationMode ?? "auto";
@@ -3046,9 +3041,6 @@ function createServer() {
     job.preset = preset;
     job.contractLabels = contractEntries.map((c) => `${c.label}@${c.sha256}`);
     job.upstreamLabels = upstreamArtifacts.map((a) => `${a.jobId}@${a.sha256 || "meta"}`);
-    if (sandbox === "workspace-write" || preset === "tdd-hardening") {
-      job.verificationTracker = createVerificationTracker({ preset });
-    }
     if (lockedWriteRepoKey && activeWriteRepos.has(lockedWriteRepoKey)) {
       activeWriteRepos.get(lockedWriteRepoKey).jobId = job.id;
     }
@@ -3204,6 +3196,11 @@ function createServer() {
               cwdRelPrefix: cwdRelPrefix && !isOutsideRelativePath(cwdRelPrefix) ? cwdRelPrefix : "",
             })
           : initialScopePolicy;
+        if (sandbox === "workspace-write") {
+          job.verificationTracker = createVerificationTracker({
+            preset, cwd: runCwd, commands: job.strictVerification ? args.verificationCommands : undefined,
+          });
+        }
         job.scopePolicy = effectiveScopePolicy;
         job.scopeRepoRoot = scopeRepoRoot;
         job.repoRoot = scopeRepoRoot;
@@ -3290,6 +3287,7 @@ function createServer() {
           const reservation = relay ? reserveRelay(policy, dataDir, activeRouting.model, spent) : null;
           const sample = { start: Date.now(), model: activeRouting.model, route: activeRouting.channel, status: "running" };
           job.attempts.push(sample);
+          job.verificationTracker?.startAttempt();
           persistJobState(job);
           let stopReminders;
           try {
@@ -3642,11 +3640,12 @@ function createServer() {
 
         const verificationSignal = job.verificationTracker ? job.verificationTracker.snapshot() : null;
         job.verificationSignal = verificationSignal;
+        const verified = verificationPassed(job);
         if (job.worktreePath && sandbox === "workspace-write") {
           const checkpoint = await worktreeCheckpoint(job.worktreePath);
           job.outputSnapshot = checkpoint.fingerprint;
           if (args.verifyOnly && (job.hasFileChanges || checkpoint.fingerprint !== source.outputSnapshot || checkpoint.hasIgnored ||
-              checkpoint.overlap.length || job.requiredTests.size)) {
+              checkpoint.overlap.length || !verified)) {
             job.failureKind = job.hasFileChanges || checkpoint.fingerprint !== source.outputSnapshot || checkpoint.hasIgnored
               ? "snapshot_changed" : job.environmentFailure ? "environment" : verificationSignal?.lastTestPassed === false ? "test_failed" : "verification";
             res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []),
@@ -3654,7 +3653,7 @@ function createServer() {
           }
           if (job.failureKind !== "snapshot_changed" && !persist && !job.snapshotSources?.length && (!job.scopeViolations.length || job.scopeRecovery) && !scopeNote &&
               !checkpoint.hasIgnored && !checkpoint.overlap.length && (job.scopeRecovery || checkpoint.dirty || checkpoint.headCommit !== job.worktreeBase) &&
-              (createdFreshWorktree || source) && (!res.ok || (job.strictVerification && !verificationSignal?.lastTestPassed))) {
+              (createdFreshWorktree || source) && (!res.ok || (job.strictVerification && !verified))) {
             const extra = job.scopeRecovery?.extra ?? [];
             job.continuationPolicy = continuationPolicy(extra.length ? { ...args, allowedPaths: [...args.allowedPaths, ...extra] } : args);
             job.continuationScope = {
@@ -3663,7 +3662,7 @@ function createServer() {
             };
           }
         }
-        if (job.strictVerification && (!verificationSignal?.lastTestPassed || verificationSignal.warning ||
+        if (job.strictVerification && (!verified ||
             job.scopeViolations.length || scopeNote)) {
           res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []), job.scopeViolations.length || scopeNote ? "Strict verification failed: unresolved scope violation or unavailable scope evidence." : "Strict verification failed: missing successful test evidence."] };
         }
@@ -3672,7 +3671,7 @@ function createServer() {
             job.delivery?.missing?.length ? "delivery" :
             job.environmentFailure ? "environment" :
             verificationSignal?.lastTestPassed === false ? "test_failed" :
-            job.delivery?.omission ? "delivery" : job.strictVerification && !verificationSignal?.lastTestPassed ? "verification" : "execution";
+            job.delivery?.omission ? "delivery" : job.strictVerification && !verified ? "verification" : "execution";
           appendTrace(job, "failure", job.failureKind);
         }
         const estimatedCostUsd =
@@ -4911,7 +4910,7 @@ function createServer() {
       }
       const enforce = writers.some(record => record.strictVerification);
       if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
-          latest.verificationSignal?.lastTestPassed !== true || latest.verificationSignal.warning))
+          !verificationPassed(latest)))
         block("verification", "Strict verification requires a successful verified writer on the current worktree.");
       blockers.push(...writerBlockers(writers, current, jobId, mode));
       let expectedSnapshot = enforce || deliveryGate ? latest?.outputSnapshot : null;

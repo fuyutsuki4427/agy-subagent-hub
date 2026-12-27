@@ -4,7 +4,16 @@ import path from "node:path";
 import { createStateStore } from "./state-store.mjs";
 import { normalizeCwdKey } from "./local-path-guard.mjs";
 import { orderWriters, writerBlockers } from "./integration-policy.mjs";
+import { createVerificationTracker, verificationPassed, requiredCommandKinds } from "./workflow-guards.mjs";
+import { reportedTestCount } from "./verification-report.mjs";
 import { HUB_VERSION } from "./version.mjs";
+
+const targeted = {
+  sandbox: "workspace-write", worktree: true, onViolation: "fail", allowedPaths: ["app.txt"],
+  strictVerification: true, verificationMode: "targeted",
+  verificationCommands: ["node --test critical.test.cjs", "node --test smoke.test.cjs"],
+  deliverables: [{ path: "app.txt", added: "v2" }],
+};
 
 // Shared by the upgrade tests. Each case has a private data directory and Git repository.
 export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, integrationRoot }) {
@@ -128,5 +137,71 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
       assert.equal(run("ls-files", "--stage"), index);
       assert.equal(run("status", "--porcelain"), "");
     } finally { await peer.close(); }
+  });
+
+  await test("Targeted verification binds every required test to cwd, attempt, edit and exact arguments", () => {
+    const commands = ["node --test A.cjs", "npm run build", "npm test"];
+    const tracker = createVerificationTracker({ commands, cwd: integrationRoot });
+    tracker.startAttempt();
+    const run = (index, extras) => tracker.recordCommandCompletion({ command: commands[index], outcome: "exit=0", ...extras });
+    const valid = () => verificationPassed({ verificationMode: "targeted", verificationSignal: tracker.snapshot() });
+    assert.throws(() => requiredCommandKinds(["npm test && exit 0"]), /standalone/);
+    assert.throws(() => requiredCommandKinds(["npm run build"]), /recognized test/);
+    run(0, { command: "node --test a.cjs" });
+    run(0, { cwd: path.dirname(integrationRoot) });
+    run(1);
+    run(2);
+    assert.ok(!valid());
+    run(0, { itemId: "x" });
+    run(0, { itemId: "x" });
+    assert.equal(tracker.snapshot().commandsRun, 5);
+    assert.ok(valid());
+    run(0, { outcome: "exit=1" });
+    run(2);
+    assert.ok(!valid());
+    run(0);
+    assert.ok(valid());
+    for (const outcome of ["exit=130", "cancelled", "unknown"]) {
+      run(0, { outcome });
+      run(2);
+      assert.ok(!valid());
+    }
+    run(0, { testCount: reportedTestCount("ℹ tests 0\n") });
+    run(2);
+    assert.ok(!valid());
+    run(0);
+    tracker.recordEdit();
+    run(2);
+    assert.ok(!valid());
+    run(0);
+    run(1);
+    assert.ok(valid());
+    tracker.startAttempt();
+    assert.ok(!valid());
+    assert.equal(verificationPassed({ verificationMode: "targeted", verificationSignal: { lastTestPassed: true } }), false);
+  });
+
+  await test("Real Node tests on strict writers reject MIXED, MISSING, RED and LATE before integration", async () => {
+    const { cwd, start, store } = await fixture("strict-gates");
+    const client = await start();
+    const peer = await start();
+    try {
+      for (const scenario of ["MIXED", "MISSING", "RED", "LATE", "GOOD"]) {
+        const task = { ...targeted, prompt: "[CHECK-" + scenario + "]", cwd, waitMs: 20000 };
+        const result = await client.callTool("subagent_delegate", task);
+        const jobId = result.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+        const j = store.getJob(jobId);
+        assert.equal(j.ok, scenario === "GOOD", result.content[0].text);
+        if (!j.ok) assert.ok(j.continuationPolicy);
+        assert.equal(j.verificationSignal.required.length, 2);
+        const check = await peer.callTool("subagent_worktree_integrate", { jobId });
+        assert.equal(check.structuredContent.canApply, j.ok);
+        if (!j.ok) {
+          const apply = await peer.callTool("subagent_worktree_integrate", { jobId, mode: "apply" });
+          assert.equal(apply.isError, true);
+          assert.equal(fs.readFileSync(path.join(cwd, "app.txt"), "utf8"), "v1\n");
+        }
+      }
+    } finally { await Promise.all([client.close(), peer.close()]); }
   });
 }

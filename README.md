@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.11.0)
+# AGY Subagent Hub (`subagent-hub` v4.11.1)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,12 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.11.1 中断保护与指定测试验收
+
+普通合入只接受该工作树可唯一确定、已成功完成的最新写任务。检查、直接应用与 cherry-pick 在锁内核对同一条件。结果中 `latestWriterId` 标明当前写任务，`verificationScope` 表示源版本或手动验收。失败时保留工作树。旧句柄和不明确的历史请先核对最近记录。
+
+严格 targeted 任务至少需要一条可识别的独立测试。每条指定命令必须在本次尝试、最近一次编辑之后、正确目录内有成功证据。构建和检查单独计项，错误、缺失、已知零用例与过期证据均阻止合入。测试通过仍须核对主仓组合后的业务结果。
 
 ## 4.11.0 工作树依赖、复验与合入检查
 

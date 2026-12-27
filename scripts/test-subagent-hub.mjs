@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -384,6 +384,30 @@ if (process.argv.includes("--mock-app-server")) {
         t.cumCached += 800;
         t.cumOut += 100;
         const ctxUsed = highContext ? 85000 : 12000;
+        const check = textInput.match(/\[CHECK-(MIXED|RED|GOOD|MISSING|LATE|RECHECK)\]/)?.[1];
+        if (check) {
+          let itemNumber = 0;
+          const emit = item => send({ jsonrpc: "2.0", method: "item/completed", params: {
+            threadId: params.threadId, turnId,
+            item: { id: "check_" + ++itemNumber, status: "completed", ...item },
+          }});
+          const edit = value => {
+            fs.writeFileSync(path.join(t.cwd, "app.txt"), value + "\n");
+            emit({ type: "fileChange", changes: [{ path: "app.txt", kind: { type: "update" } }] });
+          };
+          const run = file => {
+            const env = { ...process.env };
+            delete env.NODE_TEST_CONTEXT;
+            const { status, stdout } = spawnSync(process.execPath, ["--test", file], {
+              cwd: t.cwd, windowsHide: true, env, encoding: "utf8",
+            });
+            emit({ type: "commandExecution", command: "node --test " + file, cwd: t.cwd, exitCode: status, aggregatedOutput: stdout });
+          };
+          if (check !== "RECHECK") edit(["MIXED", "MISSING", "RED"].includes(check) ? "v2-wrong" : "v2");
+          if (check !== "MISSING") run("critical.test.cjs");
+          if (check !== "RED") run("smoke.test.cjs");
+          if (check === "LATE") edit("v2-late");
+        }
         if (textInput.includes("[EDIT_FILE]") && t.cwd) {
           fs.writeFileSync(path.join(t.cwd, "app.txt"), "edited-by-mock-codex\n", "utf8");
           send({
