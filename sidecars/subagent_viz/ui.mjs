@@ -2112,12 +2112,14 @@ export function buildUiHtml() {
             showToast('Worktree 含未提交或未合入改动：再次点击“确认强删?”将强制删除');
             return;
           }
-          showToast('操作失败: ' + (data.error || ('HTTP ' + res.status)));
+          showToast((data.applied ? '已合入，目标待复核 ' : '操作失败: ') + (data.error || ('HTTP ' + res.status)));
         } else {
           let msg = data.message || '';
           if (!msg) {
             if (payload.action === 'integrate_worktree') {
-              if (payload.mode === 'check') {
+              if (payload.mode === 'verify') {
+                msg = data.status === 'running' ? '组合验证已启动，完成后请重新检查合入资格' : '组合验证结束，请复查结果';
+              } else if (payload.mode === 'check') {
                 msg = data.canApply !== true ? '尚未确认合入资格，请检查交付和测试证据' : data.noop
                   ? 'Worktree 无新增改动'
                   : ('检查通过，可合入 ' + (data.changedFiles?.length || 0) + ' 个文件' + (data.threeWayRequired ? '（3-way）' : ''));
@@ -2747,6 +2749,7 @@ export function buildUiHtml() {
           : '') +
         (wtTargetId
           ? '<button type="button" class="mini-btn" data-integrate-wt-check="' + esc(wtTargetId) + '" ' + (wtCheckBusy ? 'disabled' : '') + ' title="使用临时索引无损检测补丁能否应用到主仓">' + (wtCheckBusy ? '检测中...' : '检查合入') + '</button>' +
+            '<button type="button" class="mini-btn" data-integrate-wt-verify="' + esc(wtTargetId) + '" title="在隔离副本中运行宿主批准的测试">组合验证</button>' +
             '<button type="button" class="mini-btn' + (wtApplyConfirm ? ' active' : '') + '" data-integrate-wt-apply="' + esc(wtTargetId) + '" ' + (wtApplyBusy ? 'disabled' : '') + ' title="将隔离 Worktree 改动安全合入主仓工作区">' + (wtApplyBusy ? '合入中...' : (wtApplyConfirm ? '确认合入主仓?' : '合入主仓')) + '</button>' +
             '<button type="button" class="danger-btn" data-clean-wt-job="' + esc(wtTargetId) + '" ' + (wtBusy ? 'disabled' : '') + '>' + (wtBusy ? '清理中...' : (wtCleanConfirm ? '确认强删?' : '清理 Worktree')) + '</button>'
           : '');
@@ -3367,6 +3370,13 @@ export function buildUiHtml() {
           const jobId = btn.dataset.integrateWtCheck;
           if (!jobId) return;
           runControlAction('wt-check:' + jobId, { action: 'integrate_worktree', jobId, mode: 'check' });
+        });
+      });
+
+      mainEl.querySelectorAll('[data-integrate-wt-verify]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const jobId = btn.dataset.integrateWtVerify;
+          runControlAction('wt-verify:' + jobId, { action: 'integrate_worktree', jobId, mode: 'verify' });
         });
       });
 

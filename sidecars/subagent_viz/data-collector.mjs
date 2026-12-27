@@ -2706,7 +2706,7 @@ export function createCodexVizCollector(env = process.env) {
     }
 
     if (action === 'integrate_worktree') {
-      const targetMode = ['check', 'apply', 'cherry-pick'].includes(mode) ? mode : 'check';
+      const targetMode = ['check', 'verify', 'apply', 'cherry-pick'].includes(mode) ? mode : 'check';
       const { reqId, reqPath } = stateStore.enqueueControlRequest({
         action,
         payload: { jobId, sessionKey, mode: targetMode, cleanupAfter: Boolean(cleanupAfter) },

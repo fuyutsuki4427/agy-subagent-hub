@@ -37,7 +37,7 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
     ]) {
       fs.writeFileSync(path.join(cwd, file + ".test.cjs"),
         'const assert = require("node:assert/strict");\n' +
-        'const read = p => require("node:fs").readFileSync(p, "utf8").trim();\n' + assertion + ";\n");
+        'const read = p => require("node:fs").readFileSync(p, "utf8").trim();\n' + 'require("node:test")("contract", () => { ' + assertion + "; });\n");
     }
     run("add", ".");
     run("commit", "-qm", "base");
@@ -286,5 +286,183 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
     assert.equal(record.attempts[0].usage.inputTokens, 110);
     assert.equal(record.attempts[0].usage.cachedInputTokens, null);
     assert.equal(store.getCrossProcessSubscriptionReservation().activeJobs, 0);
+  });
+
+  await test("Inherit exact writer policy after dependency repair and retest six files in two trees", async () => {
+    const { cwd, run, store, start } = await fixture("retry-inputs");
+    const required = ["node_modules/lib/index.js", "private/dict.json"];
+    for (const name of required) fs.mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true });
+    fs.writeFileSync(path.join(cwd, required[0]), "module.exports = 42");
+    fs.writeFileSync(path.join(cwd, required[1]), "42");
+    fs.appendFileSync(path.join(cwd, "critical.test.cjs"), 'assert.equal(require("lib"), require("./private/dict.json"));\n');
+    run("commit", "-qam", "dependency");
+    const client = await start();
+    const fixed = await start({ SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, worktreeInputs: required }] }) });
+    try {
+      for (const part of ["front", "back"]) {
+        const files = ["app.txt", part + ".txt", part + ".test.txt"];
+        const result = await client.callTool("subagent_delegate", {
+          ...targeted, cwd, allowedPaths: files, contractFiles: ["spec.txt"], prompt: "[CHECK-GOOD] [FILES-" + part + "]",
+        });
+        const id = result.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+        const old = store.getJob(id);
+        assert.ok(!old.ok && old.continuationPolicy, result.content[0].text);
+        const resume = { continueJobId: id, inheritPolicy: true, verifyOnly: true, prompt: "[CHECK-RECHECK]" };
+        const changed = await fixed.callTool("subagent_delegate", { ...resume, verificationCommands: ["node --test smoke.test.cjs"] });
+        assert.match(changed.content[0].text, /verificationCommands/);
+        fs.writeFileSync(path.join(cwd, "spec.txt"), "different\n");
+        const conflict = await fixed.callTool("subagent_delegate", resume);
+        assert.match(conflict.content[0].text, /contract/i);
+        fs.writeFileSync(path.join(cwd, "spec.txt"), "v2\n");
+        const read = () => files.map(name => fs.readFileSync(path.join(old.worktreePath, name), "utf8"));
+        const bytes = read();
+        const retest = await fixed.callTool("subagent_delegate", resume);
+        assert.equal(retest.isError, false, retest.content[0].text);
+        const updated = store.getJob(retest.content[0].text.match(/Job: ([\da-f-]+)/)[1]);
+        assert.equal(updated.worktreePath, old.worktreePath);
+        assert.equal(updated.environment.changed, true);
+        assert.deepEqual(read(), bytes);
+        assert.ok(updated.verificationSignal.required.every(r => r.state === "passed"));
+      }
+    } finally { await Promise.all([client.close(), fixed.close()]); }
+  });
+
+  await test("Candidate matrix applies only GOOD and BENIGN and detects target DRIFT using real Node tests", async () => {
+    for (const variant of ["GOOD", "RED", "MIXED", "MISSING", "LATE", "DRIFT", "CONFLICT", "BENIGN"]) {
+      const { cwd, run, start, store } = await fixture("candidate-" + variant);
+      const project = { cwd, candidateVerification: { tests: ["critical.test.cjs", "smoke.test.cjs"], smoke: ["critical.test.cjs"], always: true } };
+      const client = await start({ SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [project] }) });
+      try {
+        const original = await client.callTool("subagent_delegate", { ...targeted, cwd,
+          prompt: "[CHECK-" + (["DRIFT", "CONFLICT", "BENIGN"].includes(variant) ? "GOOD" : variant) + "]" });
+        const jobId = original.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+        const integrate = (mode, extra) => client.callTool("subagent_worktree_integrate", { jobId, mode, ...extra });
+        if (variant === "DRIFT") fs.writeFileSync(path.join(cwd, "spec.txt"), "v3\n");
+        if (variant === "CONFLICT") fs.writeFileSync(path.join(cwd, "app.txt"), "other edits\n");
+        if (variant === "BENIGN") {
+          fs.writeFileSync(path.join(cwd, "spec.txt"), " v2 \n");
+          run("add", "spec.txt");
+          fs.writeFileSync(path.join(cwd, "untracked.txt"), "keep");
+        }
+        const before = run("status", "--porcelain");
+        const index = run("ls-files", "--stage");
+        const content = fs.readFileSync(path.join(cwd, "app.txt"), "utf8");
+        for (let i = 0; i < 2; i++) {
+          const check = await integrate("check");
+          assert.equal(check.structuredContent?.canApply, false, variant + check.content[0].text);
+        }
+        assert.equal(store.getJob(jobId).candidate, null);
+        const verified = await integrate("verify", { waitMs: 30000 });
+        const allowed = ["GOOD", "BENIGN"].includes(variant);
+        assert.equal(!verified.isError, allowed, variant + verified.content[0].text);
+        if (variant === "DRIFT") assert.match(verified.content[0].text, /candidate_failed/);
+        const final = await integrate("check");
+        assert.equal(final.structuredContent.canApply, allowed, variant);
+        const result = await integrate("apply");
+        assert.equal(!result.isError, allowed, variant + result.content[0].text);
+        assert.equal(run("ls-files", "--stage"), index);
+        assert.equal(fs.readFileSync(path.join(cwd, "app.txt"), "utf8"), allowed ? "v2\n" : content);
+        if (allowed) {
+          assert.equal(result.structuredContent.targetVerified, true);
+          execFileSync(process.execPath, ["--test", ...project.candidateVerification.tests], { cwd, windowsHide: true });
+        } else assert.equal(run("status", "--porcelain"), before);
+        if (variant === "BENIGN") assert.equal(fs.readFileSync(path.join(cwd, "untracked.txt"), "utf8"), "keep");
+      } finally { await client.close(); }
+    }
+  });
+
+  await test("Diamond candidate catches incompatible consumers, repairs the contract and applies the common root once", async () => {
+    const { cwd, start, run } = await fixture("diamond-candidate");
+    fs.writeFileSync(path.join(cwd, "combined.test.cjs"), [
+      'const read = file => require("node:fs").readFileSync(file,"utf8").trim();',
+      'require("node:test")("contract",()=>require("node:assert").equal(read("diamond-join.txt"),read("spec.txt")));',
+    ].join("\n"));
+    run("add", ".");
+    run("commit", "-qm", "joint test");
+    const tests = ["combined.test.cjs"];
+    const client = await start({ SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, candidateVerification: { tests, smoke: tests } }] }) });
+    try {
+      const tasks = ["root","left","right","join"].map((id, i) => ({
+        id, prompt: "[DIAMOND_" + id.toUpperCase() + "]", sandbox: "workspace-write", worktree: true,
+        ...(i ? { dependsOn: i === 3 ? ["left","right"] : ["root"], dependencyMode: "snapshot" } : {}),
+      }));
+      const batch = await client.callTool("subagent_batch", { cwd, tasks, waitMs: 90000 });
+      assert.equal(batch.isError, false, batch.content[0].text);
+      const jobId = batch.structuredContent.tasks.at(-1).jobId;
+      const integrate = mode => client.callTool("subagent_worktree_integrate", { mode, jobId, waitMs: 30000 });
+      assert.match((await integrate("verify")).content[0].text, /candidate_failed/);
+      assert.equal((await integrate("apply")).isError, true);
+      fs.writeFileSync(path.join(cwd, "spec.txt"), "A|A-B|A-C");
+      const fixed = await integrate("verify");
+      assert.equal(fixed.isError, false, fixed.content[0].text);
+      const again = await integrate("verify");
+      assert.equal(again.structuredContent.candidate.verifiedAt, fixed.structuredContent.candidate.verifiedAt);
+      const applied = await integrate("apply");
+      assert.equal(applied.structuredContent.targetVerified, true);
+      assert.equal(fs.readFileSync(path.join(cwd, "diamond-root.txt"), "utf8"), "A");
+      assert.equal((await integrate("apply")).isError, true);
+    } finally { await client.close(); }
+  });
+
+  await test("Candidate rejects mutation, timeout and expiry, and preserves an applied target when smoke fails", async () => {
+    const { cwd, start, store, run } = await fixture("candidate-failures");
+    const test = "probe.test.cjs";
+    const smoke = "reject.test.cjs";
+    const write = body => fs.writeFileSync(path.join(cwd, test), 'require("node:test")("probe",async()=>{' + body + '});');
+    write('require("node:fs").writeFileSync("app.txt","unexpected");');
+    fs.writeFileSync(path.join(cwd, smoke), 'require("node:test")("smoke",()=>{ throw Error("failed target"); });');
+    run("add", ".");
+    run("commit", "-qm", "test controls");
+    const candidateVerification = { tests: [test], always: true, smoke: [smoke], timeoutMs: 2500 };
+    const client = await start({ SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, candidateVerification }] }) });
+    try {
+      const writer = await client.callTool("subagent_delegate", { cwd, ...targeted, prompt: "[CHECK-GOOD]" });
+      const jobId = writer.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+      const integrate = (mode, extra) => client.callTool("subagent_worktree_integrate", { jobId, mode, waitMs: 30000, ...extra });
+      assert.match((await integrate("verify")).content[0].text, /candidate_failed/);
+      write("await new Promise(r => setTimeout(r, 10000));");
+      const job = JSON.parse((await integrate("verify", { waitMs: 0 })).content[0].text);
+      assert.equal(job.status, "running");
+      assert.ok(!(await client.callTool("subagent_sessions", {})).isError);
+      const timed = await client.callTool("subagent_wait", { jobId: job.jobId, waitMs: 30000 });
+      assert.match(timed.content[0].text, /timeout/);
+      write('require("node:fs").writeFileSync(require("node:os").tmpdir()+"/cache","ok");');
+      const ok = await integrate("verify");
+      assert.equal(ok.isError, false, ok.content[0].text);
+      fs.writeFileSync(path.join(cwd, "contract.json"), "{}");
+      assert.match((await integrate("apply")).content[0].text, /mode=verify/);
+      assert.equal((await integrate("verify")).isError, false);
+      const applied = await integrate("apply", { cleanupAfter: true });
+      assert.equal(applied.structuredContent.applied, true);
+      assert.equal(applied.structuredContent.receiptSaved, true);
+      assert.equal(applied.structuredContent.targetVerified, false);
+      assert.equal(applied.structuredContent.cleanedUp, false);
+      assert.ok(fs.existsSync(store.getJob(jobId).worktreePath));
+      assert.equal(fs.readFileSync(path.join(cwd, "app.txt"), "utf8"), "v2\n");
+      assert.equal((await integrate("apply")).isError, true);
+    } finally { await client.close(); }
+  });
+
+  await test("Commit candidate rehearses a cherry-pick in its own checkout and verifies the actual target", async () => {
+    const { cwd, start, store, run } = await fixture("candidate-commit");
+    const tests = ["critical.test.cjs"];
+    const candidateVerification = { tests, always: true, smoke: tests };
+    const client = await start({ SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, candidateVerification }] }) });
+    try {
+      const response = await client.callTool("subagent_delegate", {
+        cwd, sandbox: "workspace-write", worktree: true, prompt: "[CHECK-GOOD]",
+      });
+      const jobId = response.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+      const tree = store.getJob(jobId).worktreePath;
+      git(["commit", "-qam", "picked"], { cwd: tree });
+      const before = run("rev-parse", "HEAD");
+      const verified = await client.callTool("subagent_worktree_integrate", { jobId, mode: "verify", targetMode: "cherry-pick", waitMs: 30000 });
+      assert.equal(verified.isError, false, verified.content[0].text);
+      assert.equal(before, run("rev-parse", "HEAD"));
+      assert.equal((await client.callTool("subagent_worktree_integrate", { jobId, mode: "apply" })).isError, true);
+      const picked = await client.callTool("subagent_worktree_integrate", { jobId, mode: "cherry-pick" });
+      assert.equal(picked.structuredContent?.targetVerified, true, picked.content[0].text);
+      assert.equal(run("rev-list", "--count", "HEAD").trim(), "2");
+    } finally { await client.close(); }
   });
 }

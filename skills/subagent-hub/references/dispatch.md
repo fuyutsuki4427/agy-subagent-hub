@@ -1,5 +1,7 @@
 # Advanced dispatch
 
+For high-risk work pass highRisk=true. When check returns candidate_required, run subagent_worktree_integrate with the same jobId, mode="verify", waitMs=0. Set targetMode="cherry-pick" for committed revisions. Collect the verification job via wait, recheck canApply, then apply the matching operation. If applied=true inspect targetVerified before cleanup and retain evidence for outstanding acceptance.
+
 ## Parallel investigation
 
 Gemini owns scope, concurrency, reasoning effort and follow-ups. Use a focused question per step and reuse prior evidence. Example for a medium change, with relay excluded:
@@ -123,7 +125,7 @@ For auto/targeted writers the Hub infers Cargo, Go and Python caches from manife
 
 Gemini retains the decision on every proposed integration and review finding. Check the actual patch, scope, compatibility, relevant tests and failure paths. For an audit claim, locate the cited code in the intended revision and check the trigger and impact. A passing report alone cannot prove acceptance. A severity label alone cannot justify a fix. Accept supported changes, adapt partial ones, reject false positives and flag missing evidence. Explain consequential choices and remaining risks to the user.
 
-## Primary MCP Tools (`subagent-hub` v4.12.0)
+## Primary MCP Tools (`subagent-hub` v4.13.0)
 
 - `subagent_scout`: supply absolute `cwd`, `prompt` and optionally `route`, `waitMs`, `taskType` (standard → Terra medium, complex → Terra high). For parallel scans use `preset: "scout"` on each read-only delegate step. Use `subagent_wait` on each unread jobId/resultOffset, then readWith until remainingChars reaches zero.
 - `subagent_direct`: HTTP request to Strata (`prompt`, `systemPrompt`, `files`, `upstreamJobIds`, `cwd`, `model`, `reasoningEffort`, `reasoningBudgetTokens`, `maxTokens`, `temperature`, `responseFormat`, `sessionKey`, `resetSession`, `waitMs`, `timeoutSec`). Pass the local server's model ID if overriding its default. Do not pass `route` or `sandbox`.

@@ -404,6 +404,10 @@ if (process.argv.includes("--mock-app-server")) {
             emit({ type: "commandExecution", command: "node --test " + file, cwd: t.cwd, exitCode: status, aggregatedOutput: stdout });
           };
           if (check !== "RECHECK") edit(["MIXED", "MISSING", "RED"].includes(check) ? "v2-wrong" : "v2");
+          const moduleName = textInput.match(/\[FILES-(front|back)\]/)?.[1];
+          if (moduleName) for (const suffix of [".txt", ".test.txt"]) {
+            fs.writeFileSync(path.join(t.cwd, moduleName + suffix), "component " + moduleName);
+          }
           if (check !== "MISSING") run("critical.test.cjs");
           if (check !== "RED") run("smoke.test.cjs");
           if (check === "LATE") edit("v2-late");

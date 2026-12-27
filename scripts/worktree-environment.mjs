@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runGitBuffer } from "./git-worktree.mjs";
@@ -46,9 +47,45 @@ async function ignored(root, entries) {
 
 const stamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":");
 
+export async function inputFingerprint(root, names, signal) {
+  const hash = createHash("sha256");
+  let count = 0, size = 0;
+  async function visit(rel) {
+    signal?.throwIfAborted();
+    if (++count > MAX_ENTRIES || rel.split("/").length > 64) throw Error("Worktree input tree is too large");
+    const stat = inspect(root, rel);
+    if (!stat) throw Error("Missing authorized project input: " + rel);
+    hash.update(JSON.stringify([rel, stat.isDirectory() ? "directory" : stat.size]));
+    if (stat.isDirectory()) {
+      for (const child of fs.readdirSync(path.join(root, rel)).sort()) {
+        if (!safePart(child)) throw Error("Unsupported worktree input entry under " + rel);
+        await visit(rel + "/" + child);
+      }
+      return;
+    }
+    size += stat.size;
+    if (size > MAX_BYTES) throw Error("Worktree inputs exceed 1 GiB");
+    for await (const buf of fs.createReadStream(path.join(root, rel), { signal })) hash.update(buf);
+  }
+  validateInputs(names);
+  for (const name of [...names].sort()) await visit(name);
+  return hash.digest("hex");
+}
+
+export function selectedInputs(grant, required = []) {
+  const allowed = grant?.worktreeInputs ?? [];
+  if (grant?.worktreeInputMode !== "required") return allowed;
+  const selected = new Set(required);
+  for (const { when, include } of grant.worktreeInputSets ?? []) {
+    if (required.includes(when)) for (const name of include) selected.add(name);
+  }
+  return [...selected].filter(name => allowed.some(base => name === base || name.startsWith(base + "/")));
+}
+
 // Copies exist only for one locked turn. No links into the original, no package manager
 // or repository setup scripts, no overwrite and no recursive deletion of worker files.
-export async function prepareInputs({ origin, target, inputs = [], required = [], signal }) {
+export async function prepareInputs({ origin, target, inputs = [], required = [], mode = "all", sets = [], signal }) {
+  const started = Date.now();
   validateInputs(inputs);
   validateInputs(required);
   const targetRoot = fs.realpathSync.native(target);
@@ -125,6 +162,14 @@ export async function prepareInputs({ origin, target, inputs = [], required = []
   }
 
   signal?.throwIfAborted();
+  if (mode === "required") {
+    const missing = required.filter(name => !inspect(target, name));
+    inputs = selectedInputs({ worktreeInputs: inputs, worktreeInputMode: mode, worktreeInputSets: sets }, required)
+      .filter(name => !inspect(target, name));
+    validateInputs(inputs);
+    const denied = missing.filter(name => !inputs.some(base => name === base || name.startsWith(base + "/")));
+    if (denied.length) throw Error("Missing required worktree inputs (not authorized): " + denied.join(", "));
+  }
   const entries = inputs.map(name => {
     const stat = inspect(origin, name);
     if (!stat) throw Error("Missing authorized project input: " + name);
@@ -141,7 +186,9 @@ export async function prepareInputs({ origin, target, inputs = [], required = []
     const warnings = [];
     if (fs.existsSync(path.join(target, "package.json")) && !fs.existsSync(path.join(target, "node_modules")) &&
         fs.existsSync(path.join(origin, "node_modules"))) warnings.push("node_modules present only in original checkout");
-    return { cleanup, report: { inputs, required, files: files.length, bytes, warnings } };
+    const fingerprint = await inputFingerprint(target, inputs, signal);
+    return { cleanup, report: { mode, inputs, required, files: files.length, bytes, fingerprint,
+      durationMs: Date.now() - started, warnings } };
   } catch (error) {
     await cleanup();
     throw error;

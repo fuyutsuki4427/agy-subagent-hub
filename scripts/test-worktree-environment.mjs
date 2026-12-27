@@ -59,6 +59,25 @@ test("Real detached Node tests fail without inputs, then pass in isolated copies
   assert.equal(fs.readFileSync(path.join(origin, "private/dictionary.json"), "utf8"), "{}");
 });
 
+test("On-demand worktree inputs select two four-byte files from 152 and no implicit extras", async t => {
+  const setup = fixture(t);
+  const { origin, target } = setup;
+  fs.writeFileSync(path.join(origin, "node_modules/three/index.js"), "{}");
+  for (let i = 0; i < 149; i++) fs.writeFileSync(path.join(origin, "node_modules", "extra" + i), "unused");
+  const legacy = await prepareInputs(setup);
+  assert.equal(legacy.report.files, 152);
+  await legacy.cleanup();
+  const required = ["node_modules/three/index.js", "private/dictionary.json", "package.json"];
+  const limited = await prepareInputs({ ...setup, mode: "required", required });
+  assert.equal(limited.report.files, 2);
+  assert.equal(limited.report.bytes, 4);
+  assert.ok(limited.report.fingerprint);
+  await limited.cleanup();
+  assert.equal((await prepareInputs({ ...setup, mode: "required" })).report.files, 0);
+  await assert.rejects(prepareInputs({ origin, target, mode: "required", required }), /not authorized/);
+  assert.equal(fs.existsSync(path.join(target, "node_modules")), false);
+});
+
 test("Never overwrite existing files, copy nonignored inputs, or accept redirected directories", async t => {
   const setup = fixture(t);
   const { origin, target } = setup;

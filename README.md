@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.12.0)
+# AGY Subagent Hub (`subagent-hub` v4.13.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,32 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.13.0 最小依赖、原树续接与组合验证
+
+宿主通过 `SUBAGENT_POLICY_JSON.projects` 按项目选择输入和验证。授权示例
+
+```json
+{
+  "projects": [{
+    "cwd": "E:/example",
+    "worktreeInputs": ["node_modules", "private/dict.json"],
+    "worktreeInputMode": "required",
+    "worktreeInputSets": [{"when":"node_modules/lib/index.js","include":["node_modules/lib/package.json"]}],
+    "candidateVerification": {
+      "tests": ["tests/contract.test.cjs"],
+      "smoke": ["tests/smoke.test.cjs"],
+      "paths": ["src/shared", "migrations"],
+      "timeoutMs": 60000
+    }
+  }]
+}
+```
+
+- 旧项目默认按授权复制。按需模式只准备 `requiredInputs` 及其获权集合。依赖和测试路径相对项目 cwd，共享路径相对仓库。目录只允许显式选择 node_modules。回执记录文件数、字节、用时和输入摘要。
+- `subagent_delegate({continueJobId, inheritPolicy:true, verifyOnly:true, waitMs:0})` 在原树重新跑严格指定的测试。继续补改时传新的 prompt 并去掉 verifyOnly。合同内容或验证顺序改变要按新版本处理。关闭提示留存时请提交原参数。
+- 启用项目验证后，多来源快照、严格任务目标漂移和共享路径变更需要组合验证。设置 `always:true` 强制全量验证。委派时显式 `highRisk:true` 也强制验证，缺项目配置时停在待验。工具 `subagent_worktree_integrate` 的 `check` 只检查，`verify` 返回可通过 wait 领取的任务，默认目标为 apply。验证提交型路径传 `targetMode:"cherry-pick"`。在 check 确认 canApply 后使用匹配的操作。
+- 仅为可信项目指定 Node 测试文件。使用当前 Node 运行，独立临时缓存、最小环境、文件权限、限时与输出上限。先在包含实际索引、未提交和未跟踪内容的受管副本上演练，再核对补丁身份。部分暂存重叠、链接、子模块与无法复现的目录需人工处理。实际目标冒烟由 smoke 指定。若出现 `applied:true` 且 `targetVerified:false`，保留现场并核实目标。
 
 ## 4.12.0 实际模型授权、额度与数据用途
 

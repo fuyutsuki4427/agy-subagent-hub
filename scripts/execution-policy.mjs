@@ -1,3 +1,4 @@
+import { validateCandidateConfig } from "./candidate-verification.mjs";
 import { validateInputs } from "./worktree-environment.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,7 +13,15 @@ export function loadPolicy(env = process.env) {
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw Error("Invalid Hub policy");
   if (policy.projects !== undefined && !Array.isArray(policy.projects)) throw Error("Invalid projects");
   for (const project of policy.projects ?? []) {
+    if (project.candidateVerification) validateCandidateConfig(project.candidateVerification);
     if (project.worktreeInputs !== undefined) validateInputs(project.worktreeInputs);
+    if (!["required", "all", undefined].includes(project.worktreeInputMode)) throw Error("Invalid worktreeInputMode");
+    for (const set of project.worktreeInputSets ?? []) {
+      validateInputs([set.when]);
+      validateInputs(set.include);
+      if (set.include.some(name => !project.worktreeInputs?.some(p => p === name || name.startsWith(p + "/"))))
+        throw Error("Input sets require a matching worktreeInputs grant");
+    }
     if (!path.isAbsolute(project.cwd) || (project.extraWriteRoots !== undefined &&
         (!Array.isArray(project.extraWriteRoots) || !project.extraWriteRoots.every(r => path.isAbsolute(r))))) {
       throw Error("Project grants require absolute paths");

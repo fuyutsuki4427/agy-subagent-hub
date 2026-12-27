@@ -880,7 +880,7 @@ export function decideTaskRoute({
       return {
         channel: "subscription",
         model: effectiveSubscriptionModel,
-      ...selectionNote,
+        ...selectionNote,
         requestedModel: spec.requested,
         requestedRoute,
         preferredOfficialModel: effectiveSubscriptionModel,

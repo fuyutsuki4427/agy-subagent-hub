@@ -683,7 +683,7 @@ export function resolveSubdirInWorktree(requestedCwd, originRepoRoot, worktreePa
  * Create a detached Git worktree pinned to the exact recorded HEAD commit inside
  * `<dataDir>/worktrees/<worktreeId>`, with repository hooks and smudge/process filters disabled.
  */
-export async function createDetachedWorktree({ cwd, dataDir, worktreeId }) {
+export async function createDetachedWorktree({ cwd, dataDir, worktreeId, empty = false }) {
   if (!isSafeArtifactId(worktreeId)) {
     throw new Error(`codex-subagent: invalid worktreeId "${String(worktreeId)}"`);
   }
@@ -714,6 +714,7 @@ export async function createDetachedWorktree({ cwd, dataDir, worktreeId }) {
     "worktree",
     "add",
     "--detach",
+    ...(empty ? ["--no-checkout"] : []),
     targetPath,
     head.commit,
   ]);
@@ -1078,6 +1079,8 @@ async function runIntegration({
   mode = "check",
   checkpoint,
   diffBase = null,
+  rehearsal = null,
+  beforeWrite,
 }) {
   if (!["check", "apply", "cherry-pick", "snapshot"].includes(mode)) {
     throw new Error(`subagent-hub: unsupported worktree integration mode "${String(mode)}" (expected check, apply, or cherry-pick)`);
@@ -1086,7 +1089,9 @@ async function runIntegration({
     throw new Error("subagent-hub: dataDir is required for integrateDetachedWorktree");
   }
   const canonicalWorktree = await assertManagedWorktreeValid({ worktreePath, originRepoRoot, dataDir });
-  const canonicalOrigin = assertUsableCwd(originRepoRoot, "originRepoRoot");
+  const canonicalOrigin = rehearsal
+    ? await assertManagedWorktreeValid({ worktreePath: rehearsal, originRepoRoot, dataDir })
+    : assertUsableCwd(originRepoRoot, "originRepoRoot");
   const inspection = await inspectWorktreeChanges({ worktreePath: canonicalWorktree, worktreeBase });
   if (inspection.inspectionFailed) {
     return {
@@ -1181,9 +1186,10 @@ async function runIntegration({
     if ((await worktreeCheckpoint(canonicalWorktree)).fingerprint !== checkpoint.fingerprint) {
       throw new Error("Worktree changed during cherry-pick preparation");
     }
+    await beforeWrite?.({ head: inspection.headCommit, base: worktreeBase });
     const cpRes = await runGitCapture(
       canonicalOrigin,
-      [...originSafetyFlags, "cherry-pick", `${worktreeBase}..${inspection.headCommit}`, "--"],
+      [...originSafetyFlags, ...(rehearsal ? ["-c", "commit.gpgSign=false"] : []), "cherry-pick", `${worktreeBase}..${inspection.headCommit}`, "--"],
       { timeoutMs: 30_000, optionalLocks: false }
     );
     if (!cpRes.ok) {
@@ -1435,6 +1441,7 @@ async function runIntegration({
   if ((await worktreeCheckpoint(canonicalWorktree)).fingerprint !== checkpoint.fingerprint) {
     throw new Error("Worktree changed after conflict checks; refusing to apply.");
   }
+  await beforeWrite?.({ patch: effectiveApplyBuffer });
   const applyRes = await runGitBuffer(
     canonicalOrigin,
     [...originSafetyFlags, "apply", "--binary", "-"],

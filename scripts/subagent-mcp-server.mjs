@@ -1,5 +1,7 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
 import { prepareInputs } from "./worktree-environment.mjs";
+import { candidatePlan, verifyCandidate, assertCandidateCurrent, confirmTarget } from "./candidate-verification.mjs";
+import { executionContract, inheritExecution, checkExecution, recoveryAction } from "./continuation.mjs";
 import { loadPolicy, projectGrant, combineDataPolicy, enforceDataPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { setTimeout as delayRetry } from "node:timers/promises";
 import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
@@ -264,6 +266,8 @@ const TOOLS = [
         },
         worktreePolicy: { type: "string", enum: ["required", "preferred", "off"], description: "Only preferred permits an explicit direct-write fallback when no Git HEAD exists." },
         ...delegateOptions,
+        highRisk: { type: "boolean", description: "Require host-configured candidate verification before apply." },
+        inheritPolicy: { type: "boolean", description: "Restore the original constraints for continueJobId." },
         verifyOnly: { type: "boolean", description: "Retest unchanged edits via continueJobId. Requires strict targeted test commands." },
         continueJobId: { type: "string", description: "Reuse settings. For [Scope recovery] append only approved listed files to allowedPaths in order." },
         strictVerification: { type: "boolean", description: "Require successful test evidence, including a red-to-green pair for tdd-hardening, before integration." },
@@ -548,6 +552,7 @@ const TOOLS = [
               worktreePolicy: { type: "string", enum: ["required", "preferred", "off"] },
               ...delegateOptions,
               strictVerification: { type: "boolean" },
+              highRisk: { type: "boolean" },
               dependencyMode: { type: "string", enum: ["context", "snapshot", "review"] },
               protectUi: { type: "boolean", default: true },
               allowedPaths: { type: "array", items: { type: "string" }, description: "Existing directories are recursive. Use dir/** for new directories." },
@@ -682,11 +687,13 @@ const TOOLS = [
         },
         mode: {
           type: "string",
-          enum: ["check", "apply", "cherry-pick"],
+          enum: ["check", "verify", "apply", "cherry-pick"],
           default: "check",
           description:
             "'check' returns canApply, blockers and a non-destructive Git conflict & 3-way check; 'apply' applies all tracked, untracked, and committed worktree changes since worktreeBase into originRepoRoot; 'cherry-pick' cherry-picks committed revisions onto originRepoRoot.",
         },
+        targetMode: { type: "string", enum: ["apply", "cherry-pick"] },
+        waitMs: WAIT_MS_PROPERTY,
         cleanupAfter: {
           type: "boolean",
           default: false,
@@ -963,7 +970,7 @@ const TOOLS = [
         sessionKey: { type: "string" },
         threadId: { type: "string" },
         cwd: { type: "string" },
-        mode: { type: "string", enum: ["check", "apply", "cherry-pick"] },
+        mode: { type: "string", enum: ["check", "verify", "apply", "cherry-pick"] },
         cleanupAfter: { type: "boolean", default: false },
         force: { type: "boolean", default: false },
       },
@@ -1790,6 +1797,8 @@ function createServer() {
     queuedAt: job.queuedAt ?? null,
     deadlineAt: job.network?.deadline() ?? job.deadlineAt ?? null,
     network: job.network?.snapshot(),
+    executionContract: job.executionContract,
+    highRisk: job.highRisk,
     continuationPolicy: job.continuationPolicy,
     continuationScope: job.continuationScope,
     scopeRecovery: job.scopeRecovery,
@@ -2490,6 +2499,12 @@ function createServer() {
   };
 
   const handleDelegate = async (args, requestSignal, reportProgress, conversationId, internalOpts = {}) => {
+    if (args.inheritPolicy) {
+      const previous = args.continueJobId && stateStore.getJob(args.continueJobId);
+      if (!previous) throw Error("inheritPolicy requires an existing continueJobId.");
+      assertJobConversationScope(previous, conversationId);
+      args = inheritExecution(previous, args);
+    }
     const action = args.action ?? "run";
     validateAuditRequest(args);
     validateDelegateOptions(args, action === "run");
@@ -2559,7 +2574,8 @@ function createServer() {
       if (!source?.worktreePath || !source.originCwd || !source.originRepoRoot || !source.worktreeBase ||
           !source.outputSnapshot || !["failed", "timed_out"].includes(source.status) ||
           source.kind !== "delegate" || source.sandbox !== "workspace-write" ||
-          source.continuationPolicy !== continuationPolicy(args) ||
+          !source.continuationPolicy ||
+          ((!source.executionContract || source.scopeRecovery) && source.continuationPolicy !== continuationPolicy(args)) ||
           normalizeCwdKey(source.originCwd) !== normalizeCwdKey(requestedCwd)) {
         throw Error("Continuation requires a retained failed worktree with matching original cwd, scope and verification settings");
       }
@@ -2982,6 +2998,8 @@ function createServer() {
       onViolation: args.onViolation,
     });
     const contractEntries = loadContractFiles(args.contractFiles, requestedCwd, { toolName: "subagent_delegate" });
+    const contract = sandbox === "workspace-write" ? executionContract(args, contractEntries) : null;
+    if (source) checkExecution(source, contract);
     const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_delegate");
     dataPolicy = combineDataPolicy(dataPolicy, ...upstreamArtifacts.map(a => a.dataPolicy));
     const images = validateLocalImages(args.images, requestedCwd, { toolName: "subagent_delegate" });
@@ -3088,6 +3106,8 @@ function createServer() {
         upstreamJobIds: upstreamArtifacts.map((a) => a.jobId),
         prompt: args.prompt,
       });
+      created.executionContract = contract;
+      created.highRisk = args.highRisk || source?.highRisk;
       created.strictVerification = args.strictVerification === true;
       created.verifyOnly = args.verifyOnly === true;
       if (args.deliverables) created.delivery = { required: args.deliverables, ok: false };
@@ -3304,7 +3324,8 @@ function createServer() {
           }
         }
         if (job.worktreePath && sandbox === "workspace-write") {
-          const authorized = projectGrant(policy, requestedCwd)?.worktreeInputs ?? [];
+          const grant = projectGrant(policy, requestedCwd);
+          const authorized = grant?.worktreeInputs ?? [];
           try {
             if (authorized.length || args.requiredInputs?.length) {
               const rel = path.relative(job.originRepoRoot, requestedCwd);
@@ -3313,12 +3334,14 @@ function createServer() {
                 throw Error("Input paths require a matching, non-redirected detached working directory");
             }
             inputs = await prepareInputs({ origin: requestedCwd, target: runCwd, inputs: authorized,
-              required: args.requiredInputs, signal: signalUntilDeadline(job.controller.signal, deadlineAt) });
+              mode: grant?.worktreeInputMode, sets: grant?.worktreeInputSets, required: args.requiredInputs, signal: signalUntilDeadline(job.controller.signal, deadlineAt) });
           } catch (error) {
             job.failureKind = error.code === "INPUT_INTEGRITY" ? "input_integrity" : "environment";
             throw Error("[Environment preflight] " + error.message);
           }
           job.environment = inputs.report;
+          if (source) job.environment.changed = source.environment?.fingerprint !== job.environment.fingerprint;
+          persistJobState(job, { required: true });
           if (authorized.length || args.requiredInputs || job.environment.warnings.length) {
             appendTrace(job, "environment", JSON.stringify(job.environment));
             worktreeNote = ["Preflight: " + job.environment.files + " temporary files", ...job.environment.warnings].join(". ");
@@ -3834,6 +3857,11 @@ function createServer() {
 
         if (job.failureKind) formattedResult.content[0].text += "\n[Failure: " + job.failureKind + "]";
         if (job.continuationPolicy && !res.aborted) {
+          const next = recoveryAction(job);
+          const resume = { continueJobId: job.id, inheritPolicy: true, waitMs: 0 };
+          if (next === "verify_only") resume.verifyOnly = true;
+          if (next !== "inspect" && job.executionContract?.fields)
+            formattedResult.content[0].text += "\n[Recovery " + next + "] " + JSON.stringify(resume);
           if (job.failureKind === "environment") formattedResult.content[0].text +=
             "\nFix host worktreeInputs first. Keep this tree. For strict targeted tests use verifyOnly:true with the original commands.";
           formattedResult.content[0].text += "\n[Retained worktree] Inspect before cleanup. To continue, use subagent_delegate with continueJobId=" + job.id +
@@ -4358,6 +4386,7 @@ function createServer() {
         ...(rec.failureKind ? { failureKind: rec.failureKind } : {}),
         ...(rec.environment ? { environment: rec.environment } : {}),
         ...(rec.verifyOnly ? { verifyOnly: true } : {}),
+        ...(rec.candidate ? { candidate: { key: rec.candidate.key, ok: rec.candidate.ok }, targetCheck: rec.targetCheck?.ok } : {}),
         ...(rec.delivery ? { deliveryOk: rec.delivery.ok, missingCount: rec.delivery.missing?.length } : {}),
         estimatedCostUsd: rec.estimatedCostUsd ?? null,
         scopeViolationsCount: rec.scopeViolationsTotal ?? rec.scopeViolations?.length ?? 0,
@@ -4919,12 +4948,12 @@ function createServer() {
     };
   };
 
-  const handleWorktreeIntegrate = async (args, conversationId) => {
+  const handleWorktreeIntegrate = async (args, conversationId, verificationJob = null) => {
     const jobId = typeof args.jobId === "string" && args.jobId.trim() ? args.jobId.trim() : null;
     const sessionKey = args.sessionKey !== undefined && args.sessionKey !== null ? validateSessionKey(args.sessionKey) : null;
     const mode = args.mode ?? "check";
-    if (!["check", "apply", "cherry-pick"].includes(mode)) {
-      throw new Error(`subagent_worktree_integrate: unsupported mode "${String(mode)}" (expected check, apply, or cherry-pick)`);
+    if (!["check", "verify", "apply", "cherry-pick"].includes(mode)) {
+      throw new Error(`subagent_worktree_integrate: unsupported mode "${String(mode)}" (expected check, verify, apply, or cherry-pick)`);
     }
     const cleanupAfter = args.cleanupAfter === true;
     if (!jobId && !sessionKey) {
@@ -4953,6 +4982,14 @@ function createServer() {
       };
     }
 
+    if (mode === "verify" && !verificationJob) {
+      const owner = jobId ? stateStore.getJob(jobId) : worktreeWriters(normalizeCwdKey(initial.worktreePath))[0];
+      const job = createJob({ kind: "verification", cwd: initial.originRepoRoot, sandbox: "read-only",
+        conversationId: owner?.conversationId, dataPolicy: owner?.dataPolicy, route: "local", model: "node:test",
+        upstreamJobIds: owner ? [owner.jobId] : [] });
+      return respondWithJob(job, () => handleWorktreeIntegrate(args, conversationId, job),
+        clampWaitMs(args.waitMs, 0));
+    }
     const targetKey = normalizeCwdKey(initial.worktreePath);
     const originKey = normalizeCwdKey(initial.originRepoRoot);
     const wtLock = acquireWorktreeLock(initial.worktreePath, `integrate:${mode}`);
@@ -5010,7 +5047,8 @@ function createServer() {
       if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
           !verificationPassed(latest)))
         block("verification", "Strict verification requires a successful verified writer on the current worktree.");
-      blockers.push(...writerBlockers(writers, current, jobId, mode));
+      const action = ["check", "verify"].includes(mode) ? args.targetMode ?? "apply" : mode;
+      blockers.push(...writerBlockers(writers, current, jobId, action));
       let expectedSnapshot = enforce || deliveryGate ? latest?.outputSnapshot : null;
       let manualChanges = false;
       if (latest?.ok && !expectedSnapshot && latest.outputSnapshot) {
@@ -5024,17 +5062,63 @@ function createServer() {
           }).length) block("scope", "Manual changes need review: missing or out-of-scope change evidence.");
         }
       }
+      const grant = latest && projectGrant(policy, latest.originCwd || current.originRepoRoot);
+      const configCheck = grant?.candidateVerification;
+      const risks = [];
+      let candidate, plan;
+      if (writers.some(w => w.highRisk)) risks.push("high_risk");
+      if (writers.some(w => w.snapshotSources?.length)) risks.push("composition");
+      if (configCheck?.always) risks.push("project_policy");
+      if (configCheck?.paths?.some(p => latest.changedFiles?.some(f => f === p || f.startsWith(p + "/"))))
+        risks.push("shared_contract");
+      if (enforce && !blockers.length) {
+        const target = await worktreeCheckpoint(current.originRepoRoot);
+        if (target.dirty || target.headCommit !== current.worktreeBase) risks.push("target_drift");
+      }
+      const required = mode === "verify" || latest?.candidate != null || risks.includes("high_risk") ||
+        Boolean(configCheck && risks.length);
+      if (required && !blockers.length) {
+        if (!configCheck) block("candidate_unavailable", "Configure trusted project candidateVerification or perform manual acceptance.");
+        else {
+          try {
+            plan = await candidatePlan(latest, grant, action);
+            if (latest.candidate?.key === plan.key && latest.candidate.ok) candidate = latest.candidate;
+            if (!candidate && mode !== "verify")
+              block("candidate_required", "Run mode=verify for this target, patch and contract.");
+          } catch (error) { block("candidate_unavailable", error.message); }
+        }
+      }
       if (mode !== "check" && blockers.length) throw Error(blockers.map(b => b.reason).join(" "));
+      const beforeWrite = candidate ? data => assertCandidateCurrent(latest, grant, candidate, data) : undefined;
       const res = await integrateDetachedWorktree({
         worktreePath: current.worktreePath,
         originRepoRoot: current.originRepoRoot,
         worktreeBase: current.worktreeBase,
         dataDir: config.dataDir,
-        mode,
+        mode: mode === "verify" ? "check" : mode, beforeWrite,
         expectedSnapshot: mode === "check" ? null : expectedSnapshot,
       });
 
-      if (mode === "check") {
+      if (mode === "verify") {
+        if (!res.ok || !res.sourceStable) throw Error(res.error || "Unstable source");
+        originRepoLock.release();
+        originRepoLock = null;
+        if (!candidate) {
+          verificationJob.phase = "verifying";
+          persistJobState(verificationJob);
+          try {
+            candidate = await verifyCandidate(latest, grant, plan, config.dataDir, verificationJob.controller.signal);
+          } catch (error) {
+            candidate = { key: plan.key, mode: action, ok: false, error: error.message };
+          }
+          const [updated] = stateStore.patchJobsByPredicate(item => item.jobId === latest.jobId, item => { item.candidate = candidate; });
+          if (!updated) throw Error("Could not persist candidate evidence");
+          jobHistory.set(updated.jobId, updated);
+        }
+        Object.assign(res, { mode, applied: false, canApply: candidate.ok, verificationJobId: verificationJob.id });
+        if (!candidate.ok) block("candidate_failed", candidate.error || "Candidate tests failed");
+      }
+      if (mode === "check" || mode === "verify") {
         if (!res.ok) block("git", res.error || "Git conflict check failed.");
         else if (!res.sourceStable || (expectedSnapshot && res.snapshot !== expectedSnapshot))
           block("snapshot", "Worktree changed since verification; re-run verification before integration.");
@@ -5049,7 +5133,9 @@ function createServer() {
       integrationPayload = {
         ...res, worktreePath: current.worktreePath, originRepoRoot: current.originRepoRoot,
         latestWriterId: latest?.jobId ?? null,
-        verificationScope: manualChanges ? "manual_changes" : enforce ? "source" : "manual_acceptance",
+        risks, candidateRequired: required, candidate: candidate ?? null,
+        ...(required && !candidate ? { next: { mode: "verify", targetMode: action, jobId: latest?.jobId, waitMs: 0 } } : {}),
+        verificationScope: candidate?.ok ? "candidate" : manualChanges ? "manual_changes" : enforce ? "source" : "manual_acceptance",
         targetVerified: false,
         ...(jobId ? { jobId } : {}), ...(sessionKey ? { sessionKey } : {}),
         receiptSaved: false, cleanedUp: false, cleanupStatus: cleanupAfter ? "retained" : "not_requested",
@@ -5082,7 +5168,18 @@ function createServer() {
             if (item.trace.length > MAX_TRACE_EVENTS) item.trace.shift();
           }
         );
-        shouldCleanup = cleanupAfter && res.cleanupEligible && Boolean(receipt);
+        if (candidate) {
+          const check = await confirmTarget(latest, grant, candidate).catch(error => ({ ok: false, error: error.message }));
+          integrationPayload.targetVerified = check.ok;
+          integrationPayload.targetCheck = check;
+          if (!check.ok) {
+            integrationPayload.cleanupEligible = false;
+            integrationPayload.ok = false;
+            integrationPayload.error = check.error || "Applied. Target checks failed. Retain and inspect before further changes.";
+          }
+          stateStore.patchJobsByPredicate(item => item.jobId === latest.jobId, item => { item.targetCheck = check; });
+        }
+        shouldCleanup = cleanupAfter && integrationPayload.cleanupEligible && Boolean(receipt);
       }
       if (shouldCleanup && integrationPayload?.ok) {
         assertWorktreeIdle(current.worktreePath);
@@ -6175,6 +6272,7 @@ function createServer() {
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
                 requiredInputs: node.task.requiredInputs,
                 strictVerification: node.task.strictVerification,
+                highRisk: node.task.highRisk,
                 deliverables: node.task.deliverables,
                 verificationMode: node.task.verificationMode,
                 verificationCommands: node.task.verificationCommands,

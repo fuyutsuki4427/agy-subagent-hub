@@ -384,6 +384,7 @@ export function buildMonitorAppHtml() {
         const cleanKey = "clean:" + j.jobId;
         const wtBtn = j.worktreePath && j.kind !== "review" && j.status !== "running"
           ? '<button class="btn btn-sm" data-check-wt="' + esc(j.jobId) + '" style="margin-right:4px">检查合入</button>' +
+            '<button class="btn btn-sm" data-verify-wt="' + esc(j.jobId) + '" style="margin-right:4px">组合验证</button>' +
             '<button class="btn btn-sm" data-apply-wt="' + esc(j.jobId) + '" style="margin-right:4px">' + (confirmKey === applyKey ? "确认合入?" : "合入主仓") + "</button>" +
             '<button class="btn btn-sm btn-danger" data-clean-wt="' + esc(j.jobId) + '">' + (confirmKey === cleanKey ? "确认强删?" : "清理 Worktree") + "</button>"
           : "";
@@ -449,6 +450,15 @@ export function buildMonitorAppHtml() {
           }
         };
       });
+      rootEl.querySelectorAll("[data-verify-wt]").forEach((btn) => {
+        btn.onclick = async () => {
+          btn.disabled = true;
+          try {
+            const res = await callAppTool("subagent_app_control", { action: "integrate_worktree", jobId: btn.dataset.verifyWt, mode: "verify" });
+            showToast(res?.ok ? "已提交组合验证，请在完成后检查合入" : res?.error || "验证未启动");
+          } finally { btn.disabled = false; }
+        };
+      });
       rootEl.querySelectorAll("[data-apply-wt]").forEach((btn) => {
         btn.onclick = async () => {
           const jobId = btn.dataset.applyWt;
@@ -462,7 +472,7 @@ export function buildMonitorAppHtml() {
           btn.disabled = true;
           try {
             const res = await callAppTool("subagent_app_control", { action: "integrate_worktree", jobId, mode: "apply", cleanupAfter: false });
-            showToast(res?.ok ? "已合入主仓" : ("合入失败: " + (res?.error || "")));
+            showToast(res?.ok ? "已合入主仓" : ((res?.applied ? "已合入，目标待复核 " : "合入失败: ") + (res?.error || "")));
             await refreshAll(false);
           } catch (e) {
             showToast("合入失败: " + e.message);
