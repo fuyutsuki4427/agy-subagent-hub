@@ -48,7 +48,22 @@ export function deniesRelay(policy, cwd) {
     return !path.isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + path.sep);
   });
 }
+export function combineDataPolicy(...policies) {
+  if (policies.includes("local-only")) return "local-only";
+  return policies.includes("no-relay") ? "no-relay" : null;
+}
+
+export function enforceDataPolicy(dataPolicy, channel) {
+  if (dataPolicy === "local-only" && channel !== "local") {
+    throw Error("Local-only data requires local execution.");
+  }
+  if (dataPolicy === "no-relay" && !["local", "subscription"].includes(channel)) {
+    throw Error("This task forbids relay/custom processing.");
+  }
+}
+
 export function executionAccess(policy, cwd, args, channel) {
+  enforceDataPolicy(args.dataPolicy, channel);
   const grant = projectGrant(policy, cwd);
   if (["relay", "custom"].includes(channel) && (deniesRelay(policy, cwd) ||
       (channel === "custom" && (policy.dailyUsd != null || policy.taskUsd != null)))) {
@@ -96,7 +111,7 @@ export function budgetStatus(policy, dataDir) {
 }
 
 // Reserve before sending. On a crash or unknown usage keep the hold until the next local day.
-export function reserveRelay(policy, dataDir, model, spent = 0) {
+export function reserveRelay(policy, dataDir, model, spent = 0, reference = {}) {
   if (policy.denyRelay) throw Error("Relay disabled by host");
   const day = today();
   const id = randomUUID();
@@ -109,9 +124,13 @@ export function reserveRelay(policy, dataDir, model, spent = 0) {
     hold = cap == null ? 0 : Math.min(cap - spent, available);
     if (cap != null && (hold <= 1e-8 || estimateMagpieCostUsd(model, {}) == null)) throw Error("Relay budget exhausted or model unpriced");
     db.prepare("INSERT INTO ledger VALUES (?,?,?,'held')").run(id, day, hold);
+    db.exec("CREATE TABLE IF NOT EXISTS ledger_sources (id TEXT PRIMARY KEY, job_id TEXT, attempt INTEGER, model TEXT, source TEXT)");
+    db.prepare("INSERT INTO ledger_sources VALUES (?,?,?,?,?)")
+      .run(id, reference.jobId ?? null, reference.attempt ?? null, model, reference.source ?? "standalone");
     db.exec("COMMIT");
   } finally { db.close(); }
   return {
+    id,
     limit: cap == null ? Infinity : hold,
     finish(usage) {
       const cost = usage && Number.isFinite(usage.input_tokens) && Number.isFinite(usage.output_tokens)
@@ -119,9 +138,9 @@ export function reserveRelay(policy, dataDir, model, spent = 0) {
       if (cost == null) return hold;
       const ledger = dbAt(dataDir);
       try {
-        ledger.prepare("UPDATE ledger SET amount=?,status='settled' WHERE id=? AND status='held'").run(cost, id);
+        const saved = ledger.prepare("UPDATE ledger SET amount=?,status='settled' WHERE id=? AND status='held'").run(cost, id);
+        return saved.changes ? cost : 0;
       } finally { ledger.close(); }
-      return cost;
     },
   };
 }

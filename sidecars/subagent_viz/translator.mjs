@@ -245,7 +245,7 @@ export function createLunaClient({
     }
   }
 
-  async function send({ instructions, input, stream, signal, onDelta, maxTokens }) {
+  async function send({ instructions, input, stream, signal, onDelta, maxTokens, source }) {
     const policy = loadPolicy(policyEnv);
     if (policy.denyRelay) throw new Error('项目已禁用中转站');
     // A background request must never reserve the whole daily allowance.
@@ -254,7 +254,7 @@ export function createLunaClient({
       if (remaining <= 0) throw Error('中转预算已用尽');
       policy.taskUsd = Math.min(policy.taskUsd ?? Infinity, 0.005, remaining / 10);
     }
-    const hold = budgetDir ? reserveRelay(policy, budgetDir, TRANSLATION_MODEL) : null;
+    const hold = budgetDir ? reserveRelay(policy, budgetDir, TRANSLATION_MODEL, 0, { source }) : null;
     const res = await fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/responses`, {
       method: 'POST',
       redirect: 'error',
@@ -395,9 +395,9 @@ export function createTranslator({ cacheFile, client, ...options } = {}) {
   const TRANSLATION_INSTRUCTIONS =
     'Translate English technical logs/prompts into concise Simplified Chinese. Keep @@CODE_n@@ tokens, file paths, symbols, commands, and numbers unchanged. Return ONLY a JSON array of strings matching input length.';
 
-  async function requestTranslation(texts) {
+  async function requestTranslation(texts, check) {
     const { content, costInfo } = await request({
-      instructions: TRANSLATION_INSTRUCTIONS, input: texts, stream: true,
+      instructions: TRANSLATION_INSTRUCTIONS, input: texts, stream: true, source: 'translation', check,
     });
     cacheData.stats.requests += 1;
     cacheData.stats.relayRequests += 1;
@@ -409,14 +409,14 @@ export function createTranslator({ cacheFile, client, ...options } = {}) {
     return content;
   }
 
-  async function translateBatchNetwork(chunk, { onItemResolved }) {
-    const content = await requestTranslation(chunk.map((item) => item.stripped));
+  async function translateBatchNetwork(chunk, { onItemResolved, check }) {
+    const content = await requestTranslation(chunk.map((item) => item.stripped), check);
     const parsed = parseJsonArrayOutput(content, chunk.length);
     if (parsed) return parsed;
     if (chunk.length === 1) throw new Error('Luna 中转站返回的译文格式不正确');
 
     for (const item of chunk) {
-      const singleContent = await requestTranslation([item.stripped]);
+      const singleContent = await requestTranslation([item.stripped], check);
       const singleParsed = parseJsonArrayOutput(singleContent, 1);
       if (!singleParsed) throw new Error('Luna 中转站返回的译文格式不正确');
       onItemResolved(item, singleParsed[0]);
@@ -428,7 +428,8 @@ export function createTranslator({ cacheFile, client, ...options } = {}) {
    * Translate a list of texts with persistent deduplication and in-flight coalescing.
    * Returns { results: Record<hash, string>, translatedCount, cachedCount, stats }.
    */
-  async function translateTexts(rawTexts) {
+  async function translateTexts(rawTexts, check) {
+    check?.();
     const uniqueByHash = new Map();
     for (const raw of rawTexts || []) {
       if (!needsTranslation(raw)) continue;
@@ -469,6 +470,7 @@ export function createTranslator({ cacheFile, client, ...options } = {}) {
       }
 
       const storeTranslation = (item, translation) => {
+        check?.();
         const finalZh = restoreCodeBlocks(translation, item.blocks, item.truncated);
         cacheData.entries[item.key] = { zh: finalZh, chars: item.text.length, ts: Date.now() };
         results[item.key] = finalZh;
@@ -484,6 +486,7 @@ export function createTranslator({ cacheFile, client, ...options } = {}) {
       try {
         for (const chunk of buildTranslationBatches(toTranslate)) {
           const translations = await translateBatchNetwork(chunk, {
+            check,
             onItemResolved(item, translation) {
               storeTranslation(item, translation);
               saveCache();

@@ -1,6 +1,6 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
 import { prepareInputs } from "./worktree-environment.mjs";
-import { loadPolicy, projectGrant, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
+import { loadPolicy, projectGrant, combineDataPolicy, enforceDataPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { setTimeout as delayRetry } from "node:timers/promises";
 import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
 import { createRecoveryTracker } from "./command-diagnostics.mjs";
@@ -184,10 +184,10 @@ const TASK_TYPE = { type: "string", enum: TASK_TYPES };
 
 function jobTokenUsage(usage) {
   return {
-    inputTokens: usage.input_tokens ?? 0,
-    cachedInputTokens: usage.cached_input_tokens ?? 0,
-    outputTokens: usage.output_tokens ?? 0,
-    reasoningOutputTokens: usage.reasoning_output_tokens ?? 0,
+    inputTokens: usage.input_tokens ?? null,
+    cachedInputTokens: usage.cached_input_tokens ?? null,
+    outputTokens: usage.output_tokens ?? null,
+    reasoningOutputTokens: usage.reasoning_output_tokens ?? null,
     contextUsed: usage.context_used ?? null,
     contextWindow: usage.context_window ?? null,
   };
@@ -980,6 +980,13 @@ const TOOLS = [
 ];
 
 // Keep the complete schema for validation and opt-in help. Avoid repeating model catalogs on every request.
+const dataPolicyProperty = { type: "string", enum: ["no-relay", "local-only"],
+  description: "Restrict execution, handoffs and dashboard processing for this task." };
+for (const tool of TOOLS) {
+  if (["subagent_scout", "subagent_direct", "subagent_delegate", "subagent_batch", "subagent_review", "subagent_quota"].includes(tool.name))
+    tool.inputSchema.properties.dataPolicy = dataPolicyProperty;
+  if (tool.name === "subagent_batch") tool.inputSchema.properties.tasks.items.properties.dataPolicy = dataPolicyProperty;
+}
 const shortHelp = {
   subagent_delegate: "Use subagent_scout before bulk reads. Background writer: waitMs:0, deliverables for required changes. Continue independent work.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
@@ -1530,6 +1537,7 @@ function createServer() {
         model: payload.model ?? existing?.model ?? DEFAULT_MODEL,
         route: payload.route ?? existing?.route ?? inferChannelFromModelId(payload.model ?? existing?.model ?? DEFAULT_MODEL),
         requestedModel: payload.requestedModel ?? existing?.requestedModel ?? null,
+        dataPolicy: combineDataPolicy(payload.dataPolicy, existing?.dataPolicy),
         requestedRoute: payload.requestedRoute ?? existing?.requestedRoute ?? null,
         routeReason: payload.routeReason ?? existing?.routeReason ?? null,
         sandbox: payload.sandbox ?? existing?.sandbox ?? "read-only",
@@ -1679,7 +1687,8 @@ function createServer() {
     maybePersistRunningJob(job);
   };
 
-  const getInFlightSubscriptionReservation = () => stateStore.getCrossProcessSubscriptionReservation();
+  const getInFlightSubscriptionReservation = (except, quota) =>
+    stateStore.getCrossProcessSubscriptionReservation(except, quota?.sampledAtMs);
 
   const resolveTaskRouting = async ({
     requestedModel,
@@ -1695,6 +1704,8 @@ function createServer() {
     imagesCount = 0,
     taskCount = 1,
     existingSession = null,
+    dataPolicy = null,
+    excludeJobId = null,
     forceRefresh = false,
     alwaysFetchQuota = false,
     requestSignal,
@@ -1713,28 +1724,34 @@ function createServer() {
     if (spec.family === "luna") {
       signal?.throwIfAborted();
       if (deadlineAt !== undefined) remainingTimeMs(deadlineAt);
+      enforceDataPolicy(dataPolicy, "relay");
       return decideTaskRoute({ model: effectiveModelInput, route: normalizedRoute, taskType, kind, preset });
     }
     const isLocalRoute = normalizedRoute === "local" || spec.isLocal || spec.explicitChannel === "local";
-    const needsQuotaCheck =
+    if (dataPolicy === "local-only" && !isLocalRoute) enforceDataPolicy(dataPolicy, "subscription");
+    const needsQuotaCheck = dataPolicy !== "local-only" && (
       alwaysFetchQuota ||
       forceRefresh ||
       (!isLocalRoute &&
         spec.explicitChannel !== "custom" &&
         normalizedRoute !== "relay" &&
-        !(normalizedRoute === "auto" && spec.explicitChannel === "relay"));
+        !(normalizedRoute === "auto" && spec.explicitChannel === "relay")));
 
-    const quota = needsQuotaCheck
+    let quota = needsQuotaCheck
       ? await awaitWithSignal(
           quotaCache.getForPreflight({ maxAgeMs: getRoutingConfig().preflightMaxAgeMs, force: forceRefresh }).catch(() => null),
           signal
         )
       : quotaCache.getCached();
+    if (needsQuotaCheck && quota?.cached && getInFlightSubscriptionReservation(excludeJobId, quota).pending5hPct) {
+      const fresh = await awaitWithSignal(quotaCache.refreshLive().catch(() => null), signal);
+      if (fresh?.available) quota = fresh;
+    }
     signal?.throwIfAborted();
     if (deadlineAt !== undefined) remainingTimeMs(deadlineAt);
 
-    const decideWithCurrentReservation = () =>
-      decideTaskRoute({
+    const decideWithCurrentReservation = () => {
+      const result = decideTaskRoute({
         model: effectiveModelInput,
         route: normalizedRoute,
         reasoningEffort,
@@ -1747,9 +1764,13 @@ function createServer() {
         existingContextUsed: existingSession?.used ?? null,
         taskCount,
         quota,
-        inFlightReservation: getInFlightSubscriptionReservation(),
+        inFlightReservation: getInFlightSubscriptionReservation(excludeJobId, quota),
         config: getRoutingConfig(),
       });
+      enforceDataPolicy(dataPolicy, result.channel);
+      if (dataPolicy) result.fallbackRelayModel = null;
+      return result;
+    };
 
     const decision = decideWithCurrentReservation();
     return {
@@ -1763,6 +1784,7 @@ function createServer() {
     hubVersion: SERVER_VERSION,
     recordVersion: 1,
     requestedModel: job.requestedModel,
+    dataPolicy: job.dataPolicy,
     batchId: job.batchId ?? null,
     stepId: job.stepId ?? null,
     queuedAt: job.queuedAt ?? null,
@@ -2110,6 +2132,7 @@ function createServer() {
     threadId = null,
     model,
     requestedModel = model,
+    dataPolicy = null,
     route = null,
     routeReason = null,
     routeEstimate = null,
@@ -2138,6 +2161,7 @@ function createServer() {
       threadId,
       model,
       requestedModel,
+      dataPolicy,
       route: route ?? inferChannelFromModelId(model),
       routeReason,
       routeEstimate,
@@ -2195,15 +2219,49 @@ function createServer() {
 
   const saveHandoff = (job, artifact) => {
     try {
-      if (!stateStore.saveJobArtifact(artifact)) throw new Error("Invalid artifact");
+      if (!stateStore.saveJobArtifact({ ...artifact, dataPolicy: job.dataPolicy })) throw new Error("Invalid artifact");
     } catch (error) {
       job.handoffError = "Could not save the handoff artifact. This output is unavailable to downstream tasks.";
       appendTrace(job, "error", `${job.handoffError} ${error.message}`);
     }
   };
 
+  function beginAttempt(job, routing, effort, spent = 0) {
+    enforceDataPolicy(job.dataPolicy, routing.channel);
+    job.attempts ??= [];
+    const hold = routing.channel === "relay" ? reserveRelay(policy, dataDir, routing.model, spent, {
+      jobId: job.id, attempt: job.attempts.length + 1, source: job.kind,
+    }) : null;
+    const sample = {
+      start: Date.now(), model: routing.model, route: routing.channel, effort, status: "running",
+      reason: routing.modelSelection || routing.reason, ledgerId: hold?.id ?? null,
+      estimate: routing.channel === "subscription" ? { ...job.routeEstimate, source: "routing-policy" } : null,
+      usage: null, estimatedCostUsd: null,
+    };
+    job.attempts.push(sample);
+    job.tokenUsage = null;
+    persistJobState(job, { required: true });
+    return { sample, hold };
+  }
+
+  function endAttempt(job, { sample, hold }, result) {
+    const usage = result.usage;
+    sample.status = jobStatus(result);
+    sample.end = Date.now();
+    sample.model = result.model ?? sample.model;
+    sample.tokens = usage?.output_tokens ?? null;
+    sample.usage = usage ? jobTokenUsage(usage) : job.tokenUsage;
+    job.tokenUsage = sample.usage;
+    if (hold && Number.isFinite(usage?.input_tokens) && Number.isFinite(usage?.output_tokens)) {
+      sample.estimatedCostUsd = estimateMagpieCostUsd(sample.model, usage);
+    }
+    return hold?.finish(usage) ?? 0;
+  }
+
   const settleJobOutcome = (job, { status, ok, error = null, resultPayload = undefined }) => {
     job.network?.close();
+    const pending = job.attempts?.at(-1);
+    if (pending && !pending.end) Object.assign(pending, { status, end: Date.now(), usage: job.tokenUsage ?? null });
     job.status = status;
     job.ok = Boolean(ok);
     job.liveThinkingSummary = null;
@@ -2382,6 +2440,8 @@ function createServer() {
           throw new Error(`${toolName}: incomplete upstream output for ${id}`);
         }
         if (!persistedJob.worktreePath) art.worktreePath = null;
+        art.dataPolicy = combineDataPolicy(art.dataPolicy, persistedJob.dataPolicy,
+          deniesRelay(policy, persistedJob.originRepoRoot || persistedJob.cwd) ? "no-relay" : null);
         artifacts.push(art);
         continue;
       }
@@ -2478,7 +2538,7 @@ function createServer() {
     let existing = resolveCurrent();
     const reasoningEffort = normalizeReasoningEffort(args.reasoningEffort, taskProfile({
       taskType: action === "run" ? args.taskType : undefined,
-      preset: presetForDefault, model: args.model ?? existing?.model, route: args.route,
+      preset: presetForDefault, model: args.model ?? existing?.requestedModel ?? existing?.model, route: args.route,
     }).effort);
     if (explicitThreadId && !existing) {
       throw new Error(`subagent_delegate: resumeThreadId "${explicitThreadId}" has no ownership record for this conversation`);
@@ -2559,6 +2619,8 @@ function createServer() {
     const targetThreadId = explicitThreadId ?? existing?.threadId ?? undefined;
     let effectiveCwd = requestedCwd;
     const source = internalOpts.continuation;
+    let dataPolicy = combineDataPolicy(args.dataPolicy, existing?.dataPolicy, source?.dataPolicy,
+      deniesRelay(policy, requestedCwd) ? "no-relay" : null);
     let resolvedWorktreePath = existing?.worktreePath ?? null;
     if (source) {
       resolvedWorktreePath = await assertManagedWorktreeValid({
@@ -2643,6 +2705,7 @@ function createServer() {
       }
       const lastTurnId = typeof args.lastTurnId === "string" && args.lastTurnId.trim() ? args.lastTurnId.trim() : undefined;
       const forkRouting = await resolveTaskRouting({
+        dataPolicy,
         requestSignal,
         deadlineAt,
         requestedModel: existing?.route === "local" ? existing.model : args.model,
@@ -2696,6 +2759,7 @@ function createServer() {
         });
         upsertSessionAtomic({
           sessionKey: targetSessionKey,
+          dataPolicy,
           threadId: receipt.threadId,
           cwd: effectiveCwd,
           model: receipt.model,
@@ -2744,6 +2808,7 @@ function createServer() {
         throw new Error("subagent_delegate(compact): requires an existing sessionKey or resumeThreadId");
       }
       const initialCompact = await resolveTaskRouting({
+        dataPolicy,
         requestSignal,
         deadlineAt,
         requestedModel: existing?.route === "local" ? existing.model : args.model,
@@ -2761,6 +2826,7 @@ function createServer() {
       const lock = acquireSession(stateStore, sessions, { sessionKey: sessionKey ?? existing?.sessionKey, threadId: targetThreadId }, recheckSession);
       const { job, routing: compactRouting } = await reserveJob(initialCompact, (compact) => createJob({
         kind: "compact",
+        dataPolicy,
         scopeSource: internalOpts.scopeSource,
         deadlineAt,
         cwd: effectiveCwd,
@@ -2804,7 +2870,7 @@ function createServer() {
             customArgv = await prepareLocalSessionAction("compact", signal, (message) => notifyProgress(job, message), compactRouting.model);
           }
           executionAccess(policy, requestedCwd, {}, compactRouting.channel);
-          const compactHold = compactRouting.channel === "relay" ? reserveRelay(policy, dataDir, compactRouting.model) : null;
+          const compactAttempt = beginAttempt(job, compactRouting, compactEffort);
           const handle = await startCompactTurn({
             threadId: targetThreadId,
             cwd: effectiveCwd,
@@ -2823,7 +2889,7 @@ function createServer() {
           });
           job.activeHandle = handle;
           const res = await handle.result;
-          compactHold?.finish(res.usage);
+          endAttempt(job, compactAttempt, res);
           if (compactRouting.channel === "subscription") {
             quotaCache.invalidate();
             void quotaCache.refreshLive().catch(() => {});
@@ -2834,6 +2900,7 @@ function createServer() {
               threadId: targetThreadId,
               cwd: effectiveCwd,
               model: compactRouting.model,
+              dataPolicy,
               route: compactRouting.channel,
               sandbox,
               used: res.telemetry.context_used,
@@ -2916,6 +2983,7 @@ function createServer() {
     });
     const contractEntries = loadContractFiles(args.contractFiles, requestedCwd, { toolName: "subagent_delegate" });
     const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_delegate");
+    dataPolicy = combineDataPolicy(dataPolicy, ...upstreamArtifacts.map(a => a.dataPolicy));
     const images = validateLocalImages(args.images, requestedCwd, { toolName: "subagent_delegate" });
     const outputSchema = validateOutputSchema(args.outputSchema, "subagent_delegate");
     const persist = Boolean(args.persistSession) || Boolean(sessionKey) || Boolean(targetThreadId);
@@ -2928,6 +2996,7 @@ function createServer() {
     // Pre-dispatch routing check (local Strata vs Plus subscription vs my-codex relay)
     const inheritLocalSession = existing?.route === "local" && args.route === undefined && !explicitModelPassed;
     const initialRouting = await resolveTaskRouting({
+      dataPolicy,
       requestSignal,
       deadlineAt,
       taskType: args.taskType,
@@ -3000,6 +3069,7 @@ function createServer() {
         sessionKey: sessionKey ?? existing?.sessionKey ?? null,
         threadId: targetThreadId ?? null,
         model: committedRouting.model,
+        dataPolicy,
         requestedModel: committedRouting.requestedModel,
         route: committedRouting.channel,
         routeReason: committedRouting.reason,
@@ -3278,17 +3348,14 @@ function createServer() {
         const getDeadline = graceSeconds(args) > 0 ? job.network?.deadline : undefined;
         let spent = 0;
         const sent = new Set();
-        const attempt = async (prompt, effort, resume = targetThreadId) => {
-          const relay = activeRouting.channel === "relay";
+        const attempt = async (prompt, effort, prepared) => {
           job.controller.signal.throwIfAborted();
           remainingTimeMs(deadlineAt);
           executionAccess(policy, requestedCwd, args, activeRouting.channel);
           if (existing?.originRepoRoot) executionAccess(policy, existing.originRepoRoot, {}, activeRouting.channel);
-          const reservation = relay ? reserveRelay(policy, dataDir, activeRouting.model, spent) : null;
-          const sample = { start: Date.now(), model: activeRouting.model, route: activeRouting.channel, status: "running" };
-          job.attempts.push(sample);
+          const tracker = prepared ?? beginAttempt(job, activeRouting, effort, spent);
+          const { sample, hold: reservation } = tracker;
           job.verificationTracker?.startAttempt();
-          persistJobState(job);
           let stopReminders;
           try {
             const handle = await startAppServerTurn({
@@ -3303,7 +3370,7 @@ function createServer() {
               model: activeRouting.model,
               reasoningEffort: effort,
               ephemeral: !persist,
-              resumeThreadId: resume,
+              resumeThreadId: targetThreadId,
               deadlineAt,
               getDeadline,
               idleTimeoutMs,
@@ -3336,11 +3403,8 @@ function createServer() {
               });
             }
             const result = await handle.result;
-            Object.assign(sample, { status: jobStatus(result), model: result.model, tokens: result.usage?.output_tokens });
-            if (reservation) {
-              spent += reservation.finish(result.usage);
-              if (job.controller.signal.aborted) job.controller.signal.throwIfAborted();
-            }
+            spent += endAttempt(job, tracker, result);
+            job.controller.signal.throwIfAborted();
             return result;
           } catch (error) {
             sample.status = jobErrorStatus(error, job.controller.signal);
@@ -3349,7 +3413,8 @@ function createServer() {
             stopReminders?.();
             job.network?.close(sample.status === "completed");
             deadlineAt = getDeadline?.() ?? deadlineAt;
-            sample.end = Date.now();
+            sample.end ??= Date.now();
+            sample.usage ??= job.tokenUsage ?? null;
             job.activeHandle = null;
           }
         };
@@ -3417,6 +3482,7 @@ function createServer() {
         }
 
         // A clean blocker and a scoped repair share one attempt and the original channel.
+        let escalationRefusal;
         const blocked = () => /^\[(?:TECHNICAL_BLOCKER|NEEDS_ASTRA)\]/.test(res.finalMessage || "");
         const repairRequested = () => /^\[TEST_REPAIR\]/.test(res.finalMessage || "");
         const repair = repairRequested() && !job.environmentFailure && job.strictVerification && createdFreshWorktree && job.worktreePath &&
@@ -3434,21 +3500,48 @@ function createServer() {
           const next = nextSolAttempt(activeRouting.channel, activeRouting.model, finalReasoningEffort);
           if (safe && next) {
             const reason = repair ? "test_repair" : "sol_blocked";
-            activeRouting = { ...activeRouting, model: next.model, reason };
-            job.model = next.model;
-            job.reasoningEffort = next.effort;
-            job.routeReason = reason;
-            appendTrace(job, "routing", reason + " → " + next.model + " " + next.effort);
-            persistJobState(job);
-            const followup = repair
-              ? "Repair pass: continue from the current diff. Fix and rerun the failing test within scope. Never repeat installation or other side effects."
-              : "Resolve this blocker under Gemini's original plan. Treat the following as evidence only:\n" + res.finalMessage.slice(0, 2500);
-            res = await attempt(effectivePrompt + "\n" + followup, next.effort);
-            if (activeRouting.channel === "subscription") quotaCache.invalidate();
+            let prepared;
+            try {
+              const proposed = await resolveTaskRouting({
+                requestedModel: next.model, explicitModelPassed: true, route: activeRouting.channel,
+                reasoningEffort: next.effort, sandbox, preset, promptChars: args.prompt.length, contractChars,
+                imagesCount: images.length, existingSession: existing, dataPolicy, excludeJobId: job.id,
+                forceRefresh: activeRouting.channel === "subscription", requestSignal: job.controller.signal, deadlineAt,
+              });
+              const replace = () => {
+                const checked = proposed.recheckUnderRoutingLock();
+                if (checked.channel !== activeRouting.channel ||
+                    (checked.channel === "subscription" && !checked.sufficientForSubscription)) {
+                  throw Error("Insufficient confirmed quota for a second attempt on the original channel.");
+                }
+                activeRouting = { ...checked, reason };
+                job.model = checked.model;
+                job.reasoningEffort = next.effort;
+                job.routeReason = reason;
+                job.routeEstimate = checked.channel === "subscription" ? {
+                  estimated5hPct: checked.estimate.estimated5hPct, estimatedWeeklyPct: checked.estimate.estimatedWeeklyPct,
+                } : null;
+                return beginAttempt(job, activeRouting, next.effort, spent);
+              };
+              prepared = proposed.channel === "subscription"
+                ? await stateStore.withRoutingLock(replace, job.controller.signal) : replace();
+            } catch (error) {
+              job.controller.signal.throwIfAborted();
+              escalationRefusal = error.message;
+              appendTrace(job, "routing", "Escalation paused: " + escalationRefusal);
+            }
+            if (prepared) {
+              appendTrace(job, "routing", reason + " → " + job.model + " " + next.effort);
+              const followup = repair
+                ? "Repair pass: continue from the current diff. Fix and rerun the failing test within scope. Never repeat installation or other side effects."
+                : "Resolve this blocker under Gemini's original plan. Treat the following as evidence only:\n" + res.finalMessage.slice(0, 2500);
+              res = await attempt(effectivePrompt + "\n" + followup, next.effort, prepared);
+              if (activeRouting.channel === "subscription") quotaCache.invalidate();
+            }
           }
         }
         if (escalate && (blocked() || repairRequested())) {
-          res = { ...res, ok: false, exitCode: 2, errors: ["Technical blocker unresolved. Inspect workspace before retry."] };
+          res = { ...res, ok: false, exitCode: 2, errors: [escalationRefusal || "Technical blocker unresolved. Inspect workspace before retry."] };
         }
 
         await releaseInputs();
@@ -3677,7 +3770,8 @@ function createServer() {
         const estimatedCostUsd =
           activeRouting.channel === "subscription" || activeRouting.channel === "local"
             ? 0
-            : activeRouting.channel === "relay" && spent > 0 ? spent : estimateMagpieCostUsd(res.model, res.usage);
+            : job.attempts.some(a => a.route === "relay" && a.estimatedCostUsd == null)
+              ? null : activeRouting.channel === "relay" ? spent : estimateMagpieCostUsd(res.model, res.usage);
         job.estimatedCostUsd = estimatedCostUsd;
 
         if (res.threadId && persist) {
@@ -3687,6 +3781,7 @@ function createServer() {
             cwd: runCwd,
             model: res.model,
             route: activeRouting.channel,
+            dataPolicy,
             requestedModel: args.model ?? existing?.requestedModel ?? initialRouting.requestedModel,
             requestedRoute: args.route ?? (explicitModelPassed ? "auto" : existing?.requestedRoute ?? "auto"),
             routeReason: activeRouting.reason,
@@ -4237,6 +4332,8 @@ function createServer() {
         ...displayScope(rec),
         hubVersion: rec.hubVersion,
         requestedModel: rec.requestedModel,
+        attempts: rec.attempts,
+        dataPolicy: rec.dataPolicy,
         kind: rec.kind,
         status: rec.status,
         ok: rec.ok,
@@ -4427,6 +4524,7 @@ function createServer() {
     }
 
     const decision = await resolveTaskRouting({
+      dataPolicy: combineDataPolicy(args.dataPolicy, deniesRelay(policy, args.cwd || process.cwd()) ? "no-relay" : null),
       taskType: args.taskType,
       requestedModel: args?.model,
       explicitModelPassed: args?.model !== undefined,
@@ -5199,6 +5297,8 @@ function createServer() {
       batchId: internalOpts.batchId ?? null,
       controller: internalOpts.externalController ?? null,
       kind: "direct",
+      dataPolicy: combineDataPolicy(args.dataPolicy, ...upstreamArtifacts.map(a => a.dataPolicy),
+        deniesRelay(policy, cwd) ? "no-relay" : null),
       scopeSource: internalOpts.scopeSource,
       deadlineAt,
       cwd,
@@ -5239,6 +5339,7 @@ function createServer() {
           existingDirect = null;
         }
         assertSessionConversationScope(existingDirect, conversationId, `subagent_direct: sessionKey "${sessionKey}"`);
+        if (existingDirect && !args.resetSession) job.dataPolicy = combineDataPolicy(job.dataPolicy, existingDirect.dataPolicy);
         if (existingDirect && args.resetSession !== true && args?.cwd && existingDirect.cwd) {
           if (normalizeCwdKey(existingDirect.cwd) !== normalizeCwdKey(cwd)) {
             throw new Error(
@@ -5289,6 +5390,7 @@ function createServer() {
           const nextDirectRecord = {
             sessionKey,
             messages: res.messages,
+            dataPolicy: job.dataPolicy,
             cwd,
             model,
             lastUsedAt: Date.now(),
@@ -5403,6 +5505,8 @@ function createServer() {
     const requestedRoute = normalizeRoute(args.route);
     const reasoningEffort = normalizeReasoningEffort(args.reasoningEffort, DEFAULT_AUDIT_REASONING_EFFORT);
     const upstreamArtifacts = loadUpstreamArtifacts(args.upstreamJobIds, conversationId, "subagent_review");
+    const dataPolicy = combineDataPolicy(args.dataPolicy, ...upstreamArtifacts.map(a => a.dataPolicy),
+      deniesRelay(policy, internalOpts.reviewSource?.originRepoRoot || cwd) ? "no-relay" : null);
     const effectiveReviewPrompt =
       upstreamArtifacts.length > 0
         ? composeGuardedPrompt(args.prompt || "Review the changes against upstream context.", { upstreamArtifacts })
@@ -5420,6 +5524,7 @@ function createServer() {
     try {
       if (reviewWorktreeLock) assertWorktreeIdle(reviewWorktreePath);
       const initialRouting = await resolveTaskRouting({
+        dataPolicy,
         requestSignal,
         deadlineAt,
         taskType: args.taskType,
@@ -5452,6 +5557,7 @@ function createServer() {
         cwd,
         conversationId,
         model: reserved.model,
+        dataPolicy,
         requestedModel: reserved.requestedModel,
         route: reserved.channel,
         routeReason: reserved.reason,
@@ -5520,15 +5626,17 @@ function createServer() {
             job.activeHandle = handle;
             return handle.result;
           };
+          let reviewSpent = 0;
           const reviewTurn = async options => {
             executionAccess(policy, cwd, {}, activeRouting.channel);
             if (internalOpts.reviewSource?.originRepoRoot) {
               executionAccess(policy, internalOpts.reviewSource.originRepoRoot, {}, activeRouting.channel);
             }
-            const hold = activeRouting.channel === "relay" ? reserveRelay(policy, dataDir, options.model) : null;
             const run = async () => {
               job.controller.signal.throwIfAborted();
+              const tracker = beginAttempt(job, activeRouting, effectiveReviewEffort, reviewSpent);
               const result = await runReview({ ...options, timeoutMs: remainingTimeMs(deadlineAt) });
+              reviewSpent += endAttempt(job, tracker, result);
               if (!result.ok && !job.network?.snapshot().reconnecting && networkReason(result.errors?.at(-1))) {
                 job.network?.observe({ type: "error", message: result.errors.at(-1) });
               }
@@ -5543,9 +5651,6 @@ function createServer() {
               job.network.retry();
               result = await run();
             }
-            // CLI reviews report aggregate usage at completion without live token events.
-            if (result.usage) job.tokenUsage = jobTokenUsage(result.usage);
-            hold?.finish(result.usage);
             return result;
           };
           let res = await reviewTurn({
@@ -5615,7 +5720,8 @@ function createServer() {
           const estimatedCostUsd =
             activeRouting.channel === "subscription" || activeRouting.channel === "local"
               ? 0
-              : estimateMagpieCostUsd(res.model, res.usage);
+              : job.attempts.some(a => a.route === "relay" && a.estimatedCostUsd == null)
+                ? null : activeRouting.channel === "relay" ? reviewSpent : estimateMagpieCostUsd(res.model, res.usage);
           job.estimatedCostUsd = estimatedCostUsd;
           saveHandoff(job, {
             jobId: job.id,
@@ -5740,6 +5846,7 @@ function createServer() {
       }
       taskById.set(stepId, {
         ...t,
+        dataPolicy: combineDataPolicy(args.dataPolicy, t.dataPolicy),
         ...(kind === "delegate" && t.preset !== undefined ? { preset: normalizedPreset } : {}),
         id: stepId,
         kind,
@@ -5870,6 +5977,7 @@ function createServer() {
         batchId,
         controller,
         kind: task.kind,
+        dataPolicy: task.dataPolicy,
         cwd: taskCwd,
         conversationId,
         model: task.model ?? (profile?.model ? parseModelRequest(profile.model).officialModel : strataConfig.model),
@@ -6016,6 +6124,7 @@ function createServer() {
                 ...(node.task.reasoningBudgetTokens !== undefined ? { reasoningBudgetTokens: node.task.reasoningBudgetTokens } : {}),
                 ...(node.task.maxTokens !== undefined ? { maxTokens: node.task.maxTokens } : {}),
                 ...(node.task.responseFormat !== undefined ? { responseFormat: node.task.responseFormat } : {}),
+                dataPolicy: node.task.dataPolicy,
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.timeoutSec !== undefined ? { timeoutSec: node.task.timeoutSec } : {}),
                 waitMs: 0,
@@ -6037,6 +6146,7 @@ function createServer() {
                 ...(internalOpts.reviewSource
                   ? { prompt: `Inspect the upstream worktree within the audit scope against base ${internalOpts.reviewSource.worktreeBase}, including committed and untracked changes.\n${node.task.prompt ?? ""}` }
                   : node.task.prompt !== undefined ? { prompt: node.task.prompt } : {}),
+                dataPolicy: node.task.dataPolicy,
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.model !== undefined ? { model: node.task.model } : {}),
                 ...(node.task.route !== undefined ? { route: node.task.route } : {}),
@@ -6078,6 +6188,7 @@ function createServer() {
                 ...(node.task.onViolation !== undefined ? { onViolation: node.task.onViolation } : {}),
                 ...(effectiveContracts !== undefined ? { contractFiles: effectiveContracts } : {}),
                 ...(node.task.preset !== undefined ? { preset: node.task.preset } : {}),
+                dataPolicy: node.task.dataPolicy,
                 ...(mergedUpstream.length > 0 ? { upstreamJobIds: mergedUpstream } : {}),
                 ...(node.task.model !== undefined ? { model: node.task.model } : {}),
                 ...(node.task.route !== undefined ? { route: node.task.route } : {}),

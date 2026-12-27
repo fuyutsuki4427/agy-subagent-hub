@@ -696,6 +696,9 @@ if (isDirectCli) {
       opts.model = argv[++i];
     } else if (arg === "--task-type" && argv[i + 1]) {
       opts.taskType = argv[++i];
+    } else if (arg === "--data-policy") {
+      opts.dataPolicy = argv[++i];
+      if (!["no-relay", "local-only"].includes(opts.dataPolicy)) throw Error("Invalid --data-policy");
     } else if (arg === "--route" && argv[i + 1]) {
       opts.route = argv[++i];
     } else if ((arg === "--reasoning" || arg === "--reasoning-effort") && argv[i + 1]) {
@@ -734,20 +737,28 @@ if (isDirectCli) {
       "./routing-policy.mjs"
     );
     const { readAppServerRateLimits } = await import("./codex-app-client.mjs");
-    const { resolveDataDir } = await import("./state-store.mjs");
+    const { resolveDataDir, createStateStore, SERVER_INSTANCE_ID } = await import("./state-store.mjs");
+    const { loadPolicy, executionAccess, reserveRelay } = await import("./execution-policy.mjs");
+    const { HUB_VERSION } = await import("./version.mjs");
+    const dataDir = resolveDataDir();
+    const store = createStateStore({ dataDir });
+    const policy = loadPolicy();
     const route = normalizeRoute(opts.route);
     const profile = taskProfile({ ...opts, route, kind: mode });
     const requestedModel = profile.model;
     const spec = parseModelRequest(requestedModel);
+    if (opts.dataPolicy === "local-only" && route !== "local" && !spec.isLocal) throw Error("Local-only data requires local execution.");
     const needsQuota =
       spec.supportsSubscription &&
       route !== "local" &&
       route !== "relay" &&
       !(route === "auto" && spec.explicitChannel === "relay");
+    const sampledAtMs = Date.now();
     const quota = needsQuota ? await readAppServerRateLimits({ requestTimeoutMs: 12_000 }).catch(() => null) : null;
     const defaultEffort = profile.effort;
     const resolvedEffort = normalizeReasoningEffort(opts.reasoningEffort, defaultEffort);
-    const decision = decideTaskRoute({
+    const decide = () => decideTaskRoute({
+      inFlightReservation: needsQuota ? store.getCrossProcessSubscriptionReservation(null, sampledAtMs) : null,
       model: requestedModel,
       route,
       reasoningEffort: resolvedEffort,
@@ -761,10 +772,23 @@ if (isDirectCli) {
         CODEX_ROUTING_SETTINGS_FILE: path.join(resolveDataDir(), "routing-settings.json"),
       }),
     });
+    const jobId = randomUUID();
+    const start = Date.now();
+    const record = { jobId, hubVersion: HUB_VERSION, recordVersion: 1, kind: reviewing ? "review" : "delegate",
+      cwd: path.resolve(opts.cwd), dataPolicy: opts.dataPolicy, requestedModel, status: "running", sandbox: opts.sandbox,
+      ownerPid: process.pid, ownerInstanceId: SERVER_INSTANCE_ID, startedAt: new Date(start).toISOString() };
+    const reserve = () => {
+      const routing = decide();
+      executionAccess(policy, opts.cwd, opts, routing.channel);
+      Object.assign(record, { route: routing.channel, model: routing.model, reasoningEffort: resolvedEffort,
+        routeReason: routing.reason, routeEstimate: routing.channel === "subscription" ? routing.estimate : null });
+      if (routing.channel === "subscription") store.upsertJob(record);
+      return routing;
+    };
+    const decision = needsQuota ? await store.withRoutingLock(reserve) : reserve();
     opts.model = decision.model;
     opts.reasoningEffort = resolvedEffort;
     if (decision.channel === "local") {
-      const dataDir = resolveDataDir();
       const strataCfg = resolveStrataConfig();
       opts.extraConfigOverrides = buildLocalProviderOverrides({
         baseUrl: strataCfg.baseUrl,
@@ -773,14 +797,33 @@ if (isDirectCli) {
       });
       opts.reasoningEffort = normalizeLocalReasoningEffort(opts.reasoningEffort);
     }
-    const { loadPolicy, executionAccess, reserveRelay } = await import("./execution-policy.mjs");
-    const policy = loadPolicy();
-    executionAccess(policy, opts.cwd, {}, decision.channel);
     const hold = decision.channel === "relay"
-      ? reserveRelay(policy, (await import("./state-store.mjs")).resolveDataDir(), opts.model) : null;
-    const res = await fn(opts);
-    hold?.finish(res.usage);
+      ? reserveRelay(policy, dataDir, opts.model, 0, { jobId, attempt: 1, source: "cli" }) : null;
+    const attempt = { model: opts.model, route: decision.channel, effort: opts.reasoningEffort, start,
+      status: "running", ledgerId: hold?.id ?? null, reason: decision.modelSelection || decision.reason,
+      estimate: record.routeEstimate, estimatedCostUsd: null, usage: null };
+    record.attempts = [attempt];
+    store.upsertJob(record);
+    let res;
+    try {
+      res = await fn(opts);
+      const u = res.usage;
+      if (u) attempt.usage = {
+        inputTokens: u.input_tokens ?? null, cachedInputTokens: u.cached_input_tokens ?? null,
+        outputTokens: u.output_tokens ?? null, reasoningOutputTokens: u.reasoning_output_tokens ?? null,
+      };
+      const settled = hold?.finish(u);
+      if (hold && Number.isFinite(u?.input_tokens) && Number.isFinite(u?.output_tokens)) attempt.estimatedCostUsd = settled;
+    } finally {
+      record.ok = !!res?.ok;
+      record.status = attempt.status = record.ok ? "completed" : "failed";
+      attempt.end = Date.now();
+      record.finishedAt = record.updatedAt = new Date(attempt.end).toISOString();
+      record.durationMs = attempt.end - start;
+      store.upsertJob(record);
+    }
     res.routing = {
+      jobId, model: decision.model, modelSelection: decision.modelSelection,
       channel: decision.channel,
       reason: decision.reason,
       reasonDetail: decision.reasonDetail,

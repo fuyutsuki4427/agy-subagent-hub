@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { budgetStatus, executionAccess, loadPolicy, maintain, reserveRelay } from "./execution-policy.mjs";
 
 function temp(t) {
@@ -20,12 +21,25 @@ test("Relay reservations survive concurrent callers and missing usage", t => {
   const b = reserveRelay(policy, root, model);
   assert.throws(() => reserveRelay(policy, root, model), /budget/);
   a.finish({ input_tokens: 100, output_tokens: 100 });
+  assert.equal(a.finish({ input_tokens: 1000000, output_tokens: 1000000 }), 0);
   b.finish(null);
   assert.ok(budgetStatus(policy, root).estimatedAndHeldUsd < 0.2);
   assert.ok(budgetStatus(policy, root).estimatedAndHeldUsd >= 0.1);
   assert.throws(() => reserveRelay(policy, root, model, 0.1), /budget/);
   assert.throws(() => reserveRelay(policy, root, "unknown"), /unpriced/);
   assert.throws(() => loadPolicy({ SUBAGENT_POLICY_JSON: '{"taskUsd":-1}' }));
+});
+
+test("Relay settlement remains on the reservation day across rollover", t => {
+  const root = temp(t);
+  const a = reserveRelay({ dailyUsd: 1 }, root, "my-codex/gpt-6.2-sol", 0, { jobId: "job", attempt: 2 });
+  const db = new DatabaseSync(path.join(root, "execution.sqlite"));
+  try {
+    db.prepare("UPDATE ledger SET day='2000-01-01' WHERE id=?").run(a.id);
+    assert.ok(a.finish({ input_tokens: 200, output_tokens: 500 }) > 0);
+    assert.equal(budgetStatus({}, root).estimatedAndHeldUsd, 0);
+    assert.equal(db.prepare("SELECT attempt FROM ledger_sources WHERE id=?").get(a.id).attempt, 2);
+  } finally { db.close(); }
 });
 
 test("Project grants are exact. Relay denial covers descendants", t => {

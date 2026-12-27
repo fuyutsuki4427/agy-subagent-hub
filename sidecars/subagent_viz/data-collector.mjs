@@ -1496,13 +1496,29 @@ export function createCodexVizCollector(env = process.env) {
     }
   }
 
+  function relayAllowed(flow) {
+    if (flow.relayBlocked || !flow.jobIds?.length) return false;
+    return flow.jobIds.every(id => {
+      const record = stateStore.getJob(id);
+      return record && !record.dataPolicy && !deniesRelay(policy, record.originRepoRoot || record.cwd);
+    });
+  }
+
+  function translationCheck(flows) {
+    return () => {
+      const settings = loadSettings();
+      if (settings.metadataOnly || settings.translationDisabled || !flows.every(relayAllowed))
+        throw Error("Project policy forbids relay translation");
+    };
+  }
+
   const observer = createObserver({
     client, busy: relayBusy,
     cacheFile: path.join(path.dirname(paths.settingsFile), 'luna-observer-v1.json'),
     allowed(flow) {
       const settings = loadSettings();
       const project = settings.projects[flow.projectKey];
-      return !settings.metadataOnly && !settings.translationDisabled && !flow.relayBlocked &&
+      return !settings.metadataOnly && !settings.translationDisabled && relayAllowed(flow) &&
         !!flow.projectKey && (settings.alwaysObserver || project?.observer === true) &&
         (styles.includes(project?.style) ? project.style : '轻松') === flow.style;
     },
@@ -1668,6 +1684,7 @@ export function createCodexVizCollector(env = process.env) {
         const merged = {
           jobId: pJob.jobId,
           batchId: pJob.batchId,
+          dataPolicy: pJob.dataPolicy,
           stepId: pJob.stepId,
           phase: pJob.phase,
           queuedAt: pJob.queuedAt,
@@ -2304,7 +2321,7 @@ export function createCodexVizCollector(env = process.env) {
       const roots = new Set(turns.map((turn) => turn.originRepoRoot || turn.cwd).filter(Boolean).map((root) => normalizeCwdKey(root)));
       const projectKey = roots.size === 1 ? createHash('sha256').update([...roots][0]).digest('hex').slice(0, 24) : null;
       const preferences = projectKey && projects[projectKey] || {};
-      const relayBlocked = turns.some(turn => deniesRelay(policy, turn.originRepoRoot || turn.cwd));
+      const relayBlocked = turns.some(turn => turn.dataPolicy || deniesRelay(policy, turn.originRepoRoot || turn.cwd));
 
       const canRelay = !!projectKey && !relayBlocked && !settings.metadataOnly && !settings.translationDisabled;
       const observerEnabled = canRelay && (settings.alwaysObserver || preferences.observer === true);
@@ -2564,19 +2581,19 @@ export function createCodexVizCollector(env = process.env) {
     }
     texts.push(...stepTexts);
 
-    const res = await translator.translateTexts(texts);
+    const res = await translator.translateTexts(texts, translationCheck([targetFlow]));
     return { ok: true, flowId: targetFlow.id, jobId: targetFlow.jobId, ...res };
   }
 
   async function translateSnippets({ conversationId = '', scope = 'all', limit = 20, flowIds } = {}) {
     const overview = translationOverview(conversationId, scope);
     const selected = flowIds === undefined ? null : new Set(flowIds);
-    const snippets = overview.threads
+    const flows = overview.threads
       .filter((thread) => !thread.relayBlocked && (!selected || selected.has(thread.id)))
       .slice(0, Math.max(0, Math.min(limit, 20)))
-      .filter((thread) => thread.prompt && !thread.promptZh && !thread.snippetZh)
-      .map((thread) => thread.prompt.replace(/\s+/g, ' ').slice(0, 120));
-    return { ok: true, mode: 'snippets', ...await translator.translateTexts(snippets) };
+      .filter((thread) => thread.prompt && !thread.promptZh && !thread.snippetZh);
+    const snippets = flows.map((thread) => thread.prompt.replace(/\s+/g, ' ').slice(0, 120));
+    return { ok: true, mode: 'snippets', ...await translator.translateTexts(snippets, translationCheck(flows)) };
   }
 
   function enrichStrataWithRuntime(localStrata) {

@@ -241,6 +241,7 @@ function sanitizePersistedJob(raw) {
   return {
     jobId: raw.jobId,
     hubVersion: typeof raw.hubVersion === "string" ? raw.hubVersion : null,
+    dataPolicy: raw.dataPolicy ?? null,
     recordVersion: Number.isInteger(raw.recordVersion) ? raw.recordVersion : null,
     requestedModel: typeof raw.requestedModel === "string" ? raw.requestedModel : null,
     batchId: typeof raw.batchId === "string" && raw.batchId ? raw.batchId : null,
@@ -263,7 +264,8 @@ function sanitizePersistedJob(raw) {
     verificationMode: typeof raw.verificationMode === "string" ? raw.verificationMode : undefined,
     attempts: Array.isArray(raw.attempts) ? raw.attempts.slice(0, 3)
       .filter(a => a && typeof a.model === "string" && typeof a.route === "string")
-      .map(({ start, end, model, route, status, tokens }) => ({ start, end, model, route, status, tokens })) : undefined,
+      .map(({ start, end, model, route, status, tokens, effort, reason, usage, ledgerId, estimate, estimatedCostUsd }) =>
+        ({ start, end, model, route, status, tokens, effort, reason, usage, ledgerId, estimate, estimatedCostUsd })) : undefined,
     outputSnapshot: typeof raw.outputSnapshot === "string" ? raw.outputSnapshot : null,
     snapshotSources: Array.isArray(raw.snapshotSources) ? raw.snapshotSources.slice(0, 12) : [],
     seedTree: typeof raw.seedTree === "string" ? raw.seedTree : null,
@@ -328,6 +330,7 @@ function sanitizePersistedSession(raw) {
     model: typeof raw.model === "string" && raw.model ? raw.model : null,
     route: typeof raw.route === "string" && raw.route ? raw.route : null,
     requestedModel: typeof raw.requestedModel === "string" ? raw.requestedModel : null,
+    dataPolicy: raw.dataPolicy ?? null,
     requestedRoute: typeof raw.requestedRoute === "string" ? raw.requestedRoute : null,
     routeReason: typeof raw.routeReason === "string" ? raw.routeReason : null,
     sandbox: typeof raw.sandbox === "string" ? raw.sandbox : "read-only",
@@ -981,29 +984,44 @@ export function createStateStore({ dataDir }) {
     return recovered;
   };
 
-  const getCrossProcessSubscriptionReservation = () => {
+  const getCrossProcessSubscriptionReservation = (excludeJobId = null, sampledAtMs) => {
     if (!fs.existsSync(dbPath)) {
       return { activeJobs: 0, estimated5hPct: 0, estimatedWeeklyPct: 0 };
     }
     let activeJobs = 0;
     let estimated5hPct = 0;
     let estimatedWeeklyPct = 0;
+    let pending5hPct = 0;
+    let pendingWeeklyPct = 0;
     withCoordinatorDb(dbPath, (db) => {
       const rows = db.prepare(`SELECT owner_pid, owner_instance_id,
         json_extract(data_json, '$.routeEstimate.estimated5hPct') AS five_hour,
         json_extract(data_json, '$.routeEstimate.estimatedWeeklyPct') AS weekly
-        FROM jobs WHERE status = 'running' AND route = 'subscription'`).all();
+        FROM jobs WHERE status = 'running' AND route = 'subscription' AND job_id IS NOT ?`).all(excludeJobId);
       for (const row of rows) {
         if (row.owner_pid && !isOwnerAlive(row.owner_pid, row.owner_instance_id)) continue;
         activeJobs += 1;
         estimated5hPct += Number(row.five_hour || 0);
         estimatedWeeklyPct += Number(row.weekly || 0);
       }
+      // A peer may still hold a quota snapshot taken before an earlier attempt ended.
+      if (Number.isFinite(sampledAtMs)) {
+        const pending = db.prepare(`SELECT a.value AS sample FROM jobs j, json_each(j.data_json,'$.attempts') a
+          WHERE j.updated_at_ms >= ? AND json_extract(a.value,'$.route')='subscription'
+          AND json_extract(a.value,'$.end') > ? AND (j.status!='running' OR j.job_id IS ?
+            OR a.key < json_array_length(j.data_json,'$.attempts') - 1)`).all(sampledAtMs, sampledAtMs, excludeJobId);
+        for (const row of pending) {
+          const estimate = JSON.parse(row.sample).estimate;
+          pending5hPct += estimate?.estimated5hPct ?? 0;
+          pendingWeeklyPct += estimate?.estimatedWeeklyPct ?? 0;
+        }
+      }
     });
     return {
       activeJobs,
-      estimated5hPct: Math.round(estimated5hPct * 10) / 10,
-      estimatedWeeklyPct: Math.round(estimatedWeeklyPct * 10) / 10,
+      ...(pending5hPct ? { pending5hPct, pendingWeeklyPct } : {}),
+      estimated5hPct: Math.round((estimated5hPct + pending5hPct) * 10) / 10,
+      estimatedWeeklyPct: Math.round((estimatedWeeklyPct + pendingWeeklyPct) * 10) / 10,
     };
   };
 
@@ -1030,6 +1048,7 @@ export function createStateStore({ dataDir }) {
       cwd: record.cwd ?? null,
       model: record.model ?? null,
       lastUsedAt: record.lastUsedAt ?? now,
+      dataPolicy: record.dataPolicy ?? null,
       turnCount: Number(record.turnCount || Math.floor((record.messages?.length || 0) / 2)) || 1,
       approxChars: Array.isArray(record.messages)
         ? record.messages.reduce((sum, m) => sum + String(m?.content ?? "").length, 0)
@@ -1140,6 +1159,7 @@ export function createStateStore({ dataDir }) {
       worktreeBase: artifact.worktreeBase ?? null,
       diffStat: typeof artifact.diffStat === "string" ? artifact.diffStat : "",
       changedFiles: Array.isArray(artifact.changedFiles) ? artifact.changedFiles : [],
+      dataPolicy: artifact.dataPolicy ?? null,
       finalMessage: typeof artifact.finalMessage === "string" ? artifact.finalMessage : "",
       complete: artifact.complete !== false,
       usableAsInput: artifact.usableAsInput !== false,

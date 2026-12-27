@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
 import { createStateStore } from "./state-store.mjs";
@@ -203,5 +205,86 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
         }
       }
     } finally { await Promise.all([client.close(), peer.close()]); }
+  });
+
+  await test("Astra authorization, fresh replacement reservation and restricted handoffs across MCP instances", async () => {
+    const { cwd, start, store } = await fixture("route-attempts");
+    const env = { CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA: "true" };
+    const denied = await start({ ...env, CODEX_ASTRA_HIGH_ALLOWED: "false" });
+    const approved = await start(env);
+    const dispatch = { cwd, model: "sol", prompt: "[MOCK_BLOCK]", autoEscalate: true };
+    const idOf = result => result.content[0].text.match(/Job: ([\da-f-]+)/)?.[1];
+    try {
+      for (const tool of ["subagent_quota", "subagent_review", "subagent_delegate"]) {
+        const high = await denied.callTool(tool, { cwd, model: "astra", reasoningEffort: "high", prompt: "approval" });
+        assert.match(high.content[0].text, /Astra authorization/);
+      }
+      const implicit = await denied.callTool("subagent_quota", { cwd, taskType: "complex" });
+      assert.equal(implicit.structuredContent.model, "gpt-6.2-sol");
+      assert.match(implicit.structuredContent.modelSelection, /kept_sol/);
+      const blocked = await denied.callTool("subagent_delegate", dispatch);
+      assert.match(blocked.content[0].text, /Astra authorization/);
+      assert.equal(store.getJob(idOf(blocked)).attempts.length, 1);
+      const asyncJob = await approved.callTool("subagent_delegate", { ...dispatch, waitMs: 0, prompt: "[SLOW] [MOCK_BLOCK]" });
+      const { jobId } = JSON.parse(asyncJob.content[0].text);
+      for (let i = 0; i < 150 && store.getJob(jobId)?.attempts?.length !== 2; i++) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+      const peer = await denied.callTool("subagent_quota", { cwd, model: "sol", forceRefresh: true });
+      assert.equal(peer.structuredContent.quota.inFlight5hPct, 8.4);
+      const tight = await start({ ...env, MOCK_PRIMARY_USED: "77" });
+      try {
+        const concurrent = await tight.callTool("subagent_quota", { cwd, model: "sol", forceRefresh: true });
+        assert.equal(concurrent.structuredContent.channel, "relay");
+        assert.equal(concurrent.structuredContent.quota.inFlightWeeklyPct, 1.8);
+      } finally { await tight.close(); }
+      const result = await approved.callTool("subagent_wait", { jobId, waitMs: 20000 });
+      assert.equal(result.isError, false, result.content[0].text);
+      store.patchJobsByPredicate(j => j.jobId === jobId, j => { j.observedConversationId = "observed"; });
+      const attempts = store.getJob(jobId).attempts;
+      assert.deepEqual(attempts.map(a => [a.effort, a.estimate.estimated5hPct, a.estimate.estimatedWeeklyPct]),
+        [["medium", 5.4, 1.2], ["high", 8.4, 1.8]]);
+      assert.ok(attempts.every(a => a.usage.inputTokens > 0 && a.end >= a.start && a.reason));
+      const restricted = await denied.callTool("subagent_delegate", { cwd, prompt: "private", dataPolicy: "no-relay" });
+      const upstreamJobIds = [jobId, idOf(restricted)];
+      assert.equal(store.getJobArtifact(upstreamJobIds[1]).dataPolicy, "no-relay");
+      for (const tool of ["subagent_review", "subagent_delegate"]) {
+        const refused = await approved.callTool(tool, { cwd, prompt: "review", upstreamJobIds, route: "relay" });
+        assert.match(refused.content[0].text, /forbids relay/);
+      }
+      const local = await denied.callTool("subagent_delegate", { cwd, prompt: "private", dataPolicy: "local-only" });
+      assert.match(local.content[0].text, /Local-only/);
+      const review = await approved.callTool("subagent_review", { cwd, route: "relay" });
+      assert.equal(review.isError, false, review.content[0].text);
+      const saved = store.getJob(idOf(review)).attempts[0];
+      assert.ok(saved.ledgerId && saved.usage && saved.estimatedCostUsd > 0);
+    } finally {
+      await Promise.all([approved.close(), denied.close()]);
+    }
+  });
+
+  await test("Standalone review CLI records the same Plus decision and sends exec --json", async () => {
+    const { cwd, dataDir, store } = await fixture("cli");
+    fs.writeFileSync(path.join(cwd, "app-server"),
+      'process.argv.push("--mock-app-server"); import(' + JSON.stringify(new URL("./test-subagent-hub.mjs", import.meta.url).href) + ');');
+    fs.writeFileSync(path.join(cwd, "exec"), [
+      'const fs = require("node:fs");',
+      'fs.writeFileSync("argv.json", JSON.stringify(process.argv.slice(2)));',
+      'process.stdin.resume();',
+      'console.log(JSON.stringify({type:"item.completed",item:{type:"agent_message",text:"Recorded"}}));',
+      'console.log(JSON.stringify({type:"turn.completed",usage:{input_tokens:110,output_tokens:10}}));',
+    ].join("\n"));
+    const runner = fileURLToPath(new URL("./codex-runner.mjs", import.meta.url));
+    const args = [runner, "review", "--cwd", cwd, "--model", "sol", "--route", "subscription", "--prompt", "Review"];
+    const env = { ...process.env, ...mockEnv, TMP: cwd, TEMP: cwd, TMPDIR: cwd, SUBAGENT_HUB_DATA_DIR: dataDir,
+      CODEX_EXE_PATH: process.execPath, CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA: "true", CODEX_ASTRA_HIGH_ALLOWED: "false" };
+    const raw = execFileSync(process.execPath, args, { cwd, env, timeout: 20000, encoding: "utf8", windowsHide: true });
+    const res = JSON.parse(raw);
+    assert.equal(res.routing.model, "gpt-6.3-astra");
+    assert.ok(JSON.parse(fs.readFileSync(path.join(cwd, "argv.json"))).includes("--json"));
+    const record = store.getJob(res.routing.jobId);
+    assert.equal(record.attempts[0].usage.inputTokens, 110);
+    assert.equal(record.attempts[0].usage.cachedInputTokens, null);
+    assert.equal(store.getCrossProcessSubscriptionReservation().activeJobs, 0);
   });
 }

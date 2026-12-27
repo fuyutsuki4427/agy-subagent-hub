@@ -1107,6 +1107,21 @@ await test("Sidecar translation uses relay Luna for local, Plus, mixed and filte
     assert.ok(paths.every((url) => url === "/v1/responses"));
     assert.ok(calls.every((call) => call.stream === true && call.model === "my-codex/gpt-6-luna" && call.reasoning.effort === "low"));
     assert.ok(collector.collect().threads.every((flow) => flow.promptZh?.startsWith("[云端译]")));
+    collector.saveSettings({ alwaysObserver: true, autoTranslate: true });
+    const sent = calls.length;
+    for (const dataPolicy of ["local-only", "no-relay"]) {
+      store.patchJobsByPredicate(j => j.jobId === "local", j => {
+        j.dataPolicy = dataPolicy;
+        j.prompt = "Keep this revised task private even when translation is on";
+      });
+      const flow = collector.collect().threads.find(f => f.id === mixed.id);
+      assert.equal(flow.relayBlocked, true);
+      assert.equal(flow.observerEnabled, false);
+      assert.throws(() => collector.observe({ action: "digest", flowId: flow.id, projectKey }), /禁止/);
+      await assert.rejects(collector.translateJob({ flowId: flow.id }), /forbids/);
+      assert.equal((await collector.translateSnippets({ flowIds: [flow.id] })).translatedCount, 0);
+      assert.equal(calls.length, sent);
+    }
   });
 }));
 

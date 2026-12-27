@@ -325,6 +325,7 @@ export function createSessionRegistry({ initialRecords = [], onChange } = {}) {
       route: raw.route ?? inferChannelFromModelId(raw.model ?? DEFAULT_MODEL),
       requestedModel: raw.requestedModel ?? null,
       requestedRoute: raw.requestedRoute ?? null,
+      dataPolicy: raw.dataPolicy ?? null,
       routeReason: raw.routeReason ?? null,
       sandbox: raw.sandbox ?? "read-only",
       lastUsedAt: raw.lastUsedAt ?? new Date().toISOString(),

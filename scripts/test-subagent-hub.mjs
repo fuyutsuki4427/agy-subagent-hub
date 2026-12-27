@@ -1495,7 +1495,7 @@ if (process.argv.includes("--mock-app-server")) {
       model: "astra",
       reasoningEffort: "high",
       quota: { ...plusHealthyQuota, primary: { usedPercent: 88, remainingPercent: 12, windowMinutes: 300 } },
-      config: cfg,
+      config: { ...cfg, allowAstraHigh: true },
     });
     assert.equal(astraLowQuota.channel, "relay");
     assert.equal(astraLowQuota.model, ASTRA_RELAY_MODEL);
@@ -1515,6 +1515,7 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(solHealthy.reason, "plus_subscription_sufficient");
 
     const upgradedCfg = resolveRoutingConfig({
+      CODEX_ASTRA_HIGH_ALLOWED: "true",
       CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA: "true",
       CODEX_QUOTA_RESERVE_5H_PCT: "10",
       CODEX_QUOTA_RESERVE_WEEKLY_PCT: "5",
@@ -2208,6 +2209,7 @@ ${cargo}"`;
     git(["commit", "-m", "initial commit"]);
 
     const mockEnv = {
+      CODEX_ASTRA_HIGH_ALLOWED: "true",
       ...gitEnv,
       SUBAGENT_HUB_DATA_DIR: tmpDataDir,
       SUBAGENT_WORKTREE_DIR: path.join(integrationRoot, "worktrees"),
@@ -3394,6 +3396,7 @@ ${cargo}"`;
       const slowWriteJson = JSON.parse(slowWrite.content[0].text);
       assert.equal(slowWriteJson.status, "running");
 
+      fs.mkdirSync(path.join(tmpGitDir, "sub"), { recursive: true });
       const collidingWrite = await client.callTool("subagent_delegate", {
         prompt: "Should be rejected by repo write mutex",
         cwd: path.join(tmpGitDir, "sub"),

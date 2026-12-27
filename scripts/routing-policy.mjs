@@ -249,6 +249,7 @@ export function resolveRoutingConfig(env = process.env) {
       parseBoundedNumber(env?.CODEX_QUOTA_PREFLIGHT_MAX_AGE_MS, DEFAULT_PREFLIGHT_MAX_AGE_MS, 0, 300_000)
     ),
     allowedSubscriptionPlans: allowedSubscriptionPlans.length > 0 ? allowedSubscriptionPlans : ["plus"],
+    allowAstraHigh: /^(1|true|yes|on)$/i.test(String(env?.CODEX_ASTRA_HIGH_ALLOWED ?? "")),
     subscriptionSolUpgradeToAstra: fileSetting === undefined
       ? (env?.CODEX_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA === undefined
         ? DEFAULT_SUBSCRIPTION_SOL_UPGRADE_TO_ASTRA
@@ -257,8 +258,13 @@ export function resolveRoutingConfig(env = process.env) {
   };
 }
 
-export function resolveSubscriptionModel(spec, config = resolveRoutingConfig()) {
-  if (config?.subscriptionSolUpgradeToAstra && spec?.family === "sol") return ASTRA_SUBSCRIPTION_MODEL;
+export function astraEffortAllowed(effort, config) {
+  return config.allowAstraHigh === true || !["high", "xhigh", "max", "ultra"].includes(String(effort).toLowerCase());
+}
+
+export function resolveSubscriptionModel(spec, config = resolveRoutingConfig(), effort = "medium") {
+  if (config.subscriptionSolUpgradeToAstra && spec.family === "sol" && astraEffortAllowed(effort, config))
+    return ASTRA_SUBSCRIPTION_MODEL;
   return spec?.officialModel ?? spec?.relayModel;
 }
 
@@ -630,6 +636,9 @@ export function decideTaskRoute({
   const profile = taskProfile({ model, taskType, kind, preset, route: requestedRoute });
   reasoningEffort ??= profile.effort;
   const spec = parseModelRequest(profile.model);
+  if (spec.isAstra && !astraEffortAllowed(reasoningEffort, config)) {
+    throw Error("[Astra authorization] High or higher requires host approval (CODEX_ASTRA_HIGH_ALLOWED).");
+  }
   if (spec.family === "luna") {
     if (requestedRoute === "local" || requestedRoute === "subscription") {
       throw new Error(`Luna is relay-only. Use route="auto" or route="relay" instead of "${requestedRoute}".`);
@@ -679,6 +688,8 @@ export function decideTaskRoute({
     primaryResetsAt: quota?.primary?.resetsAt ?? null,
     secondaryResetsAt: quota?.secondary?.resetsAt ?? null,
     inFlightJobs,
+    pending5hPct: round1(inFlightReservation?.pending5hPct),
+    pendingWeeklyPct: round1(inFlightReservation?.pendingWeeklyPct),
     inFlight5hPct,
     inFlightWeeklyPct,
     effectiveRemaining5hPct,
@@ -757,10 +768,12 @@ export function decideTaskRoute({
   }
 
   const canUseSubscription = requestedRoute !== "relay" && spec.explicitChannel !== "relay";
-  const effectiveSubscriptionModel = canUseSubscription ? resolveSubscriptionModel(spec, config) : spec.officialModel;
+  const effectiveSubscriptionModel = canUseSubscription ? resolveSubscriptionModel(spec, config, reasoningEffort) : spec.officialModel;
+  const selectionNote = spec.family === "sol" && config.subscriptionSolUpgradeToAstra && !astraEffortAllowed(reasoningEffort, config)
+    ? { modelSelection: "kept_sol_high_without_astra_authorization" } : {};
   const estimate = estimateTaskQuotaCost(
     {
-      family: canUseSubscription && config.subscriptionSolUpgradeToAstra && spec.family === "sol" ? "astra" : spec.family,
+      family: effectiveSubscriptionModel === ASTRA_SUBSCRIPTION_MODEL ? "astra" : spec.family,
       reasoningEffort,
       sandbox,
       preset,
@@ -867,6 +880,7 @@ export function decideTaskRoute({
       return {
         channel: "subscription",
         model: effectiveSubscriptionModel,
+      ...selectionNote,
         requestedModel: spec.requested,
         requestedRoute,
         preferredOfficialModel: effectiveSubscriptionModel,
@@ -907,6 +921,7 @@ export function decideTaskRoute({
     return {
       channel: "subscription",
       model: effectiveSubscriptionModel,
+      ...selectionNote,
       requestedModel: spec.requested,
       requestedRoute,
       preferredOfficialModel: effectiveSubscriptionModel,
@@ -928,6 +943,7 @@ export function decideTaskRoute({
     return {
       channel: "subscription",
       model: effectiveSubscriptionModel,
+      ...selectionNote,
       requestedModel: spec.requested,
       requestedRoute,
       preferredOfficialModel: effectiveSubscriptionModel,

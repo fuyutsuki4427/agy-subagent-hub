@@ -51,10 +51,12 @@ export function createQuotaCache({ dataDir, fetcher, ttlMs = DEFAULT_TTL_MS } = 
     const refreshGeneration = generation;
     const refresh = Promise.resolve().then(async () => {
       try {
+        const sampledAtMs = Date.now();
         const fresh = await fetcher();
         if (refreshGeneration !== generation) return latestRefresh ?? refreshLive();
         const normalized = {
           ...(fresh && typeof fresh === "object" ? fresh : { available: false, mode: "unavailable" }),
+          sampledAtMs,
           fetchedAt: typeof fresh?.fetchedAt === "number" ? fresh.fetchedAt : Math.floor(Date.now() / 1000),
           cached: false,
           stale: false,

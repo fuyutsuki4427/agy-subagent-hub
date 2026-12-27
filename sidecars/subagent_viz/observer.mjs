@@ -126,7 +126,7 @@ export function createObserver({ client, cacheFile, allowed, busy, now = Date.no
       tickets.delete(old.id);
     }
     const facts = evidence(flow, asking ? data.jobId : null);
-    const scope = { id: flow.id, projectKey: flow.projectKey, style: flow.style };
+    const scope = { id: flow.id, projectKey: flow.projectKey, style: flow.style, jobIds: flow.jobIds };
     const ticket = {
       id: randomUUID(), key: asking ? null : key, flow: scope, created: now(),
       controller: new AbortController(), status: 'running', text: '',
@@ -142,7 +142,7 @@ export function createObserver({ client, cacheFile, allowed, busy, now = Date.no
       input: asking ? { ...facts, question } : facts,
       stream: asking, signal, maxTokens: asking ? 900 : 2400,
       onDelta: asking ? text => { ticket.text = text.slice(0, 5000); } : undefined,
-      check: () => check(scope),
+      source: asking ? 'question' : 'observer', check: () => check(scope),
     }).then(({ content }) => {
       if (signal.aborted || !allowed(scope)) return;
       if (asking) ticket.text = content.trim().slice(0, 5000);

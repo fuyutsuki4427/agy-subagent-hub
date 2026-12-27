@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.11.1)
+# AGY Subagent Hub (`subagent-hub` v4.12.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,12 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.12.0 实际模型授权、额度与数据用途
+
+订阅 Sol 默认可升级到 Astra medium。Astra high 及以上需要宿主设置 `CODEX_ASTRA_HIGH_ALLOWED=true`。未授权的复杂任务保留 Sol high，明确指定的 Astra 高档请求会提示授权。技术重试会刷新额度，在共享锁内重新预占。使用 `subagent_sessions` 查看实际模型、分次用量及关联账本。窗口变化属于账户观察值。
+
+`route` 指定执行渠道。要求整项任务禁止中转时加 `dataPolicy:"no-relay"`，仅本地任务用 `route:"local", dataPolicy:"local-only"`。CLI 对应 `--data-policy`。限制随会话、工件和批次传递，同时约束翻译和 Luna 观察。
 
 ## 4.11.1 中断保护与指定测试验收
 
