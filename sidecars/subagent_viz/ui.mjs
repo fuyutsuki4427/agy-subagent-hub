@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { createDashboard } from './dashboard-ui.mjs';
 
-export const UI_VERSION = 28;
+export const UI_VERSION = 29;
 const dashboardCss = readFileSync(new URL('./dashboard.css', import.meta.url), 'utf8');
 
 export function buildUiHtml() {
@@ -2118,9 +2118,9 @@ export function buildUiHtml() {
           if (!msg) {
             if (payload.action === 'integrate_worktree') {
               if (payload.mode === 'check') {
-                msg = data.noop
+                msg = data.canApply !== true ? '尚未确认合入资格，请检查交付和测试证据' : data.noop
                   ? 'Worktree 无新增改动'
-                  : ('冲突检测通过：可安全合入 ' + (data.changedFiles?.length || 0) + ' 个文件' + (data.threeWayRequired ? '（3-way）' : ''));
+                  : ('检查通过，可合入 ' + (data.changedFiles?.length || 0) + ' 个文件' + (data.threeWayRequired ? '（3-way）' : ''));
               } else {
                 msg = data.noop
                   ? 'Worktree 无新增改动'
@@ -2542,6 +2542,15 @@ export function buildUiHtml() {
           if (routeNoticeText) {
             topSysPills.push('<div class="chat-sys-row"><span class="chat-sys-pill">⚡ ' + esc(routeNoticeText) + '</span></div>');
           }
+          const failureLabels = { environment: '验证环境缺失', scope: '写入越界', test_failed: '测试失败',
+            delivery: '交付缺项', verification: '验证证据不足', input_integrity: '临时依赖有改动',
+            snapshot_changed: '复验期间文件有改动', execution: '执行失败' };
+          if (sel.failureKind && !sel.ok) {
+            topSysPills.push('<div class="chat-sys-row"><span class="chat-sys-pill warn">' + esc(failureLabels[sel.failureKind] || sel.failureKind) + '</span></div>');
+          }
+          if (sel.unreadChars > 0) {
+            topSysPills.push('<div class="chat-sys-row"><span class="chat-sys-pill warn">主模型待续读 ' + esc(sel.unreadChars) + ' 字符</span></div>');
+          }
           if ((sel.scopeViolationsCount || 0) > 0) {
             topSysPills.push('<div class="chat-sys-row"><span class="chat-sys-pill warn">⚠ 检测到 ' + sel.scopeViolationsCount + ' 处写范围越界提示</span></div>');
           }
@@ -2737,7 +2746,7 @@ export function buildUiHtml() {
           ? '<button type="button" class="danger-btn" data-cancel-job="' + esc(cancelTargetId) + '" ' + (cancelBusy ? 'disabled' : '') + '>' + esc(cancelLabel) + '</button>'
           : '') +
         (wtTargetId
-          ? '<button type="button" class="mini-btn" data-integrate-wt-check="' + esc(wtTargetId) + '" ' + (wtCheckBusy ? 'disabled' : '') + ' title="使用临时索引无损检测补丁能否应用到主仓">' + (wtCheckBusy ? '检测中...' : '检测冲突') + '</button>' +
+          ? '<button type="button" class="mini-btn" data-integrate-wt-check="' + esc(wtTargetId) + '" ' + (wtCheckBusy ? 'disabled' : '') + ' title="使用临时索引无损检测补丁能否应用到主仓">' + (wtCheckBusy ? '检测中...' : '检查合入') + '</button>' +
             '<button type="button" class="mini-btn' + (wtApplyConfirm ? ' active' : '') + '" data-integrate-wt-apply="' + esc(wtTargetId) + '" ' + (wtApplyBusy ? 'disabled' : '') + ' title="将隔离 Worktree 改动安全合入主仓工作区">' + (wtApplyBusy ? '合入中...' : (wtApplyConfirm ? '确认合入主仓?' : '合入主仓')) + '</button>' +
             '<button type="button" class="danger-btn" data-clean-wt-job="' + esc(wtTargetId) + '" ' + (wtBusy ? 'disabled' : '') + '>' + (wtBusy ? '清理中...' : (wtCleanConfirm ? '确认强删?' : '清理 Worktree')) + '</button>'
           : '');

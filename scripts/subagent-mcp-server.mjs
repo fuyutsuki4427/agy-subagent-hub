@@ -1,5 +1,6 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
-import { loadPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
+import { prepareInputs } from "./worktree-environment.mjs";
+import { loadPolicy, projectGrant, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { setTimeout as delayRetry } from "node:timers/promises";
 import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
 import { createRecoveryTracker } from "./command-diagnostics.mjs";
@@ -108,6 +109,7 @@ import {
   buildScopePolicy,
   composeGuardedPrompt,
   isCargoBuild,
+  classifyTestCommand,
   createVerificationTracker,
   estimateMagpieCostUsd,
   evaluatePathScope,
@@ -190,7 +192,8 @@ function jobTokenUsage(usage) {
 }
 
 const WRITER_HINT = "Continue independent work now. Do not poll or run waitCommand alongside edits. At a milestone collect with waitMs:0. Only when blocked, use blocked:true with waitMs:60000 or waitCommand, then collect with waitMs:0. Never redispatch.";
-const waitHint = (writer) => writer ? WRITER_HINT :
+const SCOUT_HINT = "Do independent work first. Collect all IDs at a milestone with waitMs:0. Only when blocked use blocked:true, mode:all and waitMs:60000. Follow unread pages. Never redispatch.";
+const waitHint = (writer, scouts) => writer ? WRITER_HINT : scouts ? SCOUT_HINT :
   "For short groups wait with mode:all. For background jobs use waitCommand only when idle. Exit 0 or 2: collect with waitMs:0. Continue only runningJobs. Never redispatch.";
 
 const WAIT_MS_PROPERTY = {
@@ -210,7 +213,7 @@ const executionOptions = {
 const TOOLS = [
   {
     name: "subagent_scout",
-    description: "One read-only scope, frontend or backend. Terra medium, complex high. Split independent questions via subagent_batch with preset=scout. Reuse citations and check gaps selectively.",
+    description: "One read-only scope. Use waitMs:0 while independent work remains. Terra medium, complex high. Split independent questions via subagent_batch with preset=scout. Reuse citations and check gaps selectively.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["cwd", "prompt"],
       properties: {
@@ -259,6 +262,7 @@ const TOOLS = [
         },
         worktreePolicy: { type: "string", enum: ["required", "preferred", "off"], description: "Only preferred permits an explicit direct-write fallback when no Git HEAD exists." },
         ...delegateOptions,
+        verifyOnly: { type: "boolean", description: "Retest unchanged edits via continueJobId. Requires strict targeted test commands." },
         continueJobId: { type: "string", description: "Reuse settings. For [Scope recovery] append only approved listed files to allowedPaths in order." },
         strictVerification: { type: "boolean", description: "Require successful test evidence, including a red-to-green pair for tdd-hardening, before integration." },
         protectUi: {
@@ -483,7 +487,7 @@ const TOOLS = [
           description: "When jobIds has multiple items: 'all' waits until every job settles (within waitMs); 'any' returns as soon as at least one job settles.",
         },
         waitMs: WAIT_MS_PROPERTY,
-        blocked: { type: "boolean", description: "True only if no independent work remains. Otherwise long writer waits return immediately." },
+        blocked: { type: "boolean", description: "True only if no independent work remains. Otherwise long writer and scout waits return immediately." },
         steer: {
           type: "string",
           description:
@@ -679,7 +683,7 @@ const TOOLS = [
           enum: ["check", "apply", "cherry-pick"],
           default: "check",
           description:
-            "'check' runs a non-destructive dry-run conflict & 3-way check; 'apply' applies all tracked, untracked, and committed worktree changes since worktreeBase into originRepoRoot; 'cherry-pick' cherry-picks committed revisions onto originRepoRoot.",
+            "'check' returns canApply, blockers and a non-destructive Git conflict & 3-way check; 'apply' applies all tracked, untracked, and committed worktree changes since worktreeBase into originRepoRoot; 'cherry-pick' cherry-picks committed revisions onto originRepoRoot.",
         },
         cleanupAfter: {
           type: "boolean",
@@ -977,11 +981,11 @@ const TOOLS = [
 const shortHelp = {
   subagent_delegate: "Use subagent_scout before bulk reads. Background writer: waitMs:0, deliverables for required changes. Continue independent work.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
-  subagent_batch: "Gemini chooses 1-8 concurrent scopes. Use {cwd,maxConcurrency,waitMs:60000,tasks:[{id,preset:\"scout\",prompt}]} for independent facts. Review only on request. Isolate writers.",
-  subagent_wait: "Work independently first. Check at milestones with waitMs:0. For long writer waits set blocked:true only at a dependency. Continue only runningJobs.",
+  subagent_batch: "Gemini chooses 1-8 concurrent scopes. Use {cwd,maxConcurrency,waitMs:0,tasks:[{id,preset:\"scout\",prompt}]} for independent facts. Review only on request. Isolate writers.",
+  subagent_wait: "Work independently first. Check at milestones with waitMs:0. Long scout/writer waits require blocked:true. Follow unread/readWith until remainingChars=0.",
   subagent_sessions: "Inspect jobs, sessions and queue without inference.",
   subagent_trace: "Page job events and evidence.",
-  subagent_worktree_integrate: "Check then apply a verified worktree. Inspect conflicts before cleanup.",
+  subagent_worktree_integrate: "Check canApply and blockers before apply. clean covers Git only. Retain failed edits for continuation.",
   subagent_worktree_cleanup: "Remove an inspected worktree. Force may discard edits.",
   subagent_review: "Read-only Git audit. Zero bugs is valid. Use auditContext for focused rechecks. Sol medium, critical-review Astra medium.",
   subagent_quota: "Estimate routing and remaining quota. brief omits detailed telemetry.",
@@ -1141,6 +1145,7 @@ function continuationPolicy(args) {
   const scope = [args.allowedPaths, args.forbiddenPaths, args.allowUiPaths, args.protectUi !== false,
     args.onViolation, args.contractFiles, args.verificationMode ?? "auto", args.verificationCommands,
     args.preset ?? "default", args.strictVerification === true, args.networkAccess === true, args.extraWriteRoots];
+  if (args.requiredInputs?.length) scope.push({ requiredInputs: args.requiredInputs });
   if (args.deliverables) scope.push(args.deliverables.map(({ path, added }) => [path, added]));
   return createHash("sha256").update(JSON.stringify(scope)).digest("hex");
 }
@@ -1809,6 +1814,9 @@ function createServer() {
     scopeViolationsTotal: job.scopeViolations?.length ?? 0,
     verificationSignal: job.verificationSignal ?? null,
     delivery: job.delivery ?? null,
+    failureKind: job.failureKind,
+    environment: job.environment,
+    verifyOnly: job.verifyOnly,
     prompt: process.env.SUBAGENT_STORE_PROMPTS !== "false" && job.prompt ? job.prompt.slice(0, 16_000) : null,
     error: job.error ?? null,
     liveThinkingSummary: job.liveThinkingSummary ?? null,
@@ -2032,6 +2040,13 @@ function createServer() {
       appendTrace(job, traceType, traceText, nowIso, evt.diagnostic);
       if (evt.kind === "commandExecution" && evt.phase === "completed" && job.verificationTracker) {
         if (evt.commandResult) {
+          const test = classifyTestCommand(evt.commandResult.command);
+          if (test.isTest && !test.ambiguousChained) {
+            job.environmentFailure = evt.commandResult.outcome !== "exit=0" &&
+              /ENOENT|(?:ERR_)?MODULE_NOT_FOUND|cannot find (?:module|package)|ModuleNotFoundError|FileNotFoundError|No module named|command not found|not recognized as (?:a|the) name/i.test(evt.diagnostic?.summary ?? "");
+            if (job.requiredTests && evt.commandResult.outcome === "exit=0" &&
+                normalizeCwdKey(evt.itemCwd || job.cwd) === normalizeCwdKey(job.cwd)) job.requiredTests.delete(test.testCommand);
+          }
           if (isCargoBuild(evt.commandResult.command)) {
             if (evt.commandResult.outcome === "exit=0") job.cargoSucceeded = true;
             else if (/^exit=[1-9]\d*$/.test(evt.commandResult.outcome)) job.cargoFailed = true;
@@ -2283,7 +2298,7 @@ function createServer() {
             waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--job", job.id, "--timeout", String(waitBudgetSec([job]))],
             waitCommand: buildWaitCommand(config.dataDir, job.id, waitBudgetSec([job])),
             waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
-            message: waitHint(job.sandbox === "workspace-write"),
+            message: waitHint(job.sandbox === "workspace-write", job.preset === "scout"),
           },
           null,
           2
@@ -2445,6 +2460,12 @@ function createServer() {
     }
     const useWorktree = args.worktree === true || ["required", "preferred"].includes(args.worktreePolicy);
 
+    if (args.requiredInputs && !args.continueJobId && (!useWorktree || args.worktreePolicy === "preferred"))
+      throw Error("requiredInputs requires worktree:true or required isolation");
+    if (args.verifyOnly && (!args.continueJobId || !args.strictVerification || args.verificationMode !== "targeted" ||
+        args.verificationCommands.some(cmd => !classifyTestCommand(cmd).isTest || classifyTestCommand(cmd).ambiguousChained))) {
+      throw Error("verifyOnly requires continueJobId and strict targeted test commands");
+    }
     const lookup = { sessionKey, threadId: explicitThreadId, cwd: requestedCwd, conversationId };
     const resolveCurrent = () => {
       syncSessionsFromDisk();
@@ -2479,6 +2500,9 @@ function createServer() {
         throw Error("Continuation requires a retained failed worktree with matching original cwd, scope and verification settings");
       }
       assertJobConversationScope(source, conversationId);
+      if (args.verifyOnly && (source.scopeRecovery || source.delivery?.missing?.length ||
+          !["environment", "test_failed", "verification"].includes(source.failureKind)))
+        throw Error("verifyOnly requires retained edits with no outstanding delivery or scope changes");
     }
     const worktreePath = source?.worktreePath ?? existing?.worktreePath ?? cwdWorktree;
     const worktreeLock = worktreePath ? acquireWorktreeLock(worktreePath, `delegate:${action}`) : null;
@@ -2989,6 +3013,10 @@ function createServer() {
         prompt: args.prompt,
       });
       created.strictVerification = args.strictVerification === true;
+      if (args.verifyOnly) {
+        created.verifyOnly = true;
+        created.requiredTests = new Set(args.verificationCommands.map(cmd => classifyTestCommand(cmd).testCommand));
+      }
       if (args.deliverables) created.delivery = { required: args.deliverables, ok: false };
       if (source) created.continuedFrom = source.jobId;
       created.verificationMode = args.verificationMode ?? "auto";
@@ -3024,6 +3052,17 @@ function createServer() {
       let beforeGitSnapshot = null;
       let newWorktreeLock = null;
       let createdFreshWorktree = false;
+      let inputs;
+      const releaseInputs = async () => {
+        if (!inputs) return;
+        const current = inputs;
+        inputs = null;
+        try { await current.cleanup(); }
+        catch (error) {
+          job.failureKind = "input_integrity";
+          throw error;
+        }
+      };
       let activeRouting = committedRouting;
       let localSlotLease = null;
       let cache;
@@ -3166,7 +3205,7 @@ function createServer() {
           throw Error("Extended access requires the original project cwd");
         }
         if (access) appendTrace(job, "permissions", JSON.stringify(access));
-        const escalate = preset !== "audit-strict" && args.autoEscalate && !persist && !access && !outputSchema &&
+        const escalate = !args.verifyOnly && preset !== "audit-strict" && args.autoEscalate && !persist && !access && !outputSchema &&
           Boolean(nextSolAttempt(activeRouting.channel, activeRouting.model, finalReasoningEffort));
         const instructions = escalate && job.verificationMode === "auto"
           ? args.prompt + "\nFollow Gemini's detailed plan. Test and fix routine failures within scope. If a technical blocker remains before any change, reply with [TECHNICAL_BLOCKER] followed by evidence. For a failing test caused by a code defect, start the final reply with [TEST_REPAIR] and test evidence. Never use either marker for permissions, policy, quota, networking or missing dependencies."
@@ -3189,10 +3228,34 @@ function createServer() {
             appendTrace(job, "worktree", "Restored explicitly approved files for fresh verification");
           }
         }
+        if (job.worktreePath && sandbox === "workspace-write") {
+          const authorized = projectGrant(policy, requestedCwd)?.worktreeInputs ?? [];
+          try {
+            if (authorized.length || args.requiredInputs?.length) {
+              const rel = path.relative(job.originRepoRoot, requestedCwd);
+              const expected = path.resolve(job.worktreePath, rel);
+              if (isOutsideRelativePath(rel) || path.relative(expected, fs.realpathSync.native(runCwd)))
+                throw Error("Input paths require a matching, non-redirected detached working directory");
+            }
+            inputs = await prepareInputs({ origin: requestedCwd, target: runCwd, inputs: authorized,
+              required: args.requiredInputs, signal: signalUntilDeadline(job.controller.signal, deadlineAt) });
+          } catch (error) {
+            job.failureKind = error.code === "INPUT_INTEGRITY" ? "input_integrity" : "environment";
+            throw Error("[Environment preflight] " + error.message);
+          }
+          job.environment = inputs.report;
+          if (authorized.length || args.requiredInputs || job.environment.warnings.length) {
+            appendTrace(job, "environment", JSON.stringify(job.environment));
+            worktreeNote = ["Preflight: " + job.environment.files + " temporary files", ...job.environment.warnings].join(". ");
+          }
+        }
         const deliveryReminder = sandbox === "workspace-write" && !args.deliverables && !outputSchema
           ? "Before reporting success, check all requested features, files and tests. If any are missing, start a line with [UNDELIVERED] and explain.\n"
           : "";
-        const effectivePrompt = composeGuardedPrompt(deliveryReminder + (source
+        const inputNote = job.environment?.files ? "Temporary worktree inputs are read-only. Never edit, stage or commit them.\n" : "";
+        const effectivePrompt = composeGuardedPrompt(inputNote + deliveryReminder + (args.verifyOnly
+          ? "Verification only. Inspect the retained changes and run all targeted tests. Do not edit files or commit. Report failures without repair.\n"
+          : source
           ? "Continue the partial edits already on disk. Inspect the diff before editing, avoid repeating side effects and run fresh verification.\n"
           : "") + instructions, {
           contractEntries,
@@ -3350,7 +3413,7 @@ function createServer() {
         // A clean blocker and a scoped repair share one attempt and the original channel.
         const blocked = () => /^\[(?:TECHNICAL_BLOCKER|NEEDS_ASTRA)\]/.test(res.finalMessage || "");
         const repairRequested = () => /^\[TEST_REPAIR\]/.test(res.finalMessage || "");
-        const repair = repairRequested() && job.strictVerification && createdFreshWorktree && job.worktreePath &&
+        const repair = repairRequested() && !job.environmentFailure && job.strictVerification && createdFreshWorktree && job.worktreePath &&
           job.verificationTracker?.snapshot().lastTestPassed === false && !job.scopeViolations.length;
         if (escalate && res.ok && (blocked() || repair) && !job.controller.signal.aborted && Date.now() < deadlineAt) {
           const snapshot = sandbox === "workspace-write" && beforeGitSnapshot?.head
@@ -3382,6 +3445,7 @@ function createServer() {
           res = { ...res, ok: false, exitCode: 2, errors: ["Technical blocker unresolved. Inspect workspace before retry."] };
         }
 
+        await releaseInputs();
         // Freeze git diff snapshot immediately on completion for workspace-write runs & enforce write scope policy
         let scopeReport = null;
         let scopeNote = null;
@@ -3573,7 +3637,14 @@ function createServer() {
         if (job.worktreePath && sandbox === "workspace-write") {
           const checkpoint = await worktreeCheckpoint(job.worktreePath);
           job.outputSnapshot = checkpoint.fingerprint;
-          if (!persist && !job.snapshotSources?.length && (!job.scopeViolations.length || job.scopeRecovery) && !scopeNote &&
+          if (args.verifyOnly && (job.hasFileChanges || checkpoint.fingerprint !== source.outputSnapshot || checkpoint.hasIgnored ||
+              checkpoint.overlap.length || job.requiredTests.size)) {
+            job.failureKind = job.hasFileChanges || checkpoint.fingerprint !== source.outputSnapshot || checkpoint.hasIgnored
+              ? "snapshot_changed" : job.environmentFailure ? "environment" : verificationSignal?.lastTestPassed === false ? "test_failed" : "verification";
+            res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []),
+              "verifyOnly requires unchanged edits and fresh success for every targeted test."] };
+          }
+          if (job.failureKind !== "snapshot_changed" && !persist && !job.snapshotSources?.length && (!job.scopeViolations.length || job.scopeRecovery) && !scopeNote &&
               !checkpoint.hasIgnored && !checkpoint.overlap.length && (job.scopeRecovery || checkpoint.dirty || checkpoint.headCommit !== job.worktreeBase) &&
               (createdFreshWorktree || source) && (!res.ok || (job.strictVerification && !verificationSignal?.lastTestPassed))) {
             const extra = job.scopeRecovery?.extra ?? [];
@@ -3587,6 +3658,14 @@ function createServer() {
         if (job.strictVerification && (!verificationSignal?.lastTestPassed || verificationSignal.warning ||
             job.scopeViolations.length || scopeNote)) {
           res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []), job.scopeViolations.length || scopeNote ? "Strict verification failed: unresolved scope violation or unavailable scope evidence." : "Strict verification failed: missing successful test evidence."] };
+        }
+        if (!res.ok && sandbox === "workspace-write") {
+          job.failureKind ??= job.scopeViolations.length || scopeNote ? "scope" :
+            job.delivery?.missing?.length ? "delivery" :
+            job.environmentFailure ? "environment" :
+            verificationSignal?.lastTestPassed === false ? "test_failed" :
+            job.delivery?.omission ? "delivery" : job.strictVerification && !verificationSignal?.lastTestPassed ? "verification" : "execution";
+          appendTrace(job, "failure", job.failureKind);
         }
         const estimatedCostUsd =
           activeRouting.channel === "subscription" || activeRouting.channel === "local"
@@ -3651,7 +3730,10 @@ function createServer() {
           verificationSignal,
         });
 
+        if (job.failureKind) formattedResult.content[0].text += "\n[Failure: " + job.failureKind + "]";
         if (job.continuationPolicy && !res.aborted) {
+          if (job.failureKind === "environment") formattedResult.content[0].text +=
+            "\nFix host worktreeInputs first. Keep this tree. For strict targeted tests use verifyOnly:true with the original commands.";
           formattedResult.content[0].text += "\n[Retained worktree] Inspect before cleanup. To continue, use subagent_delegate with continueJobId=" + job.id +
             (job.scopeRecovery
               ? "\n[Scope recovery] Changes rolled back. Only if authorized, append exactly these files in order to original allowedPaths: " +
@@ -3667,16 +3749,30 @@ function createServer() {
 
         return formattedResult;
       } catch (err) {
-        const msg = err?.message || String(err);
-        const errorResult = {
-          isError: true,
-          content: [{ type: "text", text: `Subagent Hub error: ${msg}` }],
-        };
+        let msg = err?.message || String(err);
+        try { await releaseInputs(); } catch (cleanupError) { msg += " " + cleanupError.message; }
+        if (job.failureKind === "environment" && job.worktreePath && !job.attempts.length) {
+          const checkpoint = await worktreeCheckpoint(job.worktreePath).catch(() => null);
+          if (source && !source.scopeRecovery && checkpoint?.fingerprint === source.outputSnapshot && !checkpoint.hasIgnored) {
+            job.outputSnapshot = source.outputSnapshot;
+            job.continuationPolicy = source.continuationPolicy;
+            job.continuationScope = source.continuationScope;
+            job.delivery = source.delivery;
+            msg += " Retained unchanged edits. Retry with continueJobId=" + job.id;
+          } else if (createdFreshWorktree && checkpoint && !checkpoint.dirty && !checkpoint.hasIgnored && checkpoint.headCommit === job.worktreeBase) {
+            const cleaned = await removeDetachedWorktree({ originRepoRoot: job.originRepoRoot,
+              worktreePath: job.worktreePath, dataDir: config.dataDir, force: false }).catch(() => null);
+            if (cleaned?.removed) job.worktreePath = null;
+          }
+        }
+        if (job.failureKind) {
+          appendTrace(job, "failure", job.failureKind);
+          msg += " [Failure: " + job.failureKind + "]";
+        }
+        if (job.worktreePath) msg += " Inspect retained worktree for job " + job.id;
+        const errorResult = { isError: true, content: [{ type: "text", text: "Subagent Hub error: " + msg }] };
         settleJobOutcome(job, {
-          status: jobErrorStatus(err, job.controller.signal),
-          ok: false,
-          error: msg,
-          resultPayload: errorResult,
+          status: jobErrorStatus(err, job.controller.signal), ok: false, error: msg, resultPayload: errorResult,
         });
         return errorResult;
       } finally {
@@ -3758,7 +3854,7 @@ function createServer() {
                     route: refreshedJob.route,
                     sandbox: refreshedJob.sandbox,
                     cwd: refreshedJob.cwd,
-                    message: waitHint(refreshedJob.sandbox === "workspace-write"),
+                    message: waitHint(refreshedJob.sandbox === "workspace-write", refreshedJob.preset === "scout"),
                     waitCommand: buildWaitCommand(config.dataDir, jobId, waitBudgetSec([refreshedJob])),
                   },
                   null,
@@ -3922,7 +4018,7 @@ function createServer() {
     const waitForTargets = ids => !cancel && steer === undefined && !args.blocked &&
       (args.blocked === false || requestedWait > 5000) && ids.some(id => {
         const job = jobs.get(id) ?? stateStore.getJob(id);
-        return job?.sandbox === "workspace-write" && job.status === "running" && isConversationVisible(job, conversationId);
+        return (job?.sandbox === "workspace-write" || job?.preset === "scout") && job.status === "running" && isConversationVisible(job, conversationId);
       }) ? 0 : requestedWait;
     const singleId = typeof args.jobId === "string" ? args.jobId.trim() : "";
     const hasBatchIds = Array.isArray(args.jobIds);
@@ -3931,7 +4027,7 @@ function createServer() {
       const saved = stateStore.getPersistedJobResult(singleId);
       if (!saved?.result || !saved.paged) throw new Error("No paged result available; claim it first or check expiry");
       assertJobConversationScope(saved.job, conversationId);
-      return pagedResult(singleId, saved.result, args.resultOffset);
+      return pagedResult(singleId, saved.result, args.resultOffset, stateStore.markPaged);
     }
 
     if (!hasBatchIds) {
@@ -4050,6 +4146,7 @@ function createServer() {
           status: "running",
           kind: live?.kind ?? persisted?.kind ?? "delegate",
           sandbox: live?.sandbox ?? persisted?.sandbox ?? null,
+          preset: live?.preset ?? persisted?.preset,
           model: live?.model ?? persisted?.model ?? null,
           route: live?.route ?? persisted?.route ?? null,
           worktreePath: live?.worktreePath ?? persisted?.worktreePath ?? null,
@@ -4072,7 +4169,7 @@ function createServer() {
       runningJobs,
       ...(pendingIds.length > 0
         ? {
-            message: waitHint(runningJobs.some(j => j.sandbox === "workspace-write")),
+            message: waitHint(runningJobs.some(j => j.sandbox === "workspace-write"), runningJobs.every(j => j.preset === "scout")),
             waitCommand: buildMultiWaitCommand(config.dataDir, pendingIds, waitMode, pendingBudget),
             waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", pendingIds.join(","), "--mode", waitMode, "--timeout", String(pendingBudget)],
           }
@@ -4151,6 +4248,10 @@ function createServer() {
         changedFilesCount: rec.changedFiles?.length ?? 0,
         preset: rec.preset ?? "default",
         verificationMode: rec.verificationMode,
+        ...(rec.unread ? { unread: rec.unread } : {}),
+        ...(rec.failureKind ? { failureKind: rec.failureKind } : {}),
+        ...(rec.environment ? { environment: rec.environment } : {}),
+        ...(rec.verifyOnly ? { verifyOnly: true } : {}),
         ...(rec.delivery ? { deliveryOk: rec.delivery.ok, missingCount: rec.delivery.missing?.length } : {}),
         estimatedCostUsd: rec.estimatedCostUsd ?? null,
         scopeViolationsCount: rec.scopeViolationsTotal ?? rec.scopeViolations?.length ?? 0,
@@ -4764,59 +4865,66 @@ function createServer() {
       }
       assertWorktreeIdle(current.worktreePath);
 
-      if (mode !== "check") {
-        const localHolder = activeWriteRepos.get(originKey);
-        if (localHolder) {
-          throw new Error(
-            `subagent_worktree_integrate: target repository "${current.originRepoRoot}" currently has an active direct workspace-write job (${localHolder.jobId}). Wait for it to finish before integrating.`
-          );
-        }
+      // Evaluate the same gates under both leases. A clean patch can still be ineligible.
+      const blockers = [];
+      const block = (code, reason) => blockers.push({ code, reason });
+      const localHolder = activeWriteRepos.get(originKey);
+      if (!localHolder) {
         originRepoLock = stateStore.tryAcquireRepoWriteLock(originKey, {
-          jobId: `integrate:${jobId || sessionKey}`,
-          cwd: current.originRepoRoot,
+          jobId: "integrate:" + (jobId || sessionKey), cwd: current.originRepoRoot,
         });
-        if (!originRepoLock.acquired) {
-          throw new Error(
-            `subagent_worktree_integrate: target repository "${current.originRepoRoot}" is locked by another write operation (${originRepoLock.holder?.jobId ?? "unknown"}).`
-          );
-        }
       }
-
+      if (!originRepoLock?.acquired)
+        block("origin_busy", localHolder ? "Target has an active direct workspace-write job." : "Target repository is locked by another write operation.");
       const writers = worktreeWriters(targetKey);
       const latest = writers[0];
-      if (mode !== "check" && writers.some(writer => writer.scopeRecovery) && !latest?.ok)
-        throw Error("Scope recovery requires a successful continuation before integration.");
-      const deliveryGate = mode !== "check" && writers.some(writer => writer.delivery);
+      if (writers.some(writer => writer.scopeRecovery) && !latest?.ok)
+        block("scope", "Scope recovery requires a successful continuation before integration.");
+      if (latest?.failureKind === "input_integrity" || latest?.failureKind === "snapshot_changed")
+        block(latest.failureKind, "Inspect changed inputs or worktree edits and verify again.");
+      if (latest?.failureKind === "environment")
+        block("environment", "Repair missing worktree dependencies and verify retained changes.");
+      const deliveryGate = writers.some(writer => writer.delivery);
       if (deliveryGate) {
-        if (!latest?.ok || !latest.outputSnapshot || latest.delivery?.ok === false) {
-          throw Error("Incomplete delivery: finish the required changes and verify the worktree before integration.");
-        }
-        // Later turns may touch different files. Re-check earlier contracts against the combined worktree.
+        if (!latest?.ok || !latest.outputSnapshot || latest.delivery?.ok === false)
+          block("delivery", "Incomplete delivery: finish the required changes and verify the worktree before integration.");
         const previous = writers.slice(1).flatMap(writer => writer.delivery?.required ?? []);
         if (previous.length) {
           const combined = await collectFrozenGitDiff(current.worktreePath, current.worktreeBase);
           const missing = await missingDeliverables(previous, { head: current.worktreeBase, repoRoot: current.worktreePath },
             combined?.allChangedFiles, current.worktreeBase);
-          if (missing.length) throw Error("Incomplete delivery: required changes missing from combined worktree: " + JSON.stringify(missing));
+          if (missing.length) block("delivery", "Incomplete delivery: required changes missing from combined worktree: " + JSON.stringify(missing));
         }
       }
-      const enforce = mode !== "check" && writers.some((record) => record.strictVerification);
+      const enforce = writers.some(record => record.strictVerification);
       if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
-          latest.verificationSignal?.lastTestPassed !== true || latest.verificationSignal.warning)) {
-        throw new Error("Strict verification requires a successful verified writer on the current worktree.");
-      }
-      if (mode === "cherry-pick" && writers.some((writer) => writer.snapshotSources?.length)) {
-        throw new Error("Composed snapshots require apply so parent changes are included.");
-      }
+          latest.verificationSignal?.lastTestPassed !== true || latest.verificationSignal.warning))
+        block("verification", "Strict verification requires a successful verified writer on the current worktree.");
+      if (mode === "cherry-pick" && writers.some(writer => writer.snapshotSources?.length))
+        block("composition", "Composed snapshots require apply so parent changes are included.");
+      if (mode !== "check" && blockers.length) throw Error(blockers.map(b => b.reason).join(" "));
+      const expectedSnapshot = enforce || deliveryGate ? latest.outputSnapshot : null;
       const res = await integrateDetachedWorktree({
         worktreePath: current.worktreePath,
         originRepoRoot: current.originRepoRoot,
         worktreeBase: current.worktreeBase,
         dataDir: config.dataDir,
         mode,
-        expectedSnapshot: enforce || deliveryGate ? latest.outputSnapshot : null,
+        expectedSnapshot: mode === "check" ? null : expectedSnapshot,
       });
 
+      if (mode === "check") {
+        if (!res.ok) block("git", res.error || "Git conflict check failed.");
+        else if (!res.sourceStable || (expectedSnapshot && res.snapshot !== expectedSnapshot))
+          block("snapshot", "Worktree changed since verification; re-run verification before integration.");
+        res.canApply = blockers.length === 0;
+        res.blockers = blockers;
+        res.ok = res.canApply;
+        if (!res.ok) res.error = blockers.map(b => b.reason).join(" ");
+        if (latest?.failureKind) res.failureKind = latest.failureKind;
+        if (latest?.continuationPolicy && res.sourceStable && res.snapshot === latest.outputSnapshot)
+          res.continueJobId = latest.jobId;
+      }
       integrationPayload = {
         ...res, worktreePath: current.worktreePath, originRepoRoot: current.originRepoRoot,
         ...(jobId ? { jobId } : {}), ...(sessionKey ? { sessionKey } : {}),
@@ -4894,7 +5002,7 @@ function createServer() {
       integrationPayload.ok = false;
       integrationPayload.error = `Changes already applied; do not reapply. ${error.message}`;
     } finally {
-      originRepoLock?.release();
+      if (originRepoLock?.acquired) originRepoLock.release();
       wtLock.release();
     }
 
@@ -5556,7 +5664,8 @@ function createServer() {
     if (!Number.isInteger(maxConcurrencyRaw)) throw new Error("subagent_batch: maxConcurrency must be an integer");
     const maxConcurrency = maxConcurrencyRaw;
     const failFast = args.failFast === true;
-    const waitMs = clampWaitMs(args.waitMs, config.defaultWaitMs);
+    const parallelScouts = rawTasks.length > 1 && rawTasks.every(t => t?.preset === "scout");
+    const waitMs = clampWaitMs(args.waitMs, parallelScouts ? 0 : config.defaultWaitMs);
 
     // 1. Upfront validation of task IDs, fields, and acyclic dependsOn graph
     const STEP_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -5653,6 +5762,8 @@ function createServer() {
           ? (t.dependencyMode === "snapshot" || t.worktreePolicy === "required" ||
             (t.worktreePolicy !== "off" && (t.worktree ?? writeTaskCount > 1)))
           : false;
+      if (t.requiredInputs && (!planned || t.worktreePolicy === "preferred"))
+        throw Error("requiredInputs requires a detached writer with required isolation");
       plannedWorktreeById.set(stepId, planned);
     }
     for (const [stepId, t] of taskById) {
@@ -5925,6 +6036,7 @@ function createServer() {
                 auditContext: node.task.auditContext,
                 worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
+                requiredInputs: node.task.requiredInputs,
                 strictVerification: node.task.strictVerification,
                 deliverables: node.task.deliverables,
                 verificationMode: node.task.verificationMode,
@@ -6030,7 +6142,7 @@ function createServer() {
         waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "any", "--timeout", String(batchBudget)],
         waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "any", batchBudget),
         waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
-        message: waitHint(writeTaskCount > 0),
+        message: waitHint(writeTaskCount > 0, parallelScouts),
       };
       return {
         content: [{ type: "text", text: JSON.stringify(runningPayload, null, 2) }],

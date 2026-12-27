@@ -1,4 +1,4 @@
-# Execution policy · 4.1
+# Execution policy · 4.11.0
 
 ## Dispatch
 
@@ -7,6 +7,14 @@ Gemini writes the detailed plan and acceptance criteria before delegating. Keep 
 - L0 uses the default read-only sandbox for investigation. L1 uses workspace-write for project changes. Use a detached worktree, backend allowedPaths, protectUi and onViolation=fail. Verify the Git delta before integrating.
 - L2 requires an exact trusted project cwd and workspace-write. Request only needed options in delegate or an individual batch delegate step. `networkAccess:true` permits network operations such as dependency downloads. `extraWriteRoots` lists existing absolute directories in the grant. L2 never auto-replays. Git scope audits do not cover external paths, installed software, ignored outputs or network side effects. Check those separately. Local Strata and read-only jobs cannot request L2.
 - L3 uses `subagent_maintenance({ticket:"approved-name"})` for a specific preapproved binary replacement. Never manufacture approval, edit the host policy from a worker or pass arbitrary commands. Check the target's own maintenance requirements first. Stop if a required backup, host-only script or verification step is outside this tool's capabilities.
+
+## Detached test inputs
+
+Before dispatch, check the test entry points and Git ignore rules. Declare known local dependencies with `requiredInputs` on an isolated writer. For example, use `["node_modules/three","private/dictionary.json"]` with `worktree:true`. Missing paths stop the job before model execution. The declaration grants no access. If needed, inspect `subagent_quota({cwd,includePolicy:true})`.
+
+The host may authorize `worktreeInputs` under the exact project cwd. Every detached writer for that cwd receives temporary copies of those files or node_modules trees. Supply only data approved for all permitted models and routes. Both checkouts must ignore them. No scripts, links, overwrites, tracked entries or arbitrary directory grants. Limits are 24 paths, 60,000 entries, 64 levels and 1 GiB per turn. Inspect modified or leftover inputs before any cleanup.
+
+For `environment` failures, inspect diagnostics before considering code changes. With a retained job and repaired host inputs, send one `subagent_delegate` using the same settings, `continueJobId` and a verification prompt. Set `verifyOnly:true` only for complete edits with strict targeted test commands. Each recognized test needs fresh success in the same cwd. The writer sandbox still applies. Edits, missing test evidence and snapshot drift block acceptance. Keep `requiredInputs` and all original delivery and verification settings unchanged. For `test_failed` inspect the failing assertion and for `delivery` inspect missing deliverables. Use ordinary continuation when changes are required.
 
 ## Failure handling
 
@@ -20,7 +28,7 @@ Only an operator should edit the installed MCP server's env. Set `SUBAGENT_POLIC
 {
   "projects": [
     {"cwd":"E:/example","networkAccess":true,"extraWriteRoots":["E:/cache/example"]},
-    {"cwd":"E:/private","denyRelay":true}
+    {"cwd":"E:/private","denyRelay":true,"worktreeInputs":["node_modules","private/dictionary.json"]}
   ],
   "taskUsd":0.50,
   "dailyUsd":3,

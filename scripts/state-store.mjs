@@ -252,6 +252,9 @@ function sanitizePersistedJob(raw) {
     timings: raw.timings ?? null,
     phase: typeof raw.phase === "string" ? raw.phase : null,
     strictVerification: raw.strictVerification === true,
+    failureKind: typeof raw.failureKind === "string" ? raw.failureKind : undefined,
+    environment: raw.environment && typeof raw.environment === "object" ? raw.environment : undefined,
+    verifyOnly: raw.verifyOnly === true,
     delivery: raw.delivery && typeof raw.delivery === "object" ? raw.delivery : null,
     verificationMode: typeof raw.verificationMode === "string" ? raw.verificationMode : undefined,
     attempts: Array.isArray(raw.attempts) ? raw.attempts.slice(0, 3)
@@ -363,6 +366,9 @@ const COORDINATOR_SCHEMA_SQL = `
   CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs(updated_at_ms DESC);
   CREATE INDEX IF NOT EXISTS idx_jobs_status_route ON jobs(status, route);
 
+  CREATE TABLE IF NOT EXISTS result_pages (
+    job_id TEXT PRIMARY KEY, cursor INTEGER NOT NULL, total INTEGER NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS sessions (
     thread_id TEXT PRIMARY KEY,
     session_key TEXT,
@@ -640,7 +646,9 @@ export function createStateStore({ dataDir }) {
     lastPruneAt = now;
     const rows = db.prepare("SELECT job_id, data_json, result_claimed, result_json IS NOT NULL AS has_result FROM jobs ORDER BY updated_at_ms DESC").all();
     if (rows.length <= MAX_HISTORY_JOBS) return;
-    const stmtDelete = db.prepare("DELETE FROM jobs WHERE job_id = ?");
+    const removeJob = db.prepare("DELETE FROM jobs WHERE job_id = ?");
+    const removeCursor = db.prepare("DELETE FROM result_pages WHERE job_id = ?");
+    const deleteJob = id => { removeCursor.run(id); removeJob.run(id); };
     const stmtRecordPruned = db.prepare("INSERT OR REPLACE INTO pruned_jobs(job_id, pruned_at_ms) VALUES (?, ?)");
     const stmtUpsert = db.prepare(UPSERT_JOB_SQL);
     let terminalKept = 0;
@@ -649,12 +657,12 @@ export function createStateStore({ dataDir }) {
       try {
         item = sanitizePersistedJob(JSON.parse(row.data_json));
       } catch {
-        stmtDelete.run(row.job_id);
+        deleteJob(row.job_id);
         stmtRecordPruned.run(row.job_id, now);
         continue;
       }
       if (!item) {
-        stmtDelete.run(row.job_id);
+        deleteJob(row.job_id);
         stmtRecordPruned.run(row.job_id, now);
         continue;
       }
@@ -687,7 +695,7 @@ export function createStateStore({ dataDir }) {
       }
       const age = now - (Date.parse(item.finishedAt || item.updatedAt) || 0);
       if (row.has_result && age < (row.result_claimed ? COMPLETION_SIGNAL_TTL_MS : RESULT_RETENTION_MS)) continue;
-      stmtDelete.run(item.jobId);
+      deleteJob(item.jobId);
       stmtRecordPruned.run(item.jobId, now);
     }
     db.prepare(
@@ -700,11 +708,13 @@ export function createStateStore({ dataDir }) {
     const prunedIds = new Set();
     if (fs.existsSync(dbPath)) {
       withCoordinatorDb(dbPath, (db) => {
-        const rows = db.prepare("SELECT job_id, data_json, result_json IS NOT NULL AND result_claimed = 0 AS unclaimed FROM jobs ORDER BY updated_at_ms DESC").all();
+        const rows = db.prepare("SELECT job_id, data_json, result_json IS NOT NULL AND result_claimed = 0 AS unclaimed, cursor, total FROM jobs LEFT JOIN result_pages USING(job_id) ORDER BY updated_at_ms DESC").all();
         for (const row of rows) {
           try {
             const clean = sanitizePersistedJob(JSON.parse(row.data_json));
-            if (clean) byId.set(clean.jobId, { ...clean, unclaimed: Boolean(row.unclaimed) });
+            if (clean) byId.set(clean.jobId, { ...clean, unclaimed: Boolean(row.unclaimed),
+              ...(row.cursor < row.total ? { unread: { remainingChars: row.total - row.cursor,
+                readWith: { jobId: clean.jobId, resultOffset: row.cursor } } } : {}) });
           } catch {}
         }
         for (const pRow of db.prepare("SELECT job_id FROM pruned_jobs").all()) {
@@ -838,10 +848,15 @@ export function createStateStore({ dataDir }) {
     );
   };
 
-  const markPaged = (jobId) => withCoordinatorDb(dbPath, (db) => {
+  const markPaged = (jobId, offset, end, total) => withCoordinatorDb(dbPath, (db, tx) => tx(() => {
     const saved = db.prepare("UPDATE jobs SET result_claimed = 2 WHERE job_id = ? AND result_claimed > 0 AND result_json IS NOT NULL").run(jobId);
     if (!saved.changes) throw new Error(`Cannot page ${jobId}: result was not durably claimed`);
-  });
+    // Advance only the contiguous prefix. Skips and replayed pages cannot hide gaps.
+    db.prepare("INSERT OR IGNORE INTO result_pages(job_id,cursor,total) VALUES (?,0,?)").run(jobId, total);
+    db.prepare("UPDATE result_pages SET cursor = ? WHERE job_id = ? AND cursor >= ? AND cursor < ?").run(end, jobId, offset, end);
+    const row = db.prepare("SELECT cursor FROM result_pages WHERE job_id = ?").get(jobId);
+    return row.cursor;
+  }));
 
   const patchJobsByPredicate = (predicate, mutator) => {
     if (!fs.existsSync(dbPath)) return [];

@@ -54,7 +54,7 @@ function summarize(output) {
     output = output.slice(newline + 1);
   }
   const lines = redact(output).split("\n").filter(line =>
-    /^\s*(?:error(?:\[[\w-]+\])?:|fatal:|FAIL\b|test result: FAILED|rg:|(?:TypeError|ValueError|SyntaxError|AssertionError|ParserError|CommandNotFoundException):|(?:Get-Content|Get-Item|Resolve-Path):|[^:\n]{1,150}:\d+:\d+: error\b)/i.test(line)
+    /^\s*(?:error(?:\[[\w-]+\])?:|fatal:|FAIL\b|test result: FAILED|rg:|(?:TypeError|ValueError|SyntaxError|AssertionError|ParserError|CommandNotFoundException|ModuleNotFoundError|FileNotFoundError):|Error \[(?:ERR_)?MODULE_NOT_FOUND\]:|(?:Get-Content|Get-Item|Resolve-Path):|[^:\n]{1,150}:\d+:\d+: error\b)/i.test(line)
   );
   return lines.slice(-3).map(line => line.slice(0, 240)).join("\n").slice(0, MAX_SUMMARY);
 }

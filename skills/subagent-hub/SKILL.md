@@ -3,7 +3,7 @@ name: subagent-hub
 description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
 ---
 
-# Subagent Hub 4.10.0
+# Subagent Hub 4.11.0
 
 Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, SPEC, interfaces, frontend design and implementation (including mixed files, tests and debugging), and final decisions. Respect direct-only and offline requests. Never send local-only data. If relay is forbidden set route="subscription" on each cloud task.
 
@@ -15,7 +15,8 @@ Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, S
 
 ## Parallel implementation and acceptance
 
-- Dispatch background writers with waitMs:0. Continue independent frontend, tests or documentation without polling. Do not put a wait or waitCommand in the same turn as edits. At a real milestone collect once with waitMs:0. Only when the next step depends on the result and nothing independent remains use subagent_wait({jobId,blocked:true,waitMs:60000}) or the returned waitCommand.
+- Dispatch background writers and independent scouts with waitMs:0. Continue independent frontend, tests or documentation without polling. Do not put a wait or waitCommand in the same turn as edits. At a real milestone collect once with waitMs:0. Only when the next step depends on the result and nothing independent remains use subagent_wait({jobId,blocked:true,waitMs:60000}) or the returned waitCommand.
+- Identify ignored test dependencies before writing. Declare requiredInputs on detached writers. The host alone grants worktreeInputs. On environment failure preserve retained edits and use continueJobId with verifyOnly:true for unchanged strict targeted tests. For delivery gaps or a code fix use ordinary continuation. Never force-clean as a recovery shortcut. Require canApply:true from check before apply, even if clean is true. See [execution policy](references/execution.md).
 - Translate required files, features and new tests into deliverables on each writer, e.g. [{path:"src/db/tests.rs",added:"platform_migration"}]. Use repo-relative paths and unique new test names or implementation symbols. Pair with strictVerification:true for executable tests. Check the actual diff and assertions. For [Incomplete delivery] inspect missing evidence, continue with the unchanged checklist where eligible, and rerun verification before integration.
 
 ## Time and recovery
@@ -28,7 +29,7 @@ Keep the Gemini model selected in Antigravity. Gemini owns requirements, plan, S
 Gemini chooses whether, how many, how deep and when to follow up. Use the shapes below directly and inspect only missing tool fields. No schema preload. Use absolute cwd, paths and questions, never bulk source.
 
 1. Start with a bounded inventory. For tiny or offline tasks search and slice locally. Before broad reads, split independent questions by module or interface, including frontend state, backend, migration, tests. Give each boundary one owner. Avoid one omnibus scout followed by a manual repo sweep.
-2. One scope: subagent_scout({cwd,prompt,waitMs:60000}). Multiple: subagent_batch({cwd,maxConcurrency:n,waitMs:60000,tasks:[{id:"ui",preset:"scout",prompt:uiFacts},{id:"storage",preset:"scout",taskType:"complex",prompt:migrationFacts}]}). Each step read-only. Pick n=1–8 (default 3), considering quota, overlap and total report size. Typical counts: local 0–1, small 1–2, medium 2–5, large 4–8; use waves for larger scopes. No minimum or automatic expansion.
+2. One scope: subagent_scout({cwd,prompt,waitMs:0}). Multiple: subagent_batch({cwd,maxConcurrency:n,waitMs:0,tasks:[{id:"ui",preset:"scout",prompt:uiFacts},{id:"storage",preset:"scout",taskType:"complex",prompt:migrationFacts}]}). Each step read-only. Pick n=1–8 (default 3), considering quota, overlap and total report size. Typical counts: local 0–1, small 1–2, medium 2–5, large 4–8; use waves for larger scopes. No minimum or automatic expansion.
 3. Terra medium by default; choose taskType="complex" for high on difficult dependencies or compatibility. Hard root cause: read-only delegate or batch step with preset="scout", model="sol" (medium, complex high). Facts only, no implicit review.
 4. Merge cited findings once. Plan from verified contracts and pass relevant facts to implementers. Check decisive slices for high-impact decisions, gaps, conflicts or stale facts. Ask a focused follow-up, reuse an available session or raise effort as needed. Independent judgment does not require replaying every investigation. Defer full reads for your own edits until implementation.
 5. Track approximate new planning context across all scopes. At 15K check duplication; at 30K stop broad scans and delegate gaps; at 50K identify a concrete engineering reason before further reads. Continue autonomously when justified. These checkpoints exclude implementation, debugging, testing and acceptance.
@@ -37,7 +38,7 @@ Gemini chooses whether, how many, how deep and when to follow up. Use the shapes
 
 - Requested Git audit only: subagent_review({cwd,uncommitted:true,prompt,waitMs:60000}) for working changes. Sol medium. Use the requested revision.
 - For an independently requested review alongside discovery, add {id:"audit",kind:"review",uncommitted:true,prompt:scope} to the batch. Never schedule an audit just for discovery.
-- Completed results are already claimed. Check each status. For a running short read-only batch use subagent_wait({jobIds,mode:"all",waitMs:60000}) with returned IDs, then only runningJobs IDs. Single: use jobId. Never redispatch on timeout. Read further pages only if needed via readWith or resultOffset=nextOffset. Avoid progress-only turns.
+- Completed results are already claimed. Check each status. At a dependency use subagent_wait({jobIds,mode:"all",blocked:true,waitMs:60000}) with returned IDs, then only runningJobs IDs. Single: use jobId. Never redispatch on timeout. Follow each unread jobId/resultOffset with subagent_wait and then readWith until remainingChars is zero. Recover cursors from subagent_sessions. Avoid progress-only turns.
 - When the user asks why, include one targeted definition lookup for unexplained codes/enums in permitted project dictionaries, even known ignored business files if allowed. Pass that scope to Scout. If still unresolved and not searched, verify once locally. Respect explicit boundaries, exclude secrets/builds/dependencies, cite file:line or mark unknown.
 
 **Independent acceptance.** Use evidence according to risk. Keep or overturn conclusions independently. Gemini decides whether to integrate GPT code or act on GPT audits. Compare actual diffs and findings against user requirements, surrounding code and tests. Verify triggers and reproduce material concerns when feasible. Accept, adapt, reject or defer each material claim. Explain important disagreements and unknowns. Never apply fixes or approve a change solely on GPT's verdict.

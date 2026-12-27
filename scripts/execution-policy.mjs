@@ -1,3 +1,4 @@
+import { validateInputs } from "./worktree-environment.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -11,6 +12,7 @@ export function loadPolicy(env = process.env) {
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw Error("Invalid Hub policy");
   if (policy.projects !== undefined && !Array.isArray(policy.projects)) throw Error("Invalid projects");
   for (const project of policy.projects ?? []) {
+    if (project.worktreeInputs !== undefined) validateInputs(project.worktreeInputs);
     if (!path.isAbsolute(project.cwd) || (project.extraWriteRoots !== undefined &&
         (!Array.isArray(project.extraWriteRoots) || !project.extraWriteRoots.every(r => path.isAbsolute(r))))) {
       throw Error("Project grants require absolute paths");
@@ -81,7 +83,7 @@ export function policyReport(policy, dataDir, cwd) {
   try {
     const audit = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance'").get()
       ? db.prepare("SELECT target,state,at,backup FROM maintenance ORDER BY at DESC LIMIT 10").all() : [];
-    return { networkAccess: !!grant?.networkAccess, extraWriteRoots: grant?.extraWriteRoots ?? [],
+    return { worktreeInputs: grant?.worktreeInputs ?? [], networkAccess: !!grant?.networkAccess, extraWriteRoots: grant?.extraWriteRoots ?? [],
       denyRelay: deniesRelay(policy, cwd), tickets: Object.keys(policy.maintenance ?? {}), audit };
   } finally { db.close(); }
 }

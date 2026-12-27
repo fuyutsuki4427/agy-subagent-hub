@@ -1709,6 +1709,8 @@ export function createCodexVizCollector(env = process.env) {
               ? pJob.changedFiles
               : existing?.changedFiles || [],
           error: settings.metadataOnly ? null : resolvedError,
+          failureKind: pJob.failureKind,
+          unreadChars: pJob.unread?.remainingChars || 0,
           scopeViolationsCount: Number(pJob.scopeViolationsTotal ?? pJob.scopeViolationsCount ?? 0),
           prompt: settings.metadataOnly ? null : existing?.prompt || (pJob.prompt ? boundInteractionText(pJob.prompt) : null),
           interactions: Array.isArray(existing?.interactions) ? existing.interactions.map((it) => ({ ...it })) : [],
@@ -2156,6 +2158,8 @@ export function createCodexVizCollector(env = process.env) {
           kind: turn.kind,
           mode: turn.mode,
           batchId: turn.batchId,
+          failureKind: turn.failureKind,
+          unreadChars: turn.unreadChars,
           scopeViolationsCount: turn.scopeViolationsCount,
           tokenUsage: turn.tokenUsage,
           cost: turn.cost,
@@ -2353,6 +2357,8 @@ export function createCodexVizCollector(env = process.env) {
         durationMs: Number.isFinite(wallMs) && wallMs >= 0 ? wallMs : latest.durationMs,
         computeMs: hasDur ? durSum : null,
         error: failures.find((turn) => turn.error)?.error || null,
+        failureKind: failures.find((turn) => turn.failureKind)?.failureKind,
+        unreadChars: turns.reduce((sum, t) => sum + (t.unreadChars || 0), 0),
         scopeViolationsCount,
         liveActivity,
         network: activeTurn.network,
@@ -2725,13 +2731,16 @@ export function createCodexVizCollector(env = process.env) {
           return { ok: false, error: 'Worktree 正被运行中的任务占用，请先等待完成' };
         }
         if (targetMode !== 'check') return { ok: false, error: 'MCP 未在线，仅允许预检，未执行合入。' };
-        return await integrateDetachedWorktree({
+        const result = await integrateDetachedWorktree({
           worktreePath: wtPath,
           originRepoRoot: originRoot,
           worktreeBase: wtBase,
           dataDir: paths.codexDataDir,
           mode: 'check',
         });
+        const reason = 'MCP 离线，无法核实交付和测试证据。请恢复连接后重新检查。';
+        return { ...result, ok: false, canApply: false, error: result.error || reason,
+          blockers: [{ code: 'offline', reason }] };
       } finally {
         wtLease.release();
       }

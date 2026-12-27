@@ -55,7 +55,7 @@ function runGitCapture(cwd, args, { timeoutMs = 5_000, optionalLocks = true, ext
   });
 }
 
-function runGitBuffer(cwd, args, { inputBuffer = null, timeoutMs = 30_000, extraEnv = {} } = {}) {
+export function runGitBuffer(cwd, args, { inputBuffer = null, timeoutMs = 30_000, extraEnv = {} } = {}) {
   return new Promise((resolve) => {
     const child = execFile(
       "git",

@@ -401,6 +401,15 @@ if (process.argv.includes("--mock-app-server")) {
             },
           });
         }
+        if (textInput.includes("[NODE_INPUTS]")) {
+          const ready = ["node_modules/three/index.js", "private/dictionary.json"].every(file => fs.existsSync(path.join(t.cwd, file)));
+          if (textInput.includes("[MUTATE_VERIFY]")) fs.appendFileSync(path.join(t.cwd, "app.txt"), "unexpected");
+          send({ jsonrpc: "2.0", method: "item/completed", params: {
+            threadId: params.threadId, turnId, item: { id: "node_test", type: "commandExecution",
+              command: "node --test tests/*.test.ts", exitCode: ready ? 0 : 1, status: "completed",
+              aggregatedOutput: ready ? "43 passed" : "Error: ENOENT: no such file or directory, open 'private/dictionary.json'" },
+          }});
+        }
         if (textInput.includes("[CAPTURE_EDIT]")) {
           for (const file of ["commit.rs", "store.rs", "tests.rs"]) {
             fs.writeFileSync(path.join(t.cwd, "src-tauri/src/continuous_capture", file), "edited " + file + "\n");
@@ -545,7 +554,8 @@ if (process.argv.includes("--mock-app-server")) {
           fs.writeFileSync(path.join(t.cwd, "diamond-join.txt"), joined);
         }
         if (textInput.includes("[ADD_TEST]")) fs.writeFileSync(path.join(t.cwd, "app.test.js"), "test('platformMigration', () => {});\n");
-        const reply = textInput.includes("[OMIT_TESTS]") ? "108 passed. Dedicated new platform-specific test cases were not added beyond the updated compatibility fixtures."
+        const reply = textInput.includes("[UNDELIVERED_INPUTS]") ? "[UNDELIVERED] Missing dependencies"
+          : textInput.includes("[OMIT_TESTS]") ? "108 passed. Dedicated new platform-specific test cases were not added beyond the updated compatibility fixtures."
           : textInput.includes("[MOCK_REPAIR]") && !textInput.includes("Repair pass:") && !textInput.includes("[MISSING_DEP]")
           ? "[TEST_REPAIR] assertion failed"
           : textInput.includes("[MOCK_BLOCK]") && !textInput.includes("Resolve this blocker")
@@ -2268,6 +2278,11 @@ ${cargo}"`;
       assert.equal(failed.isError, true, failed.content[0].text);
       assert.match(failed.content[0].text, /Missing change evidence: .*app.test.js/);
       const id = failed.content[0].text.match(/continueJobId=([\w-]+)/)[1];
+      const check = await client.callTool("subagent_worktree_integrate", { jobId: id, mode: "check" });
+      assert.equal(check.structuredContent.clean, true);
+      assert.equal(check.structuredContent.canApply, false);
+      assert.equal(check.structuredContent.failureKind, "delivery");
+      assert.equal(check.structuredContent.blockers[0].code, "delivery");
       const apply = await client.callTool("subagent_worktree_integrate", { jobId: id, mode: "apply" });
       assert.match(apply.content[0].text, /Incomplete delivery/);
       const retry = { ...task, continueJobId: id, prompt: "[ADD_TEST] finish" };
@@ -2276,6 +2291,9 @@ ${cargo}"`;
       assert.equal(done.isError, false, done.content[0].text);
       const jobId = done.content[0].text.match(/Job: ([\w-]+)/)[1];
       fs.appendFileSync(path.join(done.content[0].text.match(/Worktree: ([^\]\n]+)/)[1], "app.txt"), "external edit");
+      const changed = await client.callTool("subagent_worktree_integrate", { jobId, mode: "check" });
+      assert.equal(changed.structuredContent.canApply, false);
+      assert.equal(changed.structuredContent.blockers[0].code, "snapshot");
       const stale = await client.callTool("subagent_worktree_integrate", { jobId, mode: "apply" });
       assert.equal(stale.isError, true);
       await client.callTool("subagent_worktree_cleanup", { jobId, force: true });
@@ -2408,6 +2426,7 @@ ${cargo}"`;
       assert.equal(red.isError, true, redText);
       assert.match(redText, /Restored and rechecked 2/);
       assert.match(redText, /failed=1/);
+      assert.match(redText, /Failure: test_failed/);
       assert.doesNotMatch(redText, /Scope violation gate/);
       const continueJobId = redText.match(/continueJobId=([\w-]+)/)?.[1];
       assert.ok(continueJobId, redText);
@@ -2585,6 +2604,62 @@ ${cargo}"`;
         assert.equal(brief.structuredContent, undefined);
         const deniedTicket = await peer.callTool("subagent_maintenance", { ticket: "unapproved" });
         assert.match(deniedTicket.content[0].text, /No host approval/);
+      } finally { await peer.close(); }
+    });
+
+    await test("Missing ignored inputs block before inference, then retained work verifies against authorized copies", async () => {
+      const cwd = path.join(integrationRoot, "node-inputs");
+      fs.mkdirSync(cwd);
+      const run = (...args) => git(args, { cwd });
+      run("init");
+      fs.writeFileSync(path.join(cwd, ".gitignore"), "node_modules/\nprivate/\n");
+      fs.writeFileSync(path.join(cwd, "app.txt"), "original\n");
+      fs.writeFileSync(path.join(cwd, "package.json"), "{}");
+      run("add", ".");
+      run("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "baseline");
+      for (const name of ["node_modules/three/index.js", "private/dictionary.json"]) {
+        fs.mkdirSync(path.dirname(path.join(cwd, name)), { recursive: true });
+        fs.writeFileSync(path.join(cwd, name), "{}");
+      }
+      const worktreeInputs = ["node_modules", "private/dictionary.json"];
+      const task = { cwd, sandbox: "workspace-write", worktree: true, waitMs: 20000,
+        prompt: "[NODE_INPUTS] [EDIT_FILE] [UNDELIVERED_INPUTS]", allowedPaths: ["app.txt"],
+        verificationMode: "targeted", verificationCommands: ["node --test tests/*.test.ts"],
+        strictVerification: true, deliverables: [{ path: "app.txt", added: "edited-by-mock" }] };
+      const preflight = await client.callTool("subagent_delegate", { ...task, requiredInputs: worktreeInputs });
+      assert.match(preflight.content[0].text, /Environment preflight.*Missing required/);
+      const failed = await client.callTool("subagent_delegate", task);
+      const message = failed.content[0].text;
+      assert.match(message, /Failure: environment/);
+      const continueJobId = message.match(/continueJobId=([\w-]+)/)[1];
+      const work = message.match(/Worktree: ([^\]\n]+)/)[1];
+      const check = await client.callTool("subagent_worktree_integrate", { jobId: continueJobId, mode: "check" });
+      assert.equal(check.structuredContent.clean, true);
+      assert.equal(check.structuredContent.canApply, false);
+      assert.deepEqual(check.structuredContent.blockers.map(b => b.code), ["environment", "delivery", "verification"]);
+      const peer = createMcpClient({ ...mockEnv, SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, worktreeInputs }] }) },
+        ["--data-dir", tmpDataDir]);
+      try {
+        await peer.call("initialize", { protocolVersion: "2024-11-05" });
+        const retry = { ...task, prompt: "[NODE_INPUTS] retest", verifyOnly: true, continueJobId };
+        const mismatch = await peer.callTool("subagent_delegate", { ...retry, verificationCommands: ["npm test"] });
+        assert.equal(mismatch.isError, true);
+        const result = await peer.callTool("subagent_delegate", retry);
+        assert.equal(result.isError, false, result.content[0].text);
+        assert.ok(result.content[0].text.includes(work));
+        for (const name of worktreeInputs) assert.equal(fs.existsSync(path.join(work, name)), false);
+        const jobId = result.content[0].text.match(/Job: ([\w-]+)/)[1];
+        const ready = await peer.callTool("subagent_worktree_integrate", { jobId, mode: "check" });
+        assert.equal(ready.structuredContent?.canApply, true, ready.content[0].text);
+        const applied = await peer.callTool("subagent_worktree_integrate", { jobId, mode: "apply", cleanupAfter: true });
+        assert.equal(applied.structuredContent?.cleanedUp, true, applied.content[0].text);
+        assert.match(fs.readFileSync(path.join(cwd, "app.txt"), "utf8"), /edited-by-mock/);
+        assert.equal(fs.readFileSync(path.join(cwd, "private/dictionary.json"), "utf8"), "{}");
+        const another = await client.callTool("subagent_delegate", task);
+        const changed = await peer.callTool("subagent_delegate", { ...retry, prompt: "[NODE_INPUTS] [MUTATE_VERIFY]",
+          continueJobId: another.content[0].text.match(/continueJobId=([\w-]+)/)[1] });
+        assert.match(changed.content[0].text, /Failure: snapshot_changed/);
+        assert.doesNotMatch(changed.content[0].text, /continueJobId=/);
       } finally { await peer.close(); }
     });
 
@@ -3971,6 +4046,31 @@ ${cargo}"`;
         const batch = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks: [{ id: "bad", ...task }] });
         assert.match(batch.content[0].text, /Audits require read-only/);
       }
+    });
+
+    await test("Parallel scouts default to background and expose durable unread page reminders", async () => {
+      const tasks = ["front", "docs"].map(id => ({ id, preset: "scout", prompt: "[SLOW] " + id + "x".repeat(8450) }));
+      const start = await client.callTool("subagent_batch", { cwd: tmpGitDir, tasks });
+      const { jobIds, status } = start.structuredContent;
+      assert.equal(status, "running");
+      const progress = await client.callTool("subagent_wait", { jobIds, mode: "all", waitMs: 60000 });
+      assert.equal(progress.structuredContent.status, "running");
+      const batch = await client.callTool("subagent_wait", { jobIds, mode: "all", waitMs: 60000, blocked: true });
+      assert.equal(batch.structuredContent.unread.length, 2);
+      const { jobId, resultOffset } = batch.structuredContent.unread[0];
+      const unread = async () => JSON.parse((await client.callTool("subagent_sessions")).content[0].text)
+        .recentJobs.find(j => j.jobId === jobId).unread;
+      assert.equal((await unread()).readWith.resultOffset, 4000);
+      const page = async args => JSON.parse((await client.callTool("subagent_wait", args)).content[0].text);
+      const skip = await page({ jobId, resultOffset: 8000 });
+      assert.equal(skip.readWith.resultOffset, 4000);
+      const mid = await page({ jobId, resultOffset });
+      assert.equal(mid.readWith.resultOffset, 8000);
+      assert.equal((await unread()).readWith.resultOffset, 8000);
+      let next = mid;
+      while (next.readWith) next = await page(next.readWith);
+      assert.equal(next.remainingChars, 0);
+      assert.equal(await unread(), undefined);
     });
 
     await test("Scout limits access, uses Terra and pages oversized reports without losing evidence", async () => {

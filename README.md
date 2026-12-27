@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.10.0)
+# AGY Subagent Hub (`subagent-hub` v4.11.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -8,9 +8,59 @@
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
 
+## 4.11.0 工作树依赖、复验与合入检查
+
+### 让隔离工作树具备测试条件
+
+项目如果依赖 Git 忽略的本地文件，在单次委派或批次的写步骤中声明 `requiredInputs`。路径相对该任务的 `cwd`。使用 `worktree:true` 和 `worktreePolicy:"required"`。Hub 在启动模型前检查这些路径，缺失时报告 `[Environment preflight]`。只在原目录存在 `node_modules` 时，未声明为必需的依赖会产生提示，不会阻止无依赖的任务。
+
+~~~json
+{
+  "cwd": "F:/example",
+  "sandbox": "workspace-write",
+  "worktree": true,
+  "prompt": "拆分存储模块，保持接口兼容并运行指定测试",
+  "allowedPaths": ["server/store.ts", "server/storeSchema.ts"],
+  "requiredInputs": ["node_modules/three", "private/dictionary.json"],
+  "deliverables": [{"path": "server/storeSchema.ts", "added": "initStoreSchema"}],
+  "strictVerification": true,
+  "verificationMode": "targeted",
+  "verificationCommands": ["node --test tests/*.test.ts"],
+  "waitMs": 0
+}
+~~~
+
+**默认不复制任何文件。** `requiredInputs` 只检查存在性。允许模型读取的非敏感测试资源可由宿主按项目配置。在宿主环境变量 `SUBAGENT_POLICY_JSON` 的原有 `projects` 数组中合并对应项，保留现有授权。下面是配置值示例，插件不会自动写入。
+
+~~~json
+{"projects":[{"cwd":"F:/example","worktreeInputs":["node_modules","private/dictionary.json"]}]}
+~~~
+
+- `worktreeInputs` 仅在工作目录精确匹配的隔离写任务中生效。每轮独立复制最多 24 个指定文件或名为 `node_modules` 的目录，合计最多 1 GiB、60,000 个条目、64 层。源和目标均须被 Git 忽略且不含已跟踪文件。禁止覆盖、通配符、符号链接和目录联接。不会联网安装或执行初始化脚本。
+- 只授权可交给所选模型和路由的内容。避免凭据、生产数据和整份私有目录。必要时为该项目设置 `denyRelay:true`。副本按普通工作区文件处理，任务结束后检查并清理。输入被改动、加入暂存区或清理失败时必须检查，不能直接合入。异常终止后可能保留副本。
+- 通过 `subagent_quota({cwd,includePolicy:true})` 查看生效的项目授权。配置变更后需重新加载服务。更多示例见[执行策略](skills/subagent-hub/references/execution.md)。
+
+### 失败后怎么接着做
+
+| 结果 | 下一步 |
+|---|---|
+| `environment` | 核对依赖诊断。派发前缺项且未写入时修正环境再派发。已保留改动时优先原地复验。 |
+| `test_failed` | 检查测试输出和代码，修复后按原约束续接。测试退出失败本身不能证明代码存在缺陷。 |
+| `delivery` | 核对缺失的文件、符号、测试或写入者声明。续接时保留交付清单。 |
+| `verification` | 补充可识别的测试成功证据。 |
+| `scope`、`input_integrity`、`snapshot_changed` | 先检查越界、临时输入或快照变化，保留现场。 |
+
+若回执给出 `continueJobId`，在单次 `subagent_delegate` 中沿用原始工作目录、范围、`requiredInputs`、验证命令和权限配置。改动已完成且仅需重新验证时，加上 `verifyOnly:true`，提示词改为仅复验。此模式要求严格的 `targeted` 验证和可识别的单条测试命令，检查每条命令的新成功记录和工作树指纹。复验仍会调用一次子代理，沿用写任务沙箱。代码需要修改时使用普通续接。
+
+`subagent_worktree_integrate` 的 `check` 返回 `clean`、`canApply` 和 `blockers`。`clean` 只代表 Git 补丁状态。只有 `canApply:true` 才进入人工或主模型验收后的 `apply`。提交合入时再次检查门禁。MCP 离线时调度台只做 Git 预检，无法确认合入资格。
+
+### 并行调查与续读
+
+两个及以上全部为 Scout 的批次省略 `waitMs` 时立即返回任务编号。显式指定的派单等待时间仍有效。先做独立工作，再用 `waitMs:0` 领取。对运行中的 Scout 或写任务，`subagent_wait` 超过 5 秒需传 `blocked:true`。批次的 `unread` 列出待续读项。使用 `readWith` 续读，直到 `remainingChars` 为零。`subagent_sessions` 和调度台会显示尚未连续领取的内容量。跳页或重复读取不会跳过缺口。
+
 ## 4.10.0 后台等待、交付检查与会话归属
 
-- 后台写任务以 `waitMs:0` 派发。先做独立工作，在阶段节点用 `waitMs:0` 领取结果。若 `subagent_wait` 包含运行中的写任务，超过 5 秒的等待默认立即返回进度。确实需要阻塞时传 `{"jobId":"…","blocked":true,"waitMs":60000}`。短只读调查、取消、续读和中途指导沿用原策略。外部 `waitCommand` 仍会阻塞调用方，只在没有独立工作时执行。
+- 后台写任务以 `waitMs:0` 派发。先做独立工作，在阶段节点用 `waitMs:0` 领取结果。若 `subagent_wait` 包含运行中的写任务，超过 5 秒的等待默认立即返回进度。确实需要阻塞时传 `{"jobId":"…","blocked":true,"waitMs":60000}`。取消、续读和中途指导沿用原策略。外部 `waitCommand` 仍会阻塞调用方，只在没有独立工作时执行。
 - 在单次委派或批次的写任务里设置 `deliverables`，例如 `[{"path":"src/db.rs","added":"fn migrate_platforms"},{"path":"tests/db.rs","added":"fn migrates_legacy_platforms"}]`。每项检查仓库相对路径及新增的非空文本，可用 `added` 指定新增行必须包含的字面量。最多 24 项，使用正斜线和干净的 Git 基线。删除、只有旧代码、无法读取或超过检查上限的差异均不能充当新增证据。用例名称只能定位改动，仍需审查断言并通过 `strictVerification:true` 检查测试执行。
 - 缺项、写入者声明 `[UNDELIVERED]`，或明确要求新增测试而答复声明未添加时，任务会以 `[Incomplete delivery]` 失败，阻止应用和下游复用。自然语言识别限于常见中英文表述。按回执检查工作树，符合续接条件时原样保留清单及顺序，补齐后重新验证。共享目录写入不会自动撤销。
 - 优先使用宿主 MCP 元数据中的会话或 Cascade 标识。默认 `plugin_data` 布局下若缺失，插件在派单后异步查找最近一分钟更新的宿主日志，最多尝试三次，每份仅检查末尾 512 KiB。仅按原始派单回执中的任务编号匹配，冲突不归属。匹配结果以 `observedConversationId` 单独保存在本机，供调度台和 `subagent_sessions` 展示，标为 `transcript`。它不参与任务授权，也不能替代宿主提供的会话隔离。可设置 `SUBAGENT_RECEIPTS=false` 关闭此回填。
@@ -87,7 +137,7 @@
 
 - 技能首页给出常用参数，按需查看单个工具定义。后台开发和长任务流程见 [dispatch](skills/subagent-hub/references/dispatch.md)。
 - 用户要求解释未识别的状态、枚举或错误码时，在授权范围内对项目字典或配置做一次精确补查。仅在允许时检查已知被忽略的业务文件，跳过敏感文件、构建产物和依赖。明确的目录限制优先，无法证实就保留未知。
-- 短调查与已请求的独立审计建议在同一批次显式传 waitMs=60000。同步完成时直接检查各项结果。仍在运行可用 subagent_wait({jobIds, mode:"all", waitMs:60000}) 合并等待和领取，之后只继续等待剩余任务。后台任务仍可传 0。服务器默认等待和任务预算保持不变。
+- 有独立工作时以 `waitMs:0` 派发调查。在真正依赖结果时使用 `subagent_wait({jobIds,mode:"all",blocked:true,waitMs:60000})`，之后只等待剩余任务。
 - 普通 Git 审计从最终执行结果保存输入、缓存、输出和推理 Token，与报告口径一致。推理量属于输出的一部分。未提供用量时保留未知，旧记录不回填。缓存和真实消耗需在宿主中实测。
 
 ## 4.5.0 审计证据与收敛
@@ -122,7 +172,7 @@ Gemini 始终沿用用户在 Antigravity 模型选择器里的选择。跨模块
 ```
 
 - 专用入口固定 Terra 只读。默认 auto 允许 Plus 不足时回退到中转，禁止中转时指定 subscription。沿用普通任务的 jobId 和等待机制。
-- 每份 Scout 报告通常控制在 800–1500 Token 或更短，复杂证据可适当放宽，回传正文每页最多 4000 个 UTF-16 代码单元。单次返回用 `jobId` 与 `nextOffset` 作为 `subagent_wait` 的 `jobId` 与 `resultOffset`，批量返回可直接用各条 `readWith`。只在需要时续读。普通 `batch-scan` 只选择档位，强制只读和分页须选 Scout。
+- 每份 Scout 报告通常控制在 800–1500 Token 或更短，复杂证据可适当放宽，回传正文每页最多 4000 个 UTF-16 代码单元。单次返回用 `jobId` 与 `nextOffset` 作为 `subagent_wait` 的 `jobId` 与 `resultOffset`，批量返回可直接用各条 `readWith`。用 `readWith` 检查并领取余页。普通 `batch-scan` 只选择档位，强制只读和分页须选 Scout。
 - 发现阶段新增输入约 15K 时复核范围，约 30K 时停止广泛读取。两者是给宿主的操作建议，Hub 无法拦截宿主原生读文件操作。
 - **Gemini 独立验收**。对 GPT 实现和审计意见，核对原始需求、实际差异、相关代码、触发条件和测试证据。逐项决定采纳、调整、驳回或待验证，说明重要分歧和剩余风险。禁止仅凭 GPT 结论合入或修改代码。
 - [常驻规则模板](rules/subagent-hub.md) 供部署时合并到 `~/.gemini/config/rules/subagent-hub.md`，保留已有用户约束。仅更新仓库不会改变正在运行的宿主。
@@ -234,6 +284,7 @@ agy-subagent-hub/
 ├── assets/
 │   └── logo.svg
 ├── scripts/
+│   ├── worktree-environment.mjs       # 隔离工作树输入检查、按授权准备和清理
 │   ├── execution-policy.mjs           # 项目授权、中转预算与主机升级
 │   ├── delegate-policy.mjs            # 验证指引、临时缓存与时间提醒
 │   ├── throughput.mjs                 # 委派吞吐与并发统计
@@ -417,17 +468,17 @@ MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT
 - Git 审查统一使用包含明确范围和审计规则的只读执行，支持未提交改动、`base` 或 `commit`。`base` 与 `commit` 互斥。
 ### 等待、认领与续读
 
-1. 写任务长等待需显式传 `blocked:true`，详见上方 4.10.0 说明。`waitMs` 控制本次调用等待多久（默认 15,000 毫秒，最大 150,000 毫秒）；`timeoutSec` 控制任务执行预算（委派默认 900 秒，直连与审查默认 300 秒）。等待结束不等于任务超时。排队时间还可能拉长批次总耗时。
+1. 写任务和 Scout 长等待需显式传 `blocked:true`，详见上方 4.11.0 说明。`waitMs` 控制本次调用等待多久（并行纯 Scout 批次默认 0，其他调用默认 15,000 毫秒，最大 150,000 毫秒）；`timeoutSec` 控制任务执行预算（委派默认 900 秒，直连与审查默认 300 秒）。等待结束不等于任务超时。排队时间还可能拉长批次总耗时。
 2. `waitCommand` 等待完成信号，并在需要时只读查询 SQLite。退出码 `0` 表示满足等待条件，**不表示执行成功**；`2` 表示等待超时。它不领取正文，也不取消任务。
 3. 调用 `subagent_wait` 传 `jobId` 或 `jobIds`（最多 16 个）。`mode:"any"` 等至少一个结束，`"all"` 在等待预算内等全部结束。检查每个结果及 `hasErrors`；下一次只传 `runningJobs` 中的 `jobId`。同步调用已经返回的结果也算已认领。
-4. 结果回包以 512 KiB 为预算，与上游工件的大小限制相互独立。批量项标记 `paged:true` 时，把 `readWith` 直接作为 `subagent_wait` 参数；若单任务已返回第一页，则从 `nextOffset` 继续。逐页拼接 `output` 至 `nextOffset:null` 后再解析。偏移量是 UTF-16 位置，不是字节数。
+4. 结果回包以 512 KiB 为预算，与上游工件的大小限制相互独立。批量项标记 `paged:true` 时，把 `readWith` 直接作为 `subagent_wait` 参数；若单任务已返回第一页，则从 `nextOffset` 继续。按偏移量拼接 `output`。当 `remainingChars` 大于零时按 `readWith` 补齐缺口，再解析完整结果。偏移量是 UTF-16 位置，不是字节数。
 5. `steer` 限一个支持引导的活动任务，需在持有该任务的 MCP 实例发起。停止后台任务需显式 `cancel:true`。`cancelling` 表示尚在收尾，不能据此判定已停止或写入已撤销。
 
 ### 验收与合入
 
 - `worktree:true` 等价于 `worktreePolicy:"required"`，无 Git 或无 HEAD 时不会降级。明确传 `preferred` 才允许缺少 Git 基线时回到原目录；`off` 不申请新工作树。单写者未要求隔离时仍直接写入。严格范围策略和严格验证要求可审计的 Git 基线。范围检查是事后审计，不是文件系统权限沙箱。
 - `strictVerification:true` 要求有效成功测试证据且无越界；`preset:"tdd-hardening"` 另要求同一目录同一命令先失败后通过。普通模式仅提供信号。**任务完成不等于通过验收**，应独立核对测试内容、输出和提交范围。
-- 验收后只对 `build` 的 `jobId` 做 `mode:"check"`，再 `mode:"apply", cleanupAfter:false`，不要把各个父节点重复合入。检查 `applied`、`receiptSaved`、`cleanupStatus` 和主仓实际差异。已经 `applied:true` 时不要因后续失败而重放。`cherry-pick` 仅用于干净的提交型工作树及干净的目标，不能代替合成快照的 `apply`。暂存与未暂存重叠时先人工整理；空补丁、忽略文件、源变化等情况不自动清理。另行清理时 `force:true` 会丢弃未交付的内容，必须先明确确认。
+- 验收后只对 `build` 的 `jobId` 做 `mode:"check"`，确认 `canApply:true` 后再 `mode:"apply", cleanupAfter:false`，不要把各个父节点重复合入。检查 `applied`、`receiptSaved`、`cleanupStatus` 和主仓实际差异。已经 `applied:true` 时不要因后续失败而重放。`cherry-pick` 仅用于干净的提交型工作树及干净的目标，不能代替合成快照的 `apply`。暂存与未暂存重叠时先人工整理；空补丁、忽略文件、源变化等情况不自动清理。另行清理时 `force:true` 会丢弃未交付的内容，必须先明确确认。
 
 ---
 

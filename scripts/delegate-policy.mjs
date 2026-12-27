@@ -1,3 +1,4 @@
+import { validateInputs } from "./worktree-environment.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +12,8 @@ const cacheKeys = {
 };
 
 export const delegateOptions = {
+  requiredInputs: { type: "array", items: { type: "string" }, maxItems: 24,
+    description: "Detached writer preflight. Require cwd-relative paths. Does not grant copying." },
   deliverables: { type: "array", description: "Required Git changes. Repo-relative file and optional literal expected on an added line.",
     items: { type: "object", additionalProperties: false, required: ["path"], properties: {
       path: { type: "string" }, added: { type: "string", description: "New test name or feature symbol" },
@@ -28,6 +31,10 @@ export const delegateOptions = {
 export function validateDelegateOptions(args, delegate = true) {
   if (!delegate && Object.keys(delegateOptions).some(k => args[k] !== undefined)) {
     throw Error("Verification, cache and reminder options require a delegate run");
+  }
+  if (args.requiredInputs !== undefined) {
+    validateInputs(args.requiredInputs);
+    if (args.sandbox !== "workspace-write") throw Error("requiredInputs requires a detached writer");
   }
   if (args.networkGraceSec !== undefined && (!Number.isFinite(args.networkGraceSec) || args.networkGraceSec < 0 || args.networkGraceSec > 180))
     throw Error("networkGraceSec must be between 0 and 180");

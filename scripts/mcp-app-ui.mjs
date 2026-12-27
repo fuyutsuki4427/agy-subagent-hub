@@ -291,7 +291,7 @@ export function buildMonitorAppHtml() {
         projectFilter, changedOnly, confirmKey, hostConnected,
         active.map((j) => [j.jobId, j.status, j.telemetry?.phase, j.telemetry?.traceCount]),
         unclaimed.map((job) => [job.jobId, job.actualStatus]),
-        recent.slice(0, 20).map((j) => [j.jobId, j.status, j.worktreePath, j.changedFilesCount]),
+        recent.slice(0, 20).map((j) => [j.jobId, j.status, j.worktreePath, j.changedFilesCount, j.failureKind, j.unread?.remainingChars]),
         sessions.map((s) => [s.sessionKey, s.threadId, s.worktreePath, s.warm]),
         quota?.fetchedAt, quota?.gateway?.reachable, quota?.localStrata?.available, quota?.cached, health?.ok, health?.modelCount,
       ]);
@@ -383,12 +383,12 @@ export function buildMonitorAppHtml() {
         const applyKey = "apply:" + j.jobId;
         const cleanKey = "clean:" + j.jobId;
         const wtBtn = j.worktreePath && j.kind !== "review" && j.status !== "running"
-          ? '<button class="btn btn-sm" data-check-wt="' + esc(j.jobId) + '" style="margin-right:4px">检测冲突</button>' +
+          ? '<button class="btn btn-sm" data-check-wt="' + esc(j.jobId) + '" style="margin-right:4px">检查合入</button>' +
             '<button class="btn btn-sm" data-apply-wt="' + esc(j.jobId) + '" style="margin-right:4px">' + (confirmKey === applyKey ? "确认合入?" : "合入主仓") + "</button>" +
             '<button class="btn btn-sm btn-danger" data-clean-wt="' + esc(j.jobId) + '">' + (confirmKey === cleanKey ? "确认强删?" : "清理 Worktree") + "</button>"
           : "";
         const stCls = j.ok ? "b-ok" : j.status === "cancelled" ? "b-warn" : "b-err";
-        return '<div class="job-card"><div class="job-top"><div><span class="badge ' + stCls + '">' + esc(j.status) + '</span> <strong class="mono">' + esc(j.model || "") + '</strong> ' + routeBadge(j) + ' <span class="badge">' + esc(j.sandbox || "") + '</span>' + (j.sessionKey ? ' <span class="badge">#' + esc(j.sessionKey) + "</span>" : "") + '</div><div><span class="mono" style="margin-right:8px;color:var(--muted)">' + fmtDur(j.durationMs) + "</span>" + wtBtn + '</div></div><div style="font-size:11.5px;color:var(--muted)">' + esc(j.cwd || "") + "</div>" + chipsHtml + (j.diffStat ? '<pre class="diff-pre">' + colorDiff(j.diffStat) + "</pre>" : "") + "</div>";
+        return '<div class="job-card"><div class="job-top"><div><span class="badge ' + stCls + '">' + esc(j.failureKind || j.status) + '</span> <strong class="mono">' + esc(j.model || "") + '</strong> ' + routeBadge(j) + ' <span class="badge">' + esc(j.sandbox || "") + '</span>' + (j.sessionKey ? ' <span class="badge">#' + esc(j.sessionKey) + "</span>" : "") + '</div><div><span class="mono" style="margin-right:8px;color:var(--muted)">' + fmtDur(j.durationMs) + "</span>" + wtBtn + '</div></div><div style="font-size:11.5px;color:var(--muted)">' + esc(j.cwd || "") + "</div>" + (j.unread ? '<div>待续读 ' + esc(j.unread.remainingChars) + ' 字符</div>' : '') + chipsHtml + (j.diffStat ? '<pre class="diff-pre">' + colorDiff(j.diffStat) + "</pre>" : "") + "</div>";
       }).join("") : '<div class="empty">暂无符合筛选条件的历史任务</div>';
 
       const rootEl = document.getElementById("root");
@@ -441,7 +441,7 @@ export function buildMonitorAppHtml() {
           btn.disabled = true;
           try {
             const res = await callAppTool("subagent_app_control", { action: "integrate_worktree", jobId: btn.dataset.checkWt, mode: "check" });
-            showToast(res?.ok ? (res.noop ? "Worktree 无新增改动" : ("冲突检测通过（" + (res.changedFiles?.length || 0) + " 文件）")) : ("存在冲突: " + (res?.error || "")));
+            showToast(res?.ok && res.canApply ? (res.noop ? "Worktree 无新增改动" : ("冲突检测通过（" + (res.changedFiles?.length || 0) + " 文件）")) : ("暂不可合入 " + (res?.error || "请核实交付和测试证据")));
           } catch (e) {
             showToast("检测失败: " + e.message);
           } finally {
