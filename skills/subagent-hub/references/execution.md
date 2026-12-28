@@ -1,10 +1,10 @@
-# Execution policy · 4.15.0
+# Execution policy · 4.15.1
 
 For a retained writer use continueJobId with inheritPolicy=true and a new instruction. Only verify unchanged, complete edits with strict targeted tests via verifyOnly=true. Repair missing host inputs first. Check contract changes and inspect scope or input-integrity failures before continuing. In worktreeInputMode=required declare exact requiredInputs covered by the project's grant.
 
 ## Dispatch
 
-Gemini writes the detailed plan and acceptance criteria before delegating. Keep frontend files and mixed client/server files with Gemini. Send only relevant parts of the plan and ask for a concise result. Use `subagent_quota({brief:true})` for a short estimate, or pass `cwd` and `includePolicy:true` for grants, tickets, recent maintenance history and estimated relay costs. Do not fetch full history on each turn.
+Dispatch discovery scouts before detailed planning. Gemini writes the plan and acceptance criteria before delegating implementation. Keep frontend files and mixed client/server files with Gemini. Send only relevant parts of the plan and ask for a concise result. Use `subagent_quota({brief:true})` for a short estimate, or pass `cwd` and `includePolicy:true` for grants, tickets, recent maintenance history and estimated relay costs. Do not fetch full history on each turn.
 
 - L0 uses the default read-only sandbox for investigation. L1 uses workspace-write for project changes. Use a detached worktree, backend allowedPaths, protectUi and onViolation=fail. Verify the Git delta before integrating.
 - L2 requires an exact trusted project cwd and workspace-write. Request only needed options in delegate or an individual batch delegate step. `networkAccess:true` permits network operations such as dependency downloads. `extraWriteRoots` lists existing absolute directories in the grant. L2 never auto-replays. Git scope audits do not cover external paths, installed software, ignored outputs or network side effects. Check those separately. Local Strata and read-only jobs cannot request L2.

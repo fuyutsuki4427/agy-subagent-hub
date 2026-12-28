@@ -50,6 +50,48 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
     return { cwd, dataDir, run, start, store: createStateStore({ dataDir }) };
   }
 
+  await test("Host rule and Skill keep the explicit GPT dispatch decision ahead of bulk reads", async () => {
+    const read = file => fs.readFileSync(new URL("../" + file, import.meta.url), "utf8");
+    const rules = read("rules/subagent-hub.md");
+    const skill = read("skills/subagent-hub/SKILL.md");
+    assert.match(rules, /^---\r?\ntrigger: always_on/);
+    assert.equal(JSON.parse(read("package.json")).version, HUB_VERSION);
+    assert.ok(skill.includes("# Subagent Hub " + HUB_VERSION));
+    assert.match(JSON.parse(read("plugin.json")).description, /\/subagent-hub.*dispatch GPT/i);
+    for (const entry of [rules, skill.split(/^## Frontend/m)[0]]) {
+      assert.match(entry, /\/subagent-hub.*dispatch at least one useful GPT task/i);
+      assert.match(entry, /cross-module.*mixed client\/server.*>5-file.*subagent_scout.*subagent_batch.*before bulk reads/i);
+      assert.match(entry, /Default to Hub.*backend implementation.*debugging.*tests.*requested Git audits/i);
+      assert.match(entry, /direct-only.*offline.*read-only/i);
+      assert.match(entry, /skipping GPT.*explain why/i);
+    }
+    assert.doesNotMatch(skill, /Gemini chooses whether|No minimum or automatic expansion/);
+  });
+
+  await test("Skill Scout example returns a read-only GPT job and a collectable result", async () => {
+    const skill = fs.readFileSync(new URL("../skills/subagent-hub/SKILL.md", import.meta.url), "utf8");
+    const example = skill.match(/^subagent_scout\(\{cwd, prompt:("[^"]+"), waitMs:(\d+)\}\)$/m);
+    assert.ok(example, "Keep a runnable single-scope example");
+    const { cwd, store, start } = await fixture("skill-scout");
+    const client = await start();
+    try {
+      const { tools } = await client.call("tools/list", {});
+      const scout = tools.find(t => t.name === "subagent_scout");
+      assert.match(scout.description, /before bulk reads/);
+      const args = { cwd, prompt: JSON.parse(example[1]), waitMs: Number(example[2]) };
+      assert.equal(args.waitMs, 0);
+      const reply = await client.callTool(scout.name, args);
+      const { jobId } = JSON.parse(reply.content[0].text);
+      assert.ok(jobId);
+      const job = store.getJob(jobId);
+      assert.equal(job.sandbox, "read-only");
+      assert.equal(job.requestedModel, "terra");
+      const result = await client.callTool("subagent_wait", { jobId, blocked: true, waitMs: 60000 });
+      assert.equal(result.isError, false, result.content[0].text);
+      assert.equal(store.getJob(jobId).status, "completed");
+    } finally { await client.close(); }
+  });
+
   await test("Job provenance survives reload, metadata updates and partial result reads across MCP instances", async () => {
     const { cwd, dataDir, start, store } = await fixture("provenance");
     const original = await start();

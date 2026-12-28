@@ -1,11 +1,18 @@
 ---
 name: subagent-hub
-description: Gemini chooses parallel read-only scouts and reuses evidence before broad reads. Gemini plans, implements the frontend and independently verifies GPT code and reviews.
+description: On /subagent-hub engineering requests, dispatch GPT early for discovery, backend work, tests or requested reviews. Gemini plans, implements the frontend and independently verifies results.
 ---
 
-# Subagent Hub 4.15.0
+# Subagent Hub 4.15.1
 
-Keep the user's Gemini model. Gemini owns requirements, interfaces, frontend work, tests of its changes and final acceptance. Forbid relay across all uses with route="subscription" and dataPolicy="no-relay". Local-only work requires local execution and dataPolicy="local-only". Use optional fields only when advertised by tools/list. On older hosts use full inputs and the original wait flow.
+## First decision
+
+Keep the user's Gemini model. Respect direct-only, offline, read-only, model, budget and data restrictions first. Never send secrets. When relay is forbidden, pin route="subscription" and dataPolicy="no-relay" on every cloud step. Local-only work requires local execution and dataPolicy="local-only". Invoking the Skill grants no extra permissions.
+
+1. On an explicit /subagent-hub engineering request, dispatch at least one useful GPT task early when permitted. Use the requested task directly if already scoped. Only count actual jobs. Reading instructions, checking quota or opening the monitor is insufficient. Reuse relevant job IDs on resume.
+2. For cross-module, mixed client/server or >5-file discovery, take a bounded fastsh inventory, then call subagent_scout or subagent_batch before bulk reads or detailed planning. Send independent questions in parallel. Even on frontend work, a scout can trace data flow or locate regression tests.
+3. Default to Hub for substantial backend implementation, debugging, tests and requested Git audits. Gemini owns requirements, interfaces, frontend edits, tests of its changes and final acceptance. For mixed deployment work, keep credentials and operations with Gemini. Without a Git baseline, use a safe read-only code scope if available. Never weaken writer isolation.
+4. Skip GPT for simple Q&A, tiny edits, status-only requests, sensitive operations with no safe scope, or unavailable or prohibited routes. If explicitly invoked and skipping GPT, briefly explain why. Report blocked or failed attempts accurately. Avoid filler jobs and duplicate dispatch.
 
 ## Frontend edits in Gemini
 
@@ -15,7 +22,7 @@ Keep the user's Gemini model. Gemini owns requirements, interfaces, frontend wor
 
 ## Dispatch and collection
 
-Use absolute cwd. Ask one bounded question per independent scope. Examples for the current service
+Use absolute cwd. Ask one bounded question per independent scope. Use optional fields only when advertised by tools/list. On older hosts use full inputs and the original wait flow. Examples for the current service
 
 ```js
 subagent_scout({cwd, prompt:"Trace the platform selector and cite the migration tests.", waitMs:0})
@@ -35,10 +42,10 @@ Use the last call only at a dependency. Otherwise keep working and collect with 
 
 ## Autonomous discovery
 
-Gemini chooses whether, how many, how deep and when to follow up. Use the shapes below directly and inspect only missing tool fields. No schema preload. Use absolute cwd, paths and questions, never bulk source.
+After the first decision, Gemini chooses scope count, depth and follow-ups. Use the shapes below directly and inspect only missing tool fields. No schema preload. Use absolute cwd, paths and questions, never bulk source.
 
 1. Start with a bounded inventory. For tiny or offline tasks search and slice locally. Before broad reads, split independent questions by module or interface, including frontend state, backend, migration, tests. Give each boundary one owner. Avoid one omnibus scout followed by a manual repo sweep.
-2. One scope: subagent_scout({cwd,prompt,waitMs:0}). Multiple: subagent_batch({cwd,maxConcurrency:n,waitMs:0,tasks:[{id:"ui",preset:"scout",prompt:uiFacts},{id:"storage",preset:"scout",taskType:"complex",prompt:migrationFacts}]}). Each step read-only. Pick n=1–8 (default 3), considering quota, overlap and total report size. Typical counts: local 0–1, small 1–2, medium 2–5, large 4–8; use waves for larger scopes. No minimum or automatic expansion.
+2. One scope: subagent_scout({cwd,prompt,waitMs:0}). Multiple: subagent_batch({cwd,maxConcurrency:n,waitMs:0,tasks:[{id:"ui",preset:"scout",prompt:uiFacts},{id:"storage",preset:"scout",taskType:"complex",prompt:migrationFacts}]}). Each step read-only. Pick n=1–8 (default 3), considering quota, overlap and total report size. Typical counts: small 1–2, medium 2–5, large 4–8. Use waves for larger scopes. Do not expand automatically.
 3. Terra medium by default; choose taskType="complex" for high on difficult dependencies or compatibility. Hard root cause: read-only delegate or batch step with preset="scout", model="sol" (medium, complex high). Facts only, no implicit review.
 4. Merge cited findings once. Plan from verified contracts and pass relevant facts to implementers. Check decisive slices for high-impact decisions, gaps, conflicts or stale facts. Ask a focused follow-up, reuse an available session or raise effort as needed. Independent judgment does not require replaying every investigation. Defer full reads for your own edits until implementation.
 5. Track approximate new planning context across all scopes. At 15K check duplication; at 30K stop broad scans and delegate gaps; at 50K identify a concrete engineering reason before further reads. Continue autonomously when justified. These checkpoints exclude implementation, debugging, testing and acceptance.

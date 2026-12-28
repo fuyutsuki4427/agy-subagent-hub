@@ -221,7 +221,7 @@ const executionOptions = {
 const TOOLS = [
   {
     name: "subagent_scout",
-    description: "One read-only scope. Use waitMs:0 while independent work remains. Terra medium, complex high. Split independent questions via subagent_batch with preset=scout. Reuse citations and check gaps selectively.",
+    description: "Dispatch a read-only GPT scout before bulk reads for cross-module, mixed client/server or >5-file discovery. Terra medium, complex high. Use waitMs:0 and subagent_batch with preset=scout for independent questions. Reuse citations.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["cwd", "prompt"],
       properties: {
@@ -1017,7 +1017,7 @@ for (const tool of TOOLS) {
   }
 }
 const shortHelp = {
-  subagent_delegate: "Use subagent_scout before bulk reads. Background writer: waitMs:0, deliverables for required changes. Continue independent work.",
+  subagent_delegate: "Default to GPT for substantial backend implementation, debugging and tests. Scout before bulk reads. Isolate writers with waitMs:0 and deliverables. Continue independent work.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
   subagent_batch: "Gemini chooses 1-8 concurrent scopes. Use {cwd,maxConcurrency,waitMs:0,tasks:[{id,preset:\"scout\",prompt}]} for independent facts. Review only on request. Isolate writers.",
   subagent_wait: "Work independently first. Check at milestones with waitMs:0. Long scout/writer waits require blocked:true. Follow unread/readWith until remainingChars=0.",

@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.15.0)
+# AGY Subagent Hub (`subagent-hub` v4.15.1)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,13 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.15.1 显式调用时主动派单
+
+- 对明确使用 `/subagent-hub` 的工程需求，Gemini 先读 Skill，在权限和额度允许时尽早给 GPT 派至少一项有用的工作。续接优先复用已有任务。读 Skill、查额度和打开调度台都不算派单。
+- 跨模块、前后端联动或预计超过 5 个文件的调查，先小范围定位，再派只读 Scout，然后才详细规划或批量读代码。实质性后端开发、调试、测试和用户要求的 Git 审查默认交给 Hub。Gemini 负责前端实现、相应测试和最终验收。
+- 简单问答、极小修改、仅查状态、离线限制、敏感操作或没有可用通道时可以跳过 GPT，显式调用时简述原因。部署与开发混合的需求，可把安全的代码调查交给 GPT，凭据和服务器操作留在主控端。继续遵守只读、数据用途、通道、费用和工作树限制。
+- 这些规则指导宿主选择工具。核验时查看当前需求对应的 GPT 任务编号、模型和状态。插件无法强制拦截宿主的直接读写，也不会因加载 Skill 自动发起推理。
 
 ## 4.15.0 后台派单、证据摘选与需求进度
 
