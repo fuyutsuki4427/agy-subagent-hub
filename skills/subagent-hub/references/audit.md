@@ -1,6 +1,10 @@
 # Audit and acceptance
 
-Use only the user's agreed scope. No automatic audits, retries for more findings or repair loops. The selected Gemini model owns final decisions. No review verdict authorizes edits or integration.
+The selected Gemini model initiates independent review on request or when a second assessment would materially reduce risk within the user's scope. Honor opt-outs, budget, route and data restrictions. Usually one focused proactive pass suffices. Never chain a review to every scout or edit, retry to generate findings or start a repair loop. Gemini owns final decisions. No review verdict authorizes edits or integration.
+
+Target a concrete uncertainty in the actual candidate, including Gemini-authored changes. Prefer Sol medium for ordinary regressions and critical-review (Astra medium) for high-impact risks while the decision is still reversible. A tiny change to an access check can warrant more scrutiny than a large mechanical rename. Reuse evidence that still covers the candidate.
+
+For a history rewrite, check the affected refs and local retention directly before pushing. A single commit diff cannot establish that all historical objects were removed. If history may contain secrets, keep raw inspection local. Use a read-only reviewer on a safe scope such as a sanitized verification script or redacted evidence, and report limits. Keep credentials, pushes and deployments with Gemini.
 
 ## Evidence
 

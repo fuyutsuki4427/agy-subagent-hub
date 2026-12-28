@@ -242,7 +242,7 @@ const TOOLS = [
   },
   {
     name: "subagent_delegate",
-    description: `Delegate a coding, scouting, analysis, or review task to Cloud OpenAI Codex (default 'sol': Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback; 'astra' for dedicated preset='audit-strict' audits with default effort='${DEFAULT_AUDIT_REASONING_EFFORT}' and deep escalation via Plus '${ASTRA_SUBSCRIPTION_MODEL}' first with auto '${ASTRA_RELAY_MODEL}' fallback; 'terra' for low-weight read-only codebase scouting and mechanical cloud batches) or opt-in Local Strata Qwen4 (model='local'/'qwen4' or route='local': $0 offline 1-slot — strictly for offline-only exploration or tightly scoped mechanical edits paired with executable tests; never use local Qwen4 for security audits, policy/spec adjudication, or routine coding). Supports UI/path write-scope guards (protectUi/allowedPaths/forbiddenPaths/onViolation), SPEC contract prefix locking, Fail-to-Pass TDD hardening, audit-strict & read-only scout presets, E-drive detached Git worktrees, frozen diffs, live telemetry + event-driven wait (subagent_wait), trace inspection (subagent_trace), compaction, branching, and cleanup.`,
+    description: `Proactively delegate independent non-UI implementation and tests when worthwhile. Gemini can handle tiny low-risk edits. Delegate a coding, scouting, analysis, or review task to Cloud OpenAI Codex (default 'sol': Plus subscription '${DEFAULT_SUBSCRIPTION_MODEL}' first with auto '${DEFAULT_RELAY_MODEL}' fallback; 'astra' for dedicated preset='audit-strict' audits with default effort='${DEFAULT_AUDIT_REASONING_EFFORT}' and deep escalation via Plus '${ASTRA_SUBSCRIPTION_MODEL}' first with auto '${ASTRA_RELAY_MODEL}' fallback; 'terra' for low-weight read-only codebase scouting and mechanical cloud batches) or opt-in Local Strata Qwen4 (model='local'/'qwen4' or route='local': $0 offline 1-slot — strictly for offline-only exploration or tightly scoped mechanical edits paired with executable tests; never use local Qwen4 for security audits, policy/spec adjudication, or routine coding). Supports UI/path write-scope guards (protectUi/allowedPaths/forbiddenPaths/onViolation), SPEC contract prefix locking, Fail-to-Pass TDD hardening, audit-strict & read-only scout presets, E-drive detached Git worktrees, frozen diffs, live telemetry + event-driven wait (subagent_wait), trace inspection (subagent_trace), compaction, branching, and cleanup.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -526,7 +526,7 @@ const TOOLS = [
   {
     name: "subagent_batch",
     description:
-      "Orchestrate 1..12 tasks. dependsOn passes successful outputs. Use dependencyMode snapshot for isolated code composition, review for a single immutable upstream worktree, or context for text only. Multi-writer tasks require isolated checkouts by default.",
+      "Orchestrate 1..12 tasks. Gemini chooses independent writers and reviews based on scope and risk. dependsOn passes successful outputs. Use dependencyMode snapshot for isolated code composition, review for a single immutable upstream worktree, or context for text only. Multi-writer tasks require isolated checkouts by default.",
     inputSchema: {
       type: "object",
       properties: {
@@ -756,7 +756,7 @@ const TOOLS = [
   },
   {
     name: "subagent_review",
-    description: "Read-only Git review. Sol medium by default, critical-review uses Astra medium.",
+    description: "Read-only Git review on request or when independent review reduces risk. Target the actual change. Sol medium by default, critical-review uses Astra medium.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1017,15 +1017,15 @@ for (const tool of TOOLS) {
   }
 }
 const shortHelp = {
-  subagent_delegate: "Default to GPT for substantial backend implementation, debugging and tests. Scout before bulk reads. Isolate writers with waitMs:0 and deliverables. Continue independent work.",
+  subagent_delegate: "Give Sol independent backend work, debugging and tests when scoped. Gemini can handle tiny low-risk edits. Isolate writers with waitMs:0 and deliverables.",
   subagent_direct: "Local offline Qwen extraction only. Validate output. No tools.",
-  subagent_batch: "Gemini chooses 1-8 concurrent scopes. Use {cwd,maxConcurrency,waitMs:0,tasks:[{id,preset:\"scout\",prompt}]} for independent facts. Review only on request. Isolate writers.",
+  subagent_batch: "Gemini chooses 1-8 concurrent scopes. Use {cwd,maxConcurrency,waitMs:0,tasks:[{id,preset:\"scout\",prompt}]} for independent facts. Isolate writers. Use independent review where risk warrants.",
   subagent_wait: "Work independently first. Check at milestones with waitMs:0. Long scout/writer waits require blocked:true. Follow unread/readWith until remainingChars=0.",
   subagent_sessions: "Inspect jobs, sessions and queue without inference.",
   subagent_trace: "Page job events and evidence.",
   subagent_worktree_integrate: "Check canApply and blockers before apply. clean covers Git only. Retain failed edits for continuation.",
   subagent_worktree_cleanup: "Remove an inspected worktree. Force may discard edits.",
-  subagent_review: "Read-only Git audit. Zero bugs is valid. Use auditContext for focused rechecks. Sol medium, critical-review Astra medium.",
+  subagent_review: "Read-only Git review on request or when risk warrants. Sol medium for regressions, critical-review Astra medium before high-impact actions. Zero bugs is valid. Use auditContext for rechecks.",
   subagent_quota: "Estimate routing and remaining quota. brief omits detailed telemetry.",
   subagent_list_models: "List available Codex models.",
   subagent_open_monitor: "Open the Hub monitor.",

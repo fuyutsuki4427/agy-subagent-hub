@@ -1,9 +1,9 @@
 {
   "name": "subagent-hub",
   "displayName": "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
-  "version": "4.15.1",
+  "version": "4.15.2",
   "logo": "assets/logo.svg",
-  "description": "Use /subagent-hub to dispatch GPT early on engineering tasks. Run read-only Terra scouts before broad reads and delegate independent backend work, debugging, tests and requested reviews. Your selected Gemini owns planning, frontend work and acceptance. Includes Plus-first routing, local Strata and approved maintenance.",
+  "description": "Use /subagent-hub to dispatch GPT early. Gemini directs Terra discovery, Sol implementation and independent reviews based on risk and value. Gemini owns planning, frontend work and acceptance, and can handle tiny backend edits directly. Includes Plus-first routing, local Strata and approved maintenance.",
   "suggestedPrompts": [
     "打开子代理调度台并检查当前 Plus 额度、Magpie 网关和本地 Strata Qwen4 的实时状态",
     "用本地 Qwen4 直连快通道从构建或引擎日志中按固定 JSON 模板提取关键字段，并做原文校验",

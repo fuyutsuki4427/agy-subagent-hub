@@ -89,6 +89,61 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
       const result = await client.callTool("subagent_wait", { jobId, blocked: true, waitMs: 60000 });
       assert.equal(result.isError, false, result.content[0].text);
       assert.equal(store.getJob(jobId).status, "completed");
+      assert.equal(store.loadJobs().length, 1, "A scout must not spawn writers or reviews");
+    } finally { await client.close(); }
+  });
+
+  await test("Gemini can choose a scoped writer, an independent review or a tiny direct edit", async () => {
+    const read = file => fs.readFileSync(new URL("../" + file, import.meta.url), "utf8");
+    const skill = read("skills/subagent-hub/SKILL.md");
+    for (const entry of [read("rules/subagent-hub.md"), skill.split(/^## Frontend/m)[0]]) {
+      assert.match(entry, /Gemini decides.*No fixed sequence/i);
+      assert.match(entry, /Sol.*subagent_delegate.*tiny, low-risk backend edit directly/i);
+      assert.match(entry, /read-only subagent_review.*without a separate request.*Sol.*Astra.*critical-review/i);
+      assert.match(entry, /one proactive pass.*opt-outs/i);
+    }
+    const refs = ["dispatch", "audit"].map(name => read("skills/subagent-hub/references/" + name + ".md"));
+    const { start } = await fixture("routing-help");
+    for (const verbose of ["0", "1"]) {
+      const client = await start({ SUBAGENT_VERBOSE_TOOLS: verbose });
+      try {
+        const { tools } = await client.call("tools/list", {});
+        const help = name => tools.find(t => t.name === name).description;
+        assert.match(help("subagent_delegate"), /tiny low-risk/);
+        assert.match(help("subagent_review"), /risk.*critical-review.*Astra/);
+        assert.doesNotMatch([skill, ...refs, ...tools.map(t => t.description)].join("\n"),
+          /review only on request|requested Git audit only|reserve review calls for requested audits|no automatic audits/i);
+      } finally { await client.close(); }
+    }
+  });
+
+  await test("Direct Sol writer stays isolated until Gemini chooses an independent Astra review of its worktree", async () => {
+    const { cwd, start, store } = await fixture("optional-review");
+    const client = await start();
+    const runJob = async (name, args) => {
+      const reply = await client.callTool(name, { ...args, waitMs: 0 });
+      assert.ok(!reply.isError, reply.content[0].text);
+      const { jobId } = JSON.parse(reply.content[0].text);
+      const result = await client.callTool("subagent_wait", { jobId, blocked: true, waitMs: 60000 });
+      assert.ok(!result.isError, result.content[0].text);
+      return store.getJob(jobId);
+    };
+    try {
+      const writer = await runJob("subagent_delegate", { cwd, ...targeted, prompt: "[CHECK-GOOD]" });
+      assert.equal(store.loadJobs().length, 1, "No prerequisite scout or automatic review");
+      assert.match(writer.model, /-sol$/);
+      assert.equal(writer.sandbox, "workspace-write");
+      const readApp = root => fs.readFileSync(path.join(root, "app.txt"), "utf8").trim();
+      assert.equal(readApp(writer.worktreePath), "v2");
+      const review = await runJob("subagent_review", {
+        cwd: writer.worktreePath, uncommitted: true, taskType: "critical-review", prompt: "Check compatibility with spec.txt",
+      });
+      assert.equal(review.sandbox, "read-only");
+      assert.match(review.model, /-astra$/);
+      assert.equal(normalizeCwdKey(review.cwd), normalizeCwdKey(writer.worktreePath));
+      assert.equal(readApp(writer.worktreePath), "v2");
+      assert.equal(readApp(cwd), "v1");
+      assert.equal(store.loadJobs().length, 2, "No automatic repair or repeated review");
     } finally { await client.close(); }
   });
 

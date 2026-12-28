@@ -1,18 +1,23 @@
 ---
 name: subagent-hub
-description: On /subagent-hub engineering requests, dispatch GPT early for discovery, backend work, tests or requested reviews. Gemini plans, implements the frontend and independently verifies results.
+description: On /subagent-hub engineering requests, Gemini proactively dispatches GPT for discovery, implementation, tests or independent review as useful. Gemini plans, implements the frontend and independently verifies results.
 ---
 
-# Subagent Hub 4.15.1
+# Subagent Hub 4.15.2
 
 ## First decision
 
 Keep the user's Gemini model. Respect direct-only, offline, read-only, model, budget and data restrictions first. Never send secrets. When relay is forbidden, pin route="subscription" and dataPolicy="no-relay" on every cloud step. Local-only work requires local execution and dataPolicy="local-only". Invoking the Skill grants no extra permissions.
 
-1. On an explicit /subagent-hub engineering request, dispatch at least one useful GPT task early when permitted. Use the requested task directly if already scoped. Only count actual jobs. Reading instructions, checking quota or opening the monitor is insufficient. Reuse relevant job IDs on resume.
-2. For cross-module, mixed client/server or >5-file discovery, take a bounded fastsh inventory, then call subagent_scout or subagent_batch before bulk reads or detailed planning. Send independent questions in parallel. Even on frontend work, a scout can trace data flow or locate regression tests.
-3. Default to Hub for substantial backend implementation, debugging, tests and requested Git audits. Gemini owns requirements, interfaces, frontend edits, tests of its changes and final acceptance. For mixed deployment work, keep credentials and operations with Gemini. Without a Git baseline, use a safe read-only code scope if available. Never weaken writer isolation.
-4. Skip GPT for simple Q&A, tiny edits, status-only requests, sensitive operations with no safe scope, or unavailable or prohibited routes. If explicitly invoked and skipping GPT, briefly explain why. Report blocked or failed attempts accurately. Avoid filler jobs and duplicate dispatch.
+On an explicit /subagent-hub engineering request, dispatch at least one useful GPT task early when permitted and worthwhile. Go straight to a writer or reviewer for a known scope. Only actual jobs count. Reuse relevant job IDs on resume. Skip GPT for simple Q&A, status checks, tiny low-risk edits, sensitive work with no safe scope or unavailable or prohibited routes. If explicitly invoked and skipping GPT entirely, briefly explain why. Report blocked or failed attempts accurately.
+
+Gemini decides where independent work improves delivery. No fixed sequence. Reassess when facts clarify the work or the diff changes the risk. A scout supplies facts and leaves implementation and review decisions open. Weigh impact, uncertainty, test coverage, handoff cost and budget. Avoid filler jobs and duplicate dispatch.
+
+- **Discovery.** For cross-module, mixed client/server or >5-file discovery, take a bounded fastsh inventory, then call subagent_scout or subagent_batch before bulk reads or detailed planning. Send independent questions in parallel. Scouts can trace frontend facts.
+- **Implementation.** Default to Hub for substantial backend implementation, debugging, tests and requested Git audits. Once an independent non-UI change has a clear contract, proactively give Sol the implementation and regression tests via subagent_delegate or batch. Gemini may finish a tiny, low-risk backend edit directly when local verification is straightforward. A one-line permission change can still merit review.
+- **Review.** Initiate a focused read-only subagent_review when independent evidence could change a fix or release decision, even without a separate request. Prefer Sol for meaningful regression risk in Gemini or GPT changes. Favor Astra (critical-review) for high-impact permissions, security, migrations, history rewrites or production changes before irreversible actions. One proactive pass is usually enough. Skip redundant checks when evidence already covers the risk. Honor explicit review requests and opt-outs.
+
+Gemini owns requirements, interfaces, frontend edits, tests of its changes and final acceptance. Keep credentials and deployment operations with Gemini. Without a Git baseline, use a safe read-only code scope if available. Never weaken writer isolation.
 
 ## Frontend edits in Gemini
 
@@ -52,8 +57,8 @@ After the first decision, Gemini chooses scope count, depth and follow-ups. Use 
 
 ## Calls and verification
 
-- Requested Git audit only: subagent_review({cwd,uncommitted:true,prompt,waitMs:0}) for working changes. Sol medium. Use the requested revision.
-- For an independently requested review alongside discovery, add {id:"audit",kind:"review",uncommitted:true,prompt:scope} to the batch. Never schedule an audit just for discovery.
+- Review the actual candidate in its checkout. For working changes use subagent_review({cwd,uncommitted:true,prompt,waitMs:0}). For a high-impact commit use subagent_review({cwd,commit,taskType:"critical-review",prompt,waitMs:0}). Respect the requested revision and exclude unrelated or sensitive material.
+- A review can run alongside discovery if its target already exists. For an isolated writer use a dependent batch step with kind:"review" and dependencyMode:"review" or point the reviewer at the finished worktree. Collect and assess relevant findings before committing to the affected decision. Recheck coverage if the target changes.
 - When the user asks why, include one targeted definition lookup for unexplained codes/enums in permitted project dictionaries, even known ignored business files if allowed. Pass that scope to Scout. If still unresolved and not searched, verify once locally. Respect explicit boundaries, exclude secrets/builds/dependencies, cite file:line or mark unknown.
 
 Independently verify requirements, actual diffs, trigger conditions and test assertions. Accept, adapt, reject or defer material claims and explain unresolved risks.
@@ -64,6 +69,6 @@ Stop after coverage. No automatic review loops. After a fix, pass auditContext={
 
 ## Implementation
 
-For backend work and long jobs use [dispatch](references/dispatch.md#implementation-and-background-jobs). Prefer 2–3 independent isolated writers with waitMs=0, required worktrees, narrow allowedPaths, protectUi=true and onViolation=fail. Verify before integration. Keep tightly coupled work together. No automatic privilege expansion. Local Qwen is opt-in. Never choose Astra high or above without explicit permission.
+For backend work and long jobs use [dispatch](references/dispatch.md#implementation-and-background-jobs). Use waitMs=0, required worktrees, narrow allowedPaths, protectUi=true and onViolation=fail. Prefer 2–3 parallel writers when independent scopes justify it. Verify before integration. Keep tightly coupled work together. No automatic privilege expansion. Local Qwen is opt-in. Never choose Astra high or above without explicit permission.
 
 Read only the relevant section when needed. [Batch, sessions, local tools and monitor](references/dispatch.md) · [Routing](references/models-and-cache.md) · [CLI](references/cli-and-ops.md) · [Desktop threads on explicit request](references/desktop-session-queue.md).
