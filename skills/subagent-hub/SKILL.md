@@ -3,7 +3,7 @@ name: subagent-hub
 description: On /subagent-hub engineering requests, Gemini proactively dispatches GPT for discovery, implementation, tests or independent review as useful. Gemini plans, implements the frontend and independently verifies results.
 ---
 
-# Subagent Hub 4.15.2
+# Subagent Hub 4.15.3
 
 ## First decision
 

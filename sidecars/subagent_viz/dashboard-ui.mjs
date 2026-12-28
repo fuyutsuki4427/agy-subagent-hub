@@ -1,6 +1,6 @@
 // Inlined by buildUiHtml for both standalone and Antigravity Sidecar renderers.
 export function createDashboard({
-  state, mainEl, esc, fmtDur, fmtNum, fmtTime, statusBadge, selectedFlow, renderMiniJobAvatar, renderAvatarBtn,
+  state, mainEl, esc, fmtDur, fmtNum, fmtUsd, fmtTime, statusBadge, selectedFlow, renderMiniJobAvatar, renderAvatarBtn,
   getActiveContext, saveSettingsPatch, fetchOverview, render, showToast,
 }) {
   let collapsed = null;
@@ -54,6 +54,25 @@ export function createDashboard({
     return flow.completedCount === flow.turnCount ? '已返回' : '待确认';
   }
 
+  function usageLabel({ taskUsage: { plus, relay } = {}, accountWindow }) {
+    const labels = [];
+    if (plus) {
+      const value = plus.pct == null ? '—' : (plus.measured ? '' : '≈') + plus.pct + '%';
+      const tip = plus.pct == null ? '暂无单任务额度数据' : plus.measured
+        ? '本任务使用的 5 小时订阅额度' : '按派单预估的 5 小时订阅额度';
+      const windowNote = !plus.measured && Number.isFinite(accountWindow?.used5hPct)
+        ? '。同期账户使用了 ' + accountWindow.used5hPct + '%，可能包含其他任务' : '';
+      labels.push(`<span class="task-quota" title="${esc(tip + windowNote)}">5h ${esc(value)}</span>`);
+    }
+    if (relay) {
+      const value = relay.usd == null ? '中转 —' : relay.usd > 0 && relay.usd < 0.0001
+        ? '<$0.0001' : '≈' + fmtUsd(relay.usd);
+      const tip = relay.usd == null ? '中转用量或单价不完整' : '按本任务各次中转用量估算，面板倍率 ×' + relay.multiplier;
+      labels.push(`<span class="task-cost" title="${esc(tip)}">${esc(value)}</span>`);
+    }
+    return labels.length ? '<span class="task-usage">' + labels.join('') + '</span>' : '';
+  }
+
   function tree(flows, selected, target) {
     const compact = flows.filter((flow, index) => index < 4 || flow === selected || flow.status === 'running');
     const visible = showAll ? flows : compact;
@@ -86,6 +105,7 @@ export function createDashboard({
           const duration = turn.status === 'running' ? Date.now() - Date.parse(turn.startedAt) : turn.durationMs;
           rows += `<button type="button" class="task-line" data-task="${esc(turn.jobId)}" aria-pressed="${target === turn}">
             ${renderMiniJobAvatar(turn)}<span class="task-name" title="${esc(name)}">${esc(name)}</span>
+            ${usageLabel(turn)}
             <span class="task-state">${statusBadge(turn)}${esc(detail)}</span><time>${fmtDur(duration)}</time>
           </button>`;
         }

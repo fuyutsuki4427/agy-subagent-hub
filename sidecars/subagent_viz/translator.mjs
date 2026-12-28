@@ -8,6 +8,7 @@ import path from 'node:path';
 const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:3425';
 export const TRANSLATION_MODEL = LUNA_RELAY_MODEL;
 const MAX_TRANSLATE_CHARS = 6500;
+const TRANSLATION_BATCH_CHARS = 2400;
 const MAX_CACHE_ENTRIES = 2000;
 
 // Magpie gateway pricing per 1M tokens for translation model
@@ -157,7 +158,7 @@ function verifyLunaModel(model) {
   }
 }
 
-async function readLunaResponse(res, onDelta) {
+async function readLunaResponse(res, onDelta, onProgress) {
   const headerModel = res.headers.get('x-magpie-model');
   if (res.headers.get('x-magpie-provider') !== 'my-codex') {
     await res.body?.cancel();
@@ -203,6 +204,7 @@ async function readLunaResponse(res, onDelta) {
         throw new Error('Luna 中转站流式响应未完成');
       }
       if (type === 'response.output_text.delta' && typeof event.delta === 'string') {
+        if (event.delta) onProgress?.();
         deltaText += event.delta;
         if (model) onDelta?.(deltaText);
       }
@@ -222,7 +224,9 @@ export function createLunaClient({
   gatewayUrl = DEFAULT_GATEWAY_URL,
   apiKey = 'magpie',
   fetchImpl = fetch,
-  requestTimeoutMs = 60000,
+  requestTimeoutMs,
+  translationIdleMs = requestTimeoutMs ?? 90_000,
+  translationLimitMs = requestTimeoutMs ?? 240_000,
 } = {}) {
   // The Sidecar owns this single slot. Dispatch never waits on it.
   const queue = [];
@@ -256,32 +260,49 @@ export function createLunaClient({
       policy.taskUsd = Math.min(policy.taskUsd ?? Infinity, 0.005, remaining / 10);
     }
     const hold = budgetDir ? reserveRelay(policy, budgetDir, TRANSLATION_MODEL, 0, { source }) : null;
-    const res = await fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/responses`, {
-      method: 'POST',
-      redirect: 'error',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: stream ? 'text/event-stream' : 'application/json',
-        Authorization: `Bearer ${apiKey || 'magpie'}`,
-      },
-      body: JSON.stringify({
-        model: TRANSLATION_MODEL,
-        stream,
-        ...(maxTokens ? { max_output_tokens: maxTokens } : {}),
-        reasoning: { effort: 'low' },
-        instructions,
-        input: JSON.stringify(input),
-      }),
-      signal: AbortSignal.any([AbortSignal.timeout(requestTimeoutMs), ...(signal ? [signal] : [])]),
-    });
-
-    if (!res.ok) {
-      const error = new Error(`Luna 中转站 HTTP ${res.status}`);
-      error.status = res.status;
+    // Only actual output extends the idle deadline. Heartbeats cannot keep
+    // the shared Luna slot occupied indefinitely.
+    const translating = source === 'translation';
+    const timeout = new AbortController();
+    const expire = message => timeout.abort(new DOMException(message, 'TimeoutError'));
+    const limit = setTimeout(() => expire(translating ? 'Luna 单批翻译超过总时限' : 'Luna 请求超时'),
+      translating ? translationLimitMs : requestTimeoutMs ?? 60_000);
+    const idle = translating ? setTimeout(() => expire('Luna 长时间未返回新译文，请稍后重试'), translationIdleMs) : null;
+    const requestSignal = signal ? AbortSignal.any([timeout.signal, signal]) : timeout.signal;
+    let json;
+    try {
+      const res = await fetchImpl(`${gatewayUrl.replace(/\/+$/, '')}/v1/responses`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: stream ? 'text/event-stream' : 'application/json',
+          Authorization: `Bearer ${apiKey || 'magpie'}`,
+        },
+        body: JSON.stringify({
+          model: TRANSLATION_MODEL,
+          stream,
+          ...(maxTokens ? { max_output_tokens: maxTokens } : {}),
+          reasoning: { effort: 'low' },
+          instructions,
+          input: JSON.stringify(input),
+        }),
+        signal: requestSignal,
+      });
+      if (!res.ok) {
+        const error = new Error(`Luna 中转站 HTTP ${res.status}`);
+        error.status = res.status;
+        throw error;
+      }
+      json = await readLunaResponse(res, onDelta, () => idle?.refresh());
+      requestSignal.throwIfAborted();
+    } catch (error) {
+      requestSignal.throwIfAborted();
       throw error;
+    } finally {
+      clearTimeout(limit);
+      clearTimeout(idle);
     }
-
-    const json = await readLunaResponse(res, onDelta);
     if (json?.error || (json?.status && json.status !== 'completed')) throw new Error('Luna 中转站响应未完成');
     const content =
       json?.output_text ||
@@ -410,17 +431,36 @@ export function createTranslator({ cacheFile, client, ...options } = {}) {
     return content;
   }
 
+  // A single long review can exceed the batch budget. Prefer paragraph
+  // boundaries and keep protected code tokens and paths intact.
+  async function translateSingle(rest, check) {
+    let joined = '';
+    while (rest) {
+      const prefix = rest.slice(0, TRANSLATION_BATCH_CHARS);
+      let end = rest.length;
+      if (rest.length > prefix.length) {
+        const boundary = ['\n\n', '\n', ' '].map(sep => prefix.lastIndexOf(sep))
+          .find(index => index >= prefix.length / 2);
+        const nextSpace = rest.slice(prefix.length).search(/\s/);
+        end = boundary ?? (nextSpace < 0 ? rest.length : prefix.length + nextSpace);
+      }
+      const content = await requestTranslation([rest.slice(0, end)], check);
+      const part = parseJsonArrayOutput(content, 1);
+      if (!part) throw new Error('Luna 中转站返回的译文格式不正确');
+      const separator = rest.slice(end).match(/^\s*/)[0];
+      joined += part[0].trim() + separator;
+      rest = rest.slice(end + separator.length);
+    }
+    return joined;
+  }
+
   async function translateBatchNetwork(chunk, { onItemResolved, check }) {
+    if (chunk.length === 1) return [await translateSingle(chunk[0].stripped, check)];
     const content = await requestTranslation(chunk.map((item) => item.stripped), check);
     const parsed = parseJsonArrayOutput(content, chunk.length);
     if (parsed) return parsed;
-    if (chunk.length === 1) throw new Error('Luna 中转站返回的译文格式不正确');
-
     for (const item of chunk) {
-      const singleContent = await requestTranslation([item.stripped], check);
-      const singleParsed = parseJsonArrayOutput(singleContent, 1);
-      if (!singleParsed) throw new Error('Luna 中转站返回的译文格式不正确');
-      onItemResolved(item, singleParsed[0]);
+      onItemResolved(item, await translateSingle(item.stripped, check));
     }
     return null;
   }
@@ -485,7 +525,7 @@ export function createTranslator({ cacheFile, client, ...options } = {}) {
       };
 
       try {
-        for (const chunk of buildTranslationBatches(toTranslate)) {
+        for (const chunk of buildTranslationBatches(toTranslate, { maxChars: TRANSLATION_BATCH_CHARS })) {
           const translations = await translateBatchNetwork(chunk, {
             check,
             onItemResolved(item, translation) {

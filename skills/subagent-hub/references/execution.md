@@ -1,4 +1,4 @@
-# Execution policy · 4.15.2
+# Execution policy · 4.15.3
 
 For a retained writer use continueJobId with inheritPolicy=true and a new instruction. Only verify unchanged, complete edits with strict targeted tests via verifyOnly=true. Repair missing host inputs first. Check contract changes and inspect scope or input-integrity failures before continuing. In worktreeInputMode=required declare exact requiredInputs covered by the project's grant.
 

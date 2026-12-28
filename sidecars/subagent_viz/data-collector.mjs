@@ -164,6 +164,7 @@ function computeJobCost(tokenUsage, modelId, multiplier, route = null) {
       cacheSavedUsd: 0,
     };
   }
+  if (!Number.isFinite(tokenUsage.inputTokens) || !Number.isFinite(tokenUsage.outputTokens)) return null;
   const rates = resolveModelPricing(modelId);
   const isSubscription = effectiveRoute === 'subscription';
   const effectiveMultiplier = isSubscription ? 0 : multiplier;
@@ -191,6 +192,26 @@ function computeJobCost(tokenUsage, modelId, multiplier, route = null) {
     actualUsd,
     cacheSavedUsd,
   };
+}
+
+function taskUsage(job, samples, multiplier) {
+  const plus = samples.filter(a => a.route === 'subscription');
+  const relay = samples.filter(a => a.route === 'relay');
+  const usage = {};
+  if (plus.length) {
+    const quota = job.quotaUsage;
+    const measured = quota?.basis === 'per_job' && quota.measured === true && Number.isFinite(quota.used5hPct);
+    const estimates = plus.map(a => a.routeEstimate?.estimated5hPct ??
+      (plus.length === 1 && job.route === 'subscription' ? job.routeEstimate?.estimated5hPct : null));
+    const pct = measured ? quota.used5hPct : estimates.every(Number.isFinite)
+      ? estimates.reduce((sum, value) => sum + value, 0) : null;
+    usage.plus = { measured, pct: pct == null ? null : Number(pct.toFixed(1)) };
+  }
+  if (relay.length) {
+    const known = relay.every(a => a.cost && !a.cost.isFallbackRate && Number.isFinite(a.cost.actualUsd));
+    usage.relay = { multiplier, usd: known ? relay.reduce((sum, a) => sum + a.cost.actualUsd, 0) : null };
+  }
+  return usage;
 }
 
 export function resolvePluginPaths(env = process.env) {
@@ -1943,15 +1964,18 @@ export function createCodexVizCollector(env = process.env) {
         durationCount += 1;
       }
 
+      if (Number.isFinite(job.tokenUsage?.inputTokens) && Number.isFinite(job.tokenUsage?.outputTokens)) {
+        job.tokenUsage = normalizeUsage(job.tokenUsage);
+      }
       job.cost = computeJobCost(job.tokenUsage, job.model, multiplier, job.route);
       const samples = job.attempts?.length ? job.attempts.map(a => {
-        const u = a.usage;
-        const tokenUsage = u ? { ...u, uncachedInputTokens: Math.max(0, u.inputTokens - (u.cachedInputTokens ?? 0)) } : null;
-        const cost = Number.isFinite(u?.inputTokens) && Number.isFinite(u?.outputTokens)
-          ? computeJobCost(tokenUsage, a.model, multiplier, a.route) : null;
+        const tokenUsage = Number.isFinite(a.usage?.inputTokens) && Number.isFinite(a.usage?.outputTokens)
+          ? normalizeUsage(a.usage) : a.usage;
+        const cost = computeJobCost(tokenUsage, a.model, multiplier, a.route);
         return { model: a.model, reasoningEffort: a.effort, ok: a.status === 'completed', route: a.route,
-          durationMs: a.end && a.start ? a.end - a.start : null, tokenUsage, cost };
+          durationMs: a.end && a.start ? a.end - a.start : null, tokenUsage, cost, routeEstimate: a.estimate };
       }) : [job];
+      job.taskUsage = taskUsage(job, samples, multiplier);
       for (const sample of samples) {
         addUsage(sample);
       }
@@ -2179,6 +2203,7 @@ export function createCodexVizCollector(env = process.env) {
           scopeViolationsCount: turn.scopeViolationsCount,
           tokenUsage: turn.tokenUsage,
           cost: turn.cost,
+          taskUsage: turn.taskUsage,
           threadId: turn.threadId,
           sessionKey: turn.sessionKey,
           sandbox: turn.sandbox,
@@ -2519,7 +2544,7 @@ export function createCodexVizCollector(env = process.env) {
       pageInfo: { projects, page: pageIndex, pages, pageSize, matches: matching.length },
       jobs: data.jobs.slice(0, 24).map((job) => ({
         jobId: job.jobId, flowId: job.flowId, conversationId: job.conversationId,
-        kind: job.kind, status: job.status, ok: job.ok, reasoningEffort: job.reasoningEffort, modelShort: job.modelShort,
+        kind: job.kind, status: job.status, ok: job.ok, reasoningEffort: job.reasoningEffort, modelShort: job.modelShort, route: job.route,
         startedAt: job.startedAt, finishedAt: job.finishedAt, durationMs: job.durationMs,
       })),
       threads: visible.map((flow) => {
@@ -2559,8 +2584,8 @@ export function createCodexVizCollector(env = process.env) {
     }
 
     const texts = [];
-    const selected = automatic && jobId ? targetFlow.turns.find(t => t.jobId === jobId) : null;
-    if (automatic && jobId && !selected) throw Error('所选任务已变化，请刷新');
+    const selected = jobId ? targetFlow.turns.find(t => t.jobId === jobId) : null;
+    if (jobId && !selected) throw Error('所选任务已变化，请刷新');
     if (!selected && targetFlow.prompt && !targetFlow.promptZh) texts.push(targetFlow.prompt);
     for (const item of targetFlow.interactions || []) {
       if (selected && item.turnJobId !== selected.jobId) continue;
@@ -2586,7 +2611,7 @@ export function createCodexVizCollector(env = process.env) {
     texts.push(...stepTexts);
 
     const res = await translator.translateTexts(texts, translationCheck([targetFlow]));
-    return { ok: true, flowId: targetFlow.id, jobId: targetFlow.jobId, ...res };
+    return { ok: true, flowId: targetFlow.id, jobId: selected?.jobId ?? targetFlow.jobId, ...res };
   }
 
   async function translateSnippets({ conversationId = '', scope = 'all', limit = 20, flowIds } = {}) {

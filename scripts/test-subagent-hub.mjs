@@ -1382,6 +1382,54 @@ if (process.argv.includes("--mock-app-server")) {
     assert.equal(stats.completionTokens, 3);
   });
 
+  await test("Luna allows progressing translations past the idle interval but bounds stalls and total time", async () => {
+    const text = "Review all files in this change.";
+    for (const mode of ["progress", "idle", "deadline"]) {
+      const translator = createTranslator({
+        translationIdleMs: 200, translationLimitMs: mode === "deadline" ? 260 : 2000,
+        fetchImpl: async (_url, { signal }) => new Response(new ReadableStream({
+          start(controller) {
+            const emit = frame => controller.enqueue(new TextEncoder().encode(frame + "\n\n"));
+            const parts = ['["', "审", "查", "完成", '"]'];
+            const timer = setInterval(() => {
+              if (mode === "idle") return emit(": keepalive");
+              if (parts.length) return emit("data: " + JSON.stringify({ type: "response.output_text.delta", delta: parts.shift() }));
+              clearInterval(timer);
+              emit('data: {"type":"response.completed","response":{"status":"completed"}}');
+              controller.close();
+            }, 60);
+            signal.addEventListener("abort", () => { clearInterval(timer); controller.error(signal.reason); }, { once: true });
+          },
+        }), { headers: { "x-magpie-provider": "my-codex", "x-magpie-model": translationRelay } }),
+      });
+      if (mode === "progress") {
+        await translator.translateTexts([text]);
+        assert.equal(translator.getCached(text), "审查完成");
+      } else {
+        await assert.rejects(translator.translateTexts([text]), mode === "idle" ? /未返回新译文/ : /总时限/);
+        assert.equal(translator.getCached(text), null);
+      }
+    }
+  });
+
+  await test("Long reviews split at paragraphs, restore code and never cache partial translations", async () => {
+    const paragraph = "Review the changed files. ".repeat(70).trim();
+    const code = "```js\nconst a = 1;\n```";
+    const source = [paragraph, code, paragraph].join("\n\n");
+    const calls = [];
+    const translator = createTranslator({ fetchImpl: async (_url, { body }) => {
+      const [part] = JSON.parse(JSON.parse(body).input);
+      calls.push(part);
+      if (calls.length === 2) return new Response("", { status: 503 });
+      return translationResponse([part.replace(paragraph, "已检查")]);
+    } });
+    await assert.rejects(translator.translateTexts([source]), /HTTP 503/);
+    assert.equal(translator.getCached(source), null);
+    await translator.translateTexts([source]);
+    assert.equal(translator.getCached(source), ["已检查", code, "已检查"].join("\n\n"));
+    assert.ok(calls.every(part => part.length <= 2400 && !part.includes("const a")));
+  });
+
   await test("Luna rejects incomplete and conflicting streams even after valid translation text", async () => {
     const text = "This translation must be verified.";
     const delta = 'data: {"type":"response.output_text.delta","delta":"[\\"部分译文\\"]"}\n\n';

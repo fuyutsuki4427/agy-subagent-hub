@@ -1101,9 +1101,13 @@ await test("Sidecar translation uses relay Luna for local, Plus, mixed and filte
     }
     const mixed = collector.collect().threads.find((flow) => flow.conversationId === "mixed");
     assert.ok(mixed.hasLocal && mixed.hasCloud && mixed.autoTranslate);
+    assert.equal((await collector.translateJob({ flowId: mixed.id, jobId: "relay" })).jobId, "relay");
+    assert.match(calls.at(-1).input, /Perform the relay task/);
+    assert.doesNotMatch(calls.at(-1).input, /Perform the local task/);
+    await assert.rejects(collector.translateJob({ flowId: mixed.id, jobId: "cloud-public-1" }), /所选任务/);
     await collector.translateJob({ flowId: mixed.id, automatic: true });
     assert.match(calls.at(-1).input, /Perform the local task/);
-    assert.match(calls.at(-1).input, /Perform the relay task/);
+    assert.doesNotMatch(calls.at(-1).input, /Perform the relay task/);
     assert.ok(paths.every((url) => url === "/v1/responses"));
     assert.ok(calls.every((call) => call.stream === true && call.model === "my-codex/gpt-6-luna" && call.reasoning.effort === "low"));
     assert.ok(collector.collect().threads.every((flow) => flow.promptZh?.startsWith("[云端译]")));
@@ -1403,6 +1407,83 @@ async function mountSidecarUi(handleRequest) {
   return element;
 }
 
+await test("Task rows isolate 5h estimates and reprice all relay attempts with the dashboard multiplier", () => withTempDir(async (dir) => {
+  const store = createStateStore({ dataDir: dir });
+  const collector = createCodexVizCollector({
+    SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
+  });
+  const usage = { inputTokens: 100000, cachedInputTokens: 50000, outputTokens: 10000 };
+  const relay = { route: "relay", model: "sol", usage, estimatedCostUsd: 999 };
+  const put = (jobId, props) => store.upsertJob({ jobId, conversationId: "demo", model: "sol", route: "subscription",
+    status: "completed", ok: true, startedAt: new Date().toISOString(), prompt: jobId, ...props });
+  put("quota", { quotaUsage: { basis: "per_job", measured: true, used5hPct: 0 } });
+  put("estimate", { routeEstimate: { estimated5hPct: 5.4 }, quotaUsage: { basis: "account_window", used5hPct: 4 } });
+  put("mixed", { route: "relay", attempts: [{ route: "subscription", model: "sol", estimate: { estimated5hPct: 2 } }, relay, relay] });
+  put("missing", { route: "relay", attempts: [relay, { ...relay, usage: null }] });
+  put("legacy", { route: "relay", tokenUsage: usage });
+  put("unknown", { route: "relay", model: "unknown-price", tokenUsage: usage });
+  put("local", { route: "local" });
+  collector.saveSettings({ multiplier: 0.5 });
+  const rows = () => Object.fromEntries(collector.overview().threads[0].turns.map(t => [t.jobId, t.taskUsage]));
+  const data = rows();
+  assert.deepEqual(data.quota.plus, { measured: true, pct: 0 });
+  assert.deepEqual(data.estimate.plus, { measured: false, pct: 5.4 });
+  assert.equal(data.mixed.plus.pct, 2);
+  assert.equal(data.missing.relay.usd, null);
+  assert.equal(data.unknown.relay.usd, null);
+  assert.deepEqual(data.local, {});
+  assert.ok(Math.abs(data.legacy.relay.usd - 0.1025) < 1e-8);
+  assert.ok(Math.abs(data.mixed.relay.usd - 0.205) < 1e-8);
+  const element = await mountSidecarUi((url, request) => url === "/api/overview" ? collector.overview(request) : {});
+  const html = element("main").innerHTML;
+  assert.doesNotMatch(html, /未知路线/);
+  assert.match(html, /5h ≈5.4%/);
+  assert.match(html, /同期账户使用了 4%，可能包含其他任务/);
+  assert.match(html, /5h 0%/);
+  assert.match(html, /面板倍率 ×0.5">≈\$0.205/);
+  assert.match(html, /中转 —/);
+  collector.saveSettings({ multiplier: 0 });
+  assert.equal(rows().mixed.relay.usd, 0);
+}));
+
+await test("A translation timeout stays with its task and does not block siblings or cause automatic retries", () => withTempDir(async (dir) => {
+  const store = createStateStore({ dataDir: dir });
+  for (const [index, jobId] of ["first", "second"].entries()) {
+    store.upsertJob({
+      jobId, cwd: dir, model: "sol", route: "subscription", conversationId: "demo",
+      status: "completed", ok: true, startedAt: new Date(1700000000000 + index * 1000).toISOString(),
+      prompt: "Translate this report for " + jobId,
+    });
+  }
+  const collector = createCodexVizCollector({
+    SUBAGENT_HUB_DATA_DIR: dir, ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(dir, "sidecar_data"), CODEX_HOME: dir,
+  });
+  collector.saveSettings({ alwaysAutoTranslate: true });
+  const calls = [];
+  const element = await mountSidecarUi((url, request) => {
+    if (url === "/api/overview") return collector.overview(request);
+    if (url === "/api/translate") {
+      calls.push([request.jobId, request.manual]);
+      return request.manual ? { ok: true } : { ok: false, error: "timeout-" + request.jobId };
+    }
+    return {};
+  });
+  const select = async value => {
+    element("job-target").change({ target: { value } });
+    element("refresh-btn").click();
+    await new Promise(setImmediate);
+  };
+  assert.match(element("main").innerHTML, /timeout-second/);
+  await select("first");
+  assert.match(element("main").innerHTML, /timeout-first/);
+  assert.doesNotMatch(element("main").innerHTML, /timeout-second/);
+  await select("second");
+  element("translate-job-btn").click();
+  await new Promise(setImmediate);
+  assert.doesNotMatch(element("main").innerHTML, /timeout-second/);
+  assert.deepEqual(calls, [["second", false], ["first", false], ["second", true]]);
+}));
+
 await test("Sidecar translation UI confirms local transfers, clears automatic errors and supports retry", () => withTempDir(async (dir) => {
   const store = createStateStore({ dataDir: dir });
   store.upsertJob({
@@ -1441,6 +1522,7 @@ await test("Sidecar translation UI confirms local transfers, clears automatic er
   assert.equal(attempts.length, 1);
   await click("translate-job-btn");
   assert.equal(attempts[1].manual, true);
+  assert.equal(attempts[1].jobId, "local");
   assert.match(element("main").innerHTML, /重试翻译/);
   await click("translate-snippets-btn");
   assert.equal(attempts.length, 2);

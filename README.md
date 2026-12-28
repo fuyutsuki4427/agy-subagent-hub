@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.15.2)
+# AGY Subagent Hub (`subagent-hub` v4.15.3)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,12 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.15.3 任务用量与 Luna 翻译
+
+- 展开需求后，任务状态左侧显示 5 小时订阅额度或中转估算费用。单任务实测显示为 `5h 1.2%`，仅有派单预估时显示为 `5h ≈1.2%`。技术详情中的账户变化可能包含并发用量。
+- 中转费按各次尝试的模型、输入、缓存和输出计算。在「数据统计」修改中转倍率并应用，历史任务也会按新倍率显示。混合路线分开显示两项，用量或单价缺失显示「—」。本地任务不显示云端用量。
+- Luna 优先沿段落拆分长译文。单批连续 90 秒没有新译文或总计超过 4 分钟时停止，保留原文。单个任务的错误不影响其他任务自动翻译，点击「重试翻译」仅重试所选任务的待译内容。
 
 ## 4.15.2 由 Gemini 主动选择写入与独立审核
 
