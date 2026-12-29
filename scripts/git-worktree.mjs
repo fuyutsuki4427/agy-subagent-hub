@@ -449,10 +449,13 @@ export async function collectFrozenGitDiff(cwd, base, { beforeSnapshot } = {}) {
       }
     }
 
-    const displayFiles = allTurnChanged.slice(0, MAX_CHANGED_FILES);
+    // Exclude ignored outputs from the display quota only. Keep the full enforcement list.
+    const visible = allTurnChanged.filter(f => f.status !== "!!");
+    const ignoredCount = allTurnChanged.length - visible.length;
+    const displayFiles = visible.slice(0, MAX_CHANGED_FILES);
     const isUntracked = (f) => f.status === "??" || f.status === "!!";
     const trackedPaths = displayFiles.filter((f) => !isUntracked(f)).map((f) => f.path);
-    const untracked = allTurnChanged.filter(isUntracked);
+    const untracked = visible.filter(isUntracked);
 
     let diffStat = "";
     const diffBaseRef = base || headBefore || "--cached";
@@ -479,6 +482,7 @@ export async function collectFrozenGitDiff(cwd, base, { beforeSnapshot } = {}) {
         .join(", ")}${untracked.length > 15 ? ", ..." : ""}`;
       diffStat = diffStat ? `${diffStat}\n${untrackedLine}` : untrackedLine;
     }
+    if (ignoredCount) diffStat = ("Ignored files (audit only): " + ignoredCount + "\n" + diffStat).trim();
     if (diffStat.length > MAX_DIFF_STAT_CHARS) {
       diffStat = `${diffStat.slice(0, MAX_DIFF_STAT_CHARS)}\n... [truncated]`;
     }

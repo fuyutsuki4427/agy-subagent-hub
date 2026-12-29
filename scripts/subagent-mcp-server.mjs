@@ -9,7 +9,7 @@ import { executionContract, inheritExecution, checkExecution, recoveryAction } f
 import { loadPolicy, relaySpending, projectGrant, combineDataPolicy, enforceDataPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { setTimeout as delayRetry } from "node:timers/promises";
 import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
-import { createRecoveryTracker } from "./command-diagnostics.mjs";
+import { createRecoveryTracker, reviewDiagnostic, displayCommand } from "./command-diagnostics.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { createReceiptTracker, resolveConversationScope } from "./conversation-scope.mjs";
 import { deliveryInstructions, declaredOmission, buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
@@ -1096,14 +1096,14 @@ function quoteCliArg(value) {
 }
 
 function buildWaitCommand(dataDir, jobId, timeoutSec = 930) {
-  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --job ${quoteCliArg(jobId)} --timeout ${timeoutSec}`;
+  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --job ${quoteCliArg(jobId)} --slice --timeout ${timeoutSec}`;
 }
 
 function buildMultiWaitCommand(dataDir, jobIds, mode = "all", timeoutSec = 930) {
   if (!Array.isArray(jobIds) || jobIds.length <= 1) {
     return buildWaitCommand(dataDir, jobIds?.[0] || "", timeoutSec);
   }
-  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --jobs ${quoteCliArg(jobIds.join(","))} --mode ${quoteCliArg(mode)} --timeout ${timeoutSec}`;
+  return `node ${quoteCliArg(WAIT_SCRIPT_PATH)} --data-dir ${quoteCliArg(dataDir)} --jobs ${quoteCliArg(jobIds.join(","))} --mode ${quoteCliArg(mode)} --slice --timeout ${timeoutSec}`;
 }
 
 
@@ -2397,7 +2397,7 @@ function createServer() {
             telemetry: brief ? { phase: job.phase, lastActivityAt: job.lastActivityAt } : snapshotTelemetry(job),
             dataDir: config.dataDir,
             waitScript: WAIT_SCRIPT_PATH,
-            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--job", job.id, "--timeout", String(waitBudgetSec([job]))],
+            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--job", job.id, "--slice", "--timeout", String(waitBudgetSec([job]))],
             waitCommand: buildWaitCommand(config.dataDir, job.id, waitBudgetSec([job])),
             waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
             message: waitHint(job.sandbox === "workspace-write", job.preset === "scout"),
@@ -4421,7 +4421,7 @@ function createServer() {
         ? {
             message: waitHint(runningJobs.some(j => j.sandbox === "workspace-write"), runningJobs.every(j => j.preset === "scout")),
             waitCommand: buildMultiWaitCommand(config.dataDir, pendingIds, waitMode, pendingBudget),
-            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", pendingIds.join(","), "--mode", waitMode, "--timeout", String(pendingBudget)],
+            waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", pendingIds.join(","), "--mode", waitMode, "--slice", "--timeout", String(pendingBudget)],
           }
         : {}),
     };
@@ -5925,10 +5925,16 @@ function createServer() {
               evt.item?.type === "error" ? evt.item.message : null;
             if (message) job.network?.observe({ type: "error", message });
             if (evt.type === "item.started" && evt.item?.type !== "error") job.network?.close(true);
+            if (evt.type === "error" || evt.type === "turn.failed" ||
+                (evt.type === "item.completed" && evt.item?.type === "error")) {
+              const diagnostic = reviewDiagnostic(message);
+              appendTrace(job, diagnostic.type, diagnostic.text);
+              return;
+            }
             if (evt.type === "item.completed" && evt.item?.type) {
               const kind = evt.item.type === "command_execution" ? "commandExecution" : evt.item.type;
               const detail =
-                typeof evt.item.command === "string" ? evt.item.command.slice(0, 600) : undefined;
+                typeof evt.item.command === "string" ? displayCommand(evt.item.command).slice(0, 600) : undefined;
               recordTelemetry(job, {
                 type: "activity",
                 itemId: evt.item.id ?? randomUUID(),
@@ -6736,7 +6742,7 @@ function createServer() {
         tasks: taskSummaries,
         dataDir: config.dataDir,
         waitScript: WAIT_SCRIPT_PATH,
-        waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "any", "--timeout", String(batchBudget)],
+        waitArgs: [WAIT_SCRIPT_PATH, "--data-dir", config.dataDir, "--jobs", allJobIds.join(","), "--mode", "any", "--slice", "--timeout", String(batchBudget)],
         waitCommand: buildMultiWaitCommand(config.dataDir, allJobIds, "any", batchBudget),
         waitCommandShell: process.platform === "win32" ? "powershell" : "posix",
         message: waitHint(writeTaskCount > 0, parallelScouts),

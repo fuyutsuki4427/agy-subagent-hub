@@ -108,3 +108,9 @@ export function createRecoveryTracker() {
     }
   };
 }
+
+export function reviewDiagnostic(message) {
+  const detail = typeof message === "string" ? redact(message).trim().slice(0, MAX_SUMMARY) : "";
+  return { type: detail.includes("unrecognized configuration setting") ? "warning" : "error",
+    text: detail || "Review error event without a message. Check the final review status." };
+}

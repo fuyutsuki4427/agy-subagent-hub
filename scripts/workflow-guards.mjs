@@ -649,7 +649,7 @@ function unwrapShellCommand(rawCmd) {
   // Strip leading PowerShell UTF-8 encoding setup lines (`$OutputEncoding = ...;`)
   cmd = cmd
     .replace(
-      /^(?:\$OutputEncoding\s*=[^;\r\n]+|\[Console\]::OutputEncoding\s*=[^;\r\n]+)\s*;\s*/gi,
+      /^(?:\$OutputEncoding\s*=\s*(?:\[Console\]::OutputEncoding\s*=\s*)?|\[Console\]::OutputEncoding\s*=\s*)(?:\[(?:System\.)?Text\.(?:UTF8Encoding\]::new\(\s*\$false\s*\)|Encoding\]::UTF8)|\[Console\]::OutputEncoding)[ \t]*(?:;|\r?\n)\s*/i,
       ""
     )
     .trim();

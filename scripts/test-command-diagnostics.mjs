@@ -76,3 +76,52 @@ test("Generated console shows original exit codes and escapes diagnostic details
     assert.match(context.commandDetails(step), /&lt;img&gt;.*&lt;script&gt;/);
   }
 });
+
+import { reviewDiagnostic } from "./command-diagnostics.mjs";
+import { classifyTestCommand, isTestLikeCommand } from "./workflow-guards.mjs";
+import { captureGitSnapshot, collectFrozenGitDiff } from "./git-worktree.mjs";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
+
+test("PowerShell encoding setup and standalone test evidence", () => {
+  const head = '"C:\\Program Files\\PowerShell\\pwsh.exe" -Command \'$OutputEncoding = [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)';
+  for (const separator of ["\n","\r\n","; "]) {
+    for (const cmd of ["node --test tests/parameter-library.test.ts","rtk cargo test"]) {
+      const actual = head + separator + cmd + "'";
+      assert.equal(classifyTestCommand(actual).key, classifyTestCommand(cmd).key);
+      assert.ok(!isTestLikeCommand(head + separator + cmd + "\nexit 0'"));
+    }
+  }
+  assert.ok(!isTestLikeCommand("$OutputEncoding = $(bad); npm test"));
+  assert.equal(reviewDiagnostic("unrecognized configuration setting").type, "warning");
+  assert.equal(reviewDiagnostic("error").type, "error");
+  assert.doesNotMatch(reviewDiagnostic("error: token=abcde123456789").text, /abcde/);
+});
+
+test("wait slices distinguish live and unknown jobs; ignored outputs keep audit coverage", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),"hub-telemetry-"));
+  t.after(() => fs.rmSync(root,{recursive:true,force:true}));
+  const db = new DatabaseSync(path.join(root,"hub-state.sqlite"));
+  db.exec("create table jobs(job_id,status,data_json); create table pruned_jobs(job_id,pruned_at_ms); insert into jobs values('live','running','{}')");
+  db.close();
+  const wait = job => spawnSync(process.execPath, ["scripts/wait-job.mjs","--data-dir",root,"--job",job,"--slice","--timeout","0.05"], { encoding:"utf8" });
+  assert.equal(JSON.parse(wait("live").stdout).status,"running");
+  assert.equal(wait("unknown").status,2);
+  const git = (...args) => execFileSync("git", args, {cwd:root});
+  git("init","-q");
+  fs.writeFileSync(path.join(root,".gitignore"),"target/\n");
+  fs.writeFileSync(path.join(root,"source.js"),"old\n");
+  git("add",".gitignore","source.js");
+  git("-c","user.email=test@example.org","-c","user.name=Test","commit","-qm","base");
+  const beforeSnapshot = await captureGitSnapshot(root);
+  fs.mkdirSync(path.join(root,"target"));
+  for(let i=0;i<90;i++) fs.writeFileSync(path.join(root,"target",String(i)),"output");
+  fs.writeFileSync(path.join(root,"source.js"),"new\n");
+  const result = await collectFrozenGitDiff(root, null, {beforeSnapshot});
+  assert.match(result.diffStat,/Ignored files/);
+  assert.ok(result.allChangedFiles.some(f => f.status === "!!"));
+  assert.deepEqual(result.changedFiles.map(f => f.path),["source.js"]);
+});

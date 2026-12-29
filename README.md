@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.15.3)
+# AGY Subagent Hub (`subagent-hub` v4.15.4)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,10 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.15.4 执行诊断修正
+
+识别 PowerShell 换行编码设置后的独立测试。审查轨迹保留脱敏诊断，配置告警单独显示。忽略文件单独计数，范围检查仍检查完整清单。生成的等待命令在确认任务仍运行时返回 running。
 
 ## 4.15.3 任务用量与 Luna 翻译
 
@@ -545,7 +549,7 @@ MCP 协调目录按 `--data-dir` → `SUBAGENT_HUB_DATA_DIR` → `CODEX_SUBAGENT
 ### 等待、认领与续读
 
 1. 写任务和 Scout 长等待需显式传 `blocked:true`，详见上方 4.11.0 说明。`waitMs` 控制本次调用等待多久（并行纯 Scout 批次默认 0，其他调用默认 15,000 毫秒，最大 150,000 毫秒）；`timeoutSec` 控制任务执行预算（委派默认 900 秒，直连与审查默认 300 秒）。等待结束不等于任务超时。排队时间还可能拉长批次总耗时。
-2. `waitCommand` 等待完成信号，并在需要时只读查询 SQLite。退出码 `0` 表示满足等待条件，**不表示执行成功**；`2` 表示等待超时。它不领取正文，也不取消任务。
+2. `waitCommand` 等待完成信号，并在需要时只读查询 SQLite。生成的命令使用 `--slice`，已到等待时限且确认仍在运行时也返回 `0` 和 `status:running`。退出码 `0` **不表示执行成功**；`2` 表示等待超时。它不领取正文，也不取消任务。
 3. 调用 `subagent_wait` 传 `jobId` 或 `jobIds`（最多 16 个）。`mode:"any"` 等至少一个结束，`"all"` 在等待预算内等全部结束。检查每个结果及 `hasErrors`；下一次只传 `runningJobs` 中的 `jobId`。同步调用已经返回的结果也算已认领。
 4. 结果回包以 512 KiB 为预算，与上游工件的大小限制相互独立。批量项标记 `paged:true` 时，把 `readWith` 直接作为 `subagent_wait` 参数；若单任务已返回第一页，则从 `nextOffset` 继续。按偏移量拼接 `output`。当 `remainingChars` 大于零时按 `readWith` 补齐缺口，再解析完整结果。偏移量是 UTF-16 位置，不是字节数。
 5. `steer` 限一个支持引导的活动任务，需在持有该任务的 MCP 实例发起。停止后台任务需显式 `cancel:true`。`cancelling` 表示尚在收尾，不能据此判定已停止或写入已撤销。

@@ -3004,7 +3004,7 @@ ${cargo}"`;
       const j2 = JSON.parse(j2Res.content[0].text);
       assert.equal(j1.status, "running");
       assert.equal(j2.status, "running");
-      assert.match(j1.waitCommand, /wait-job\.mjs/);
+      assert.match(j1.waitCommand, /wait-job\.mjs.*--slice/);
 
       const waitedAll = await runWaitScript([
         "--data-dir",

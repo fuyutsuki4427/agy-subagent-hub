@@ -23,6 +23,7 @@ function readOptions() {
       job: { type: "string" },
       jobs: { type: "string" },
       mode: { type: "string", default: "all" },
+      slice: { type: "boolean" },
       timeout: { type: "string", default: "900" },
     },
   });
@@ -67,7 +68,7 @@ function readOptions() {
     jobIds,
     single: singleJob !== undefined,
     mode,
-    timeoutMs,
+    timeoutMs, slice: values.slice,
   };
 }
 
@@ -97,12 +98,14 @@ function readSignal(signalsDir, jobId) {
   }
 }
 
-async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
+async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs, slice }) {
   const signalsDir = path.join(dataDir, "signals");
   const watchedNames = new Set(jobIds.map((id) => `${id}.json`));
   // Memoize validated completions so later signal pruning cannot erase already-observed completions
   const observed = new Map();
+  const running = new Set();
   const readCoordinator = () => {
+    running.clear();
     const dbPath = path.join(dataDir, "hub-state.sqlite");
     if (!fs.existsSync(dbPath)) return;
     let database;
@@ -113,7 +116,8 @@ async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
       for (const jobId of jobIds) {
         if (observed.has(jobId)) continue;
         const row = job.get(jobId);
-        if (row && row.status !== "running") {
+        if (row?.status === "running") running.add(jobId);
+        else if (row) {
           const record = { jobId, status: row.status, finishedAt: row.finished, ok: Boolean(row.ok), source: "sqlite" };
           if (isValidSignalPayload(record, jobId)) observed.set(jobId, record);
         } else if (!row) {
@@ -127,7 +131,7 @@ async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
     }
   };
 
-  const evaluate = () => {
+  const evaluate = (expired = false) => {
     const completed = [];
     const pending = [];
     for (const id of jobIds) {
@@ -142,6 +146,9 @@ async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
     if (single && completed.length > 0) return completed[0];
     if (!single && mode === "all" && pending.length === 0) return { mode, completed, pending };
     if (!single && mode === "any" && completed.length > 0) return { mode, completed, pending };
+    if (expired && slice && pending.length && pending.every(id => running.has(id))) {
+      return { status: "running", waitSliceEnded: true, mode, completed, pending, next: "subagent_wait" };
+    }
     return null;
   };
 
@@ -173,7 +180,7 @@ async function waitForSignals({ dataDir, jobIds, single, mode, timeoutMs }) {
 
     const check = (expired = false) => {
       try {
-        const res = evaluate();
+        const res = evaluate(expired);
         if (res || expired) finish(res);
       } catch (err) {
         finish(null, err);
@@ -219,7 +226,7 @@ try {
 } catch (err) {
   console.error(err?.message || String(err));
   console.error(
-    "Usage: node scripts/wait-job.mjs --data-dir <dir> (--job <jobId> | --jobs <id1,id2,...> [--mode any|all]) [--timeout <sec>]"
+    "Usage: node scripts/wait-job.mjs --data-dir <dir> (--job <jobId> | --jobs <id1,id2,...> [--mode any|all]) [--timeout <sec>] [--slice]"
   );
   process.exitCode = 1;
 }
