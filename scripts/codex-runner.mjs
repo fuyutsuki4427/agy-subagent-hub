@@ -305,6 +305,11 @@ export function buildLaunchFlags(
   };
 }
 
+// Apply last so provider overrides and user config cannot change the task policy.
+export function postTurnCompactArgs(ephemeral) {
+  return ["-c", `model_post_turn_compact_threshold_percent=${ephemeral ? 0 : 80}`];
+}
+
 function buildBaseExecArgs(resolvedModel, resolvedEffort, extraConfigOverrides = []) {
   const { configOverrides, featureDisables } = buildLaunchFlags(resolvedEffort);
   const args = ["exec", "-m", resolvedModel];
@@ -485,10 +490,10 @@ export function runCodexExec({
     for (const img of validatedImages) {
       args.push("-i", img);
     }
-    args.push("--skip-git-repo-check", "--json", cleanThreadId, "-");
+    args.push(...postTurnCompactArgs(false), "--skip-git-repo-check", "--json", cleanThreadId, "-");
   } else {
     args = buildBaseExecArgs(resolvedModel, resolvedEffort, extraConfigOverrides);
-    args.push("-s", sandbox);
+    args.push(...postTurnCompactArgs(ephemeral), "-s", sandbox);
     if (ephemeral) {
       args.push("--ephemeral");
     }

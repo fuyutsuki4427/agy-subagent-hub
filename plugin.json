@@ -1,7 +1,7 @@
 {
   "name": "subagent-hub",
   "displayName": "Subagent Hub (Local Qwen4 + Codex Plus/Relay)",
-  "version": "4.17.1",
+  "version": "4.17.2",
   "logo": "assets/logo.svg",
   "description": "Use /subagent-hub to dispatch GPT early. Gemini directs Terra discovery, Sol implementation and independent reviews based on risk and value. Gemini owns planning, frontend work and acceptance, and can handle tiny backend edits directly. Includes Plus-first routing, local Strata and approved maintenance.",
   "suggestedPrompts": [

@@ -164,6 +164,14 @@ if (process.argv.includes("--mock-app-server")) {
       return;
     }
 
+    if (["thread/start", "thread/resume", "thread/fork"].includes(method)) {
+      const expected = method === "thread/start" && params.ephemeral ? 0 : 80;
+      const key = "model_post_turn_compact_threshold_percent=";
+      const index = process.argv.findLastIndex(arg => arg.startsWith(key));
+      assert.equal(process.argv[index - 1], "-c");
+      assert.equal(process.argv[index], key + expected);
+    }
+
     if (method === "thread/start") {
       const procTag = String((process.pid * 2654435761) >>> 0).slice(0, 4).padStart(4, "0");
       const tid = `00000000-${procTag}-4000-8000-${String(++threadCounter).padStart(12, "0")}`;

@@ -9,6 +9,7 @@ import {
   DEFAULT_MODEL,
   DEFAULT_REASONING_EFFORT,
   buildLaunchFlags,
+  postTurnCompactArgs,
   computeTelemetry,
   normalizeModel,
   normalizeReasoningEffort,
@@ -700,7 +701,10 @@ export async function startAppServerTurn({
   const isResume = Boolean(resumeThreadId);
   const isEphemeral = isResume ? false : Boolean(ephemeral);
   const codexExe = customArgv ? customArgv[0] : resolveCodexExecutable();
-  const argv = buildAppServerArgv(codexExe, { customArgv, extraConfigOverrides });
+  const argv = [
+    ...buildAppServerArgv(codexExe, { customArgv, extraConfigOverrides }),
+    ...postTurnCompactArgs(isEphemeral),
+  ];
   assertCodexCallActive(signal, deadline);
 
   const warmSignature = JSON.stringify({
@@ -1021,7 +1025,7 @@ export async function startCompactTurn({
   const resolvedModel = normalizeModel(model);
   const resolvedEffort = normalizeReasoningEffort(reasoningEffort);
   const codexExe = customArgv ? customArgv[0] : resolveCodexExecutable();
-  const argv = buildAppServerArgv(codexExe, { customArgv });
+  const argv = [...buildAppServerArgv(codexExe, { customArgv }), ...postTurnCompactArgs(false)];
   const id = randomUUID();
   let worker;
   const runAbort = new AbortController();
@@ -1167,7 +1171,7 @@ export async function forkAppServerThread({
   const resolvedModel = normalizeModel(model);
   const resolvedEffort = normalizeReasoningEffort(reasoningEffort);
   const codexExe = customArgv ? customArgv[0] : resolveCodexExecutable();
-  const argv = buildAppServerArgv(codexExe, { customArgv });
+  const argv = [...buildAppServerArgv(codexExe, { customArgv }), ...postTurnCompactArgs(false)];
 
   if (warmPool) {
     await warmPool.evict(sourceThreadId);

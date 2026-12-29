@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.17.1)
+# AGY Subagent Hub (`subagent-hub` v4.17.2)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,10 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.17.2 子代理轮次结束后的压缩
+
+Hub 在启动 Codex 时单独设置 `model_post_turn_compact_threshold_percent`。一次性任务（含独立审查）设为 0，关闭轮次结束后的压缩。持久化会话（含续接和分支）设为 80，回复结束时上下文占用达到可用窗口的 80% 即可触发压缩。该设置覆盖用户全局阈值，保留原有自动压缩限制和手动压缩功能。
 
 ## 4.17.1 调度台诊断与恢复建议
 
