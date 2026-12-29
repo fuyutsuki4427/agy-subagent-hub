@@ -1,5 +1,5 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
-import { prepareInputs } from "./worktree-environment.mjs";
+import { prepareInputs, assertTrackedInputs, previewEnvironment } from "./worktree-environment.mjs";
 import { buildWorkflowView } from "./workflow-view.mjs";
 import { evidenceSchema, evidenceExcerpt } from "./evidence.mjs";
 import { createIntent, inspectIntent, targetFacts } from "./integration-intent.mjs";
@@ -12,7 +12,7 @@ import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, net
 import { createRecoveryTracker, reviewDiagnostic, displayCommand } from "./command-diagnostics.mjs";
 import { createHash, randomUUID } from "node:crypto";
 import { createReceiptTracker, resolveConversationScope } from "./conversation-scope.mjs";
-import { deliveryInstructions, declaredOmission, buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
+import { resolveVerification, deliveryInstructions, declaredOmission, buildTools, restoredSchemas, scopeSample, delegateOptions, validateDelegateOptions, verificationInstructions, createBuildCache, scheduleReminders } from "./delegate-policy.mjs";
 import { summarizeThroughput } from "./throughput.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -269,6 +269,7 @@ const TOOLS = [
             "For workspace writes, true requires a detached Git checkout at HEAD. Failure never falls back to a direct write.",
         },
         worktreePolicy: { type: "string", enum: ["required", "preferred", "off"], description: "Only preferred permits an explicit direct-write fallback when no Git HEAD exists." },
+        preflightOnly: { type: "boolean", description: "Preview requiredInputs against HEAD and validate verification commands without dispatch or model use." },
         ...delegateOptions,
         highRisk: { type: "boolean", description: "Require host-configured candidate verification before apply." },
         rescue: { type: "boolean", description: "Inspect a stopped interrupted writer and require fresh verification on a new job." },
@@ -1183,6 +1184,7 @@ function continuationPolicy(args) {
   const scope = [args.allowedPaths, args.forbiddenPaths, args.allowUiPaths, args.protectUi !== false,
     args.onViolation, args.contractFiles, args.verificationMode ?? "auto", args.verificationCommands,
     args.preset ?? "default", args.strictVerification === true, args.networkAccess === true, args.extraWriteRoots];
+  if (args.syncTrackedInputs) scope.push({ syncTrackedInputs: true });
   if (args.requiredInputs?.length) scope.push({ requiredInputs: args.requiredInputs });
   if (args.deliverables) scope.push(args.deliverables.map(({ path, added }) => [path, added]));
   return createHash("sha256").update(JSON.stringify(scope)).digest("hex");
@@ -2554,6 +2556,19 @@ function createServer() {
     }
     const action = args.action ?? "run";
     validateAuditRequest(args);
+    const requestedCwd = assertUsableCwd(args.cwd || process.cwd(), "cwd");
+    const project = projectGrant(policy, requestedCwd);
+    args = resolveVerification(args, project);
+    if (args.preflightOnly) {
+      if (action !== "run" || args.sandbox !== "workspace-write" || args.continueJobId ||
+          !(args.worktree === true || args.worktreePolicy === "required") || args.worktreePolicy === "preferred")
+        throw Error("preflightOnly requires a new detached workspace-write task");
+      const report = await previewEnvironment(requestedCwd, project, args);
+      try { validateDelegateOptions(args); } catch (error) { report.errors.push(error.message); }
+      return { isError: false, content: [{ type: "text", text: JSON.stringify({
+        preflightOnly: true, ready: !report.errors.length, ...report, verificationCommands: args.verificationCommands,
+      }) }] };
+    }
     validateDelegateOptions(args, action === "run");
     if (action !== "run" && (args.networkAccess || args.extraWriteRoots?.length || args.autoEscalate))
       throw Error("Extended execution requires action=run");
@@ -2561,7 +2576,6 @@ function createServer() {
       throw new Error(`subagent_delegate: unsupported action "${action}" (expected run, compact, fork, or close)`);
     }
 
-    const requestedCwd = assertUsableCwd(args.cwd || process.cwd(), "cwd");
     const sessionKey = args.sessionKey !== undefined ? validateSessionKey(args.sessionKey) : undefined;
     const explicitThreadId = args.resumeThreadId !== undefined ? validateThreadId(args.resumeThreadId) : undefined;
     const sandbox = args.sandbox ?? "read-only";
@@ -3402,7 +3416,7 @@ function createServer() {
               if (isOutsideRelativePath(rel) || path.relative(expected, fs.realpathSync.native(runCwd)))
                 throw Error("Input paths require a matching, non-redirected detached working directory");
             }
-            inputs = await prepareInputs({ origin: requestedCwd, target: runCwd, inputs: authorized,
+            inputs = await prepareInputs({ origin: requestedCwd, target: runCwd, inputs: authorized, syncTrackedInputs: args.syncTrackedInputs,
               mode: grant?.worktreeInputMode, sets: grant?.worktreeInputSets, required: args.requiredInputs, signal: signalUntilDeadline(job.controller.signal, deadlineAt) });
           } catch (error) {
             job.failureKind = error.code === "INPUT_INTEGRITY" ? "input_integrity" : "environment";
@@ -3413,13 +3427,13 @@ function createServer() {
           persistJobState(job, { required: true });
           if (authorized.length || args.requiredInputs || job.environment.warnings.length) {
             appendTrace(job, "environment", JSON.stringify(job.environment));
-            worktreeNote = ["Preflight: " + job.environment.files + " temporary files", ...job.environment.warnings].join(". ");
+            worktreeNote = ["Preflight: " + job.environment.files + " temporary files, " + job.environment.tracked.filter(f => f.synced).length + " tracked overlays", ...job.environment.warnings].join(". ");
           }
         }
         const deliveryReminder = sandbox === "workspace-write" && !args.deliverables && !outputSchema
           ? "Before reporting success, check all requested features, files and tests. If any are missing, start a line with [UNDELIVERED] and explain.\n"
           : "";
-        const inputNote = job.environment?.files ? "Temporary worktree inputs are read-only. Never edit, stage or commit them.\n" : "";
+        const inputNote = job.environment?.files || job.environment?.tracked?.length ? "Temporary inputs and these tracked files are read-only: " + JSON.stringify(job.environment.tracked.map(f => f.name)) + ". Never edit, stage or commit them.\n" : "";
         const dissent = sandbox === "workspace-write" && !args.verifyOnly && !outputSchema
           ? "Keep the user's requirements and public contracts. Equivalent internal changes are allowed in scope. If a reproducible counterexample requires a new contract, permission or data change, pause and start your reply with [PLAN_OBJECTION], trigger, impact and minimal alternative.\n" : "";
         const effectivePrompt = composeGuardedPrompt(inputNote + deliveryReminder + dissent + (args.verifyOnly
@@ -5253,6 +5267,10 @@ function createServer() {
         }
       }
       const grant = latest && projectGrant(policy, latest.originCwd || current.originRepoRoot);
+      if (latest?.environment?.tracked?.length) {
+        try { await assertTrackedInputs(latest.originCwd || current.originRepoRoot, latest.environment.tracked); }
+        catch (error) { block("input_drift", error.message); }
+      }
       const configCheck = grant?.candidateVerification;
       const risks = [];
       let candidate, plan;
@@ -5288,6 +5306,7 @@ function createServer() {
         if (expectedSnapshot && checkpoint.fingerprint !== expectedSnapshot) throw Error("Source changed before apply.");
         const intent = await createIntent({ change, previous: known, job: latest, mode, snapshot: checkpoint.fingerprint,
           candidate, key: targetKey, root: current.originRepoRoot, dataDir, id: args.operationId });
+        await assertTrackedInputs(latest.originCwd || current.originRepoRoot, latest.environment?.tracked);
         if (candidate) await assertCandidateCurrent(latest, grant, candidate, change);
         if ((await worktreeCheckpoint(current.worktreePath)).fingerprint !== checkpoint.fingerprint) throw Error("Source changed before apply.");
         intent.sourceHead = checkpoint.headCommit;
@@ -6170,7 +6189,7 @@ function createServer() {
         throw new Error(`subagent_batch: duplicate task id "${stepId}"`);
       }
       const kind = t.kind ?? "delegate";
-      validateDelegateOptions(t, kind === "delegate");
+      validateDelegateOptions(resolveVerification(t, projectGrant(policy, assertUsableCwd(t.cwd ?? defaultCwd, "cwd"))), kind === "delegate");
       if (!["delegate", "direct", "review"].includes(kind)) {
         throw new Error(`subagent_batch: task "${stepId}" has unsupported kind "${String(kind)}"`);
       }
@@ -6637,6 +6656,7 @@ function createServer() {
                 worktree: node.autoWorktree && node.task.worktreePolicy !== "preferred",
                 worktreePolicy: internalOpts.snapshotSources ? "required" : node.task.worktreePolicy,
                 requiredInputs: node.task.requiredInputs,
+                syncTrackedInputs: node.task.syncTrackedInputs,
                 strictVerification: node.task.strictVerification,
                 highRisk: node.task.highRisk,
                 deliverables: node.task.deliverables,

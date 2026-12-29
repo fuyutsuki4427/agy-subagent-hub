@@ -13,6 +13,7 @@ const cacheKeys = {
 };
 
 export const delegateOptions = {
+  syncTrackedInputs: { type: "boolean", description: "Opt in to temporary read-only tracked requiredInputs from the original checkout. Restored before diff." },
   requiredInputs: { type: "array", items: { type: "string" }, maxItems: 24,
     description: "Detached writer preflight. Require cwd-relative paths. Does not grant copying." },
   deliverables: { type: "array", description: "Required Git changes. Repo-relative file and optional literal expected on an added line.",
@@ -33,6 +34,7 @@ export function validateDelegateOptions(args, delegate = true) {
   if (!delegate && Object.keys(delegateOptions).some(k => args[k] !== undefined)) {
     throw Error("Verification, cache and reminder options require a delegate run");
   }
+  if (args.syncTrackedInputs && !args.requiredInputs?.length) throw Error("syncTrackedInputs requires explicit requiredInputs");
   if (args.requiredInputs !== undefined) {
     validateInputs(args.requiredInputs);
     if (args.sandbox !== "workspace-write") throw Error("requiredInputs requires a detached writer");
@@ -216,4 +218,11 @@ export function restoredSchemas({ violations, reverted, remaining, before, cargo
 export function scopeSample(items, format) {
   const sample = items.slice(0, 8).map(x => format(x).slice(0, 240)).join(", ");
   return sample + (items.length > 8 ? " … (see scope_audits)" : "");
+}
+
+export function resolveVerification(args, grant) {
+  const aliases = grant?.verificationAliases;
+  if (!aliases || !Array.isArray(args.verificationCommands)) return args;
+  return { ...args, verificationCommands: args.verificationCommands.map(cmd =>
+    Object.hasOwn(aliases, cmd) ? aliases[cmd] : cmd) };
 }

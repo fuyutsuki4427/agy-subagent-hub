@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { estimateMagpieCostUsd } from "./workflow-guards.mjs";
+import { estimateMagpieCostUsd, requiredCommandKinds } from "./workflow-guards.mjs";
 
 // Only the host supplies grants. No caller-supplied config paths, shell strings or URLs.
 export function loadPolicy(env = process.env) {
@@ -13,6 +13,16 @@ export function loadPolicy(env = process.env) {
   if (!policy || typeof policy !== "object" || Array.isArray(policy)) throw Error("Invalid Hub policy");
   if (policy.projects !== undefined && !Array.isArray(policy.projects)) throw Error("Invalid projects");
   for (const project of policy.projects ?? []) {
+    if (project.verificationAliases !== undefined) {
+      const aliases = project.verificationAliases;
+      if (!aliases || typeof aliases !== "object" || Array.isArray(aliases)) throw Error("Invalid verificationAliases");
+      for (const [key, cmd] of Object.entries(aliases)) {
+        if (!/^(npm|pnpm|yarn|bun) run [\w:.-]+$/.test(key) || typeof cmd !== "string" ||
+            !/^[\w./:@= -]{1,1024}$/.test(cmd) || Object.hasOwn(aliases, cmd))
+          throw Error("Use a named npm script and an independent verification command");
+        requiredCommandKinds([cmd, "npm test"]);
+      }
+    }
     if (project.candidateVerification) validateCandidateConfig(project.candidateVerification);
     if (project.worktreeInputs !== undefined) validateInputs(project.worktreeInputs);
     if (!["required", "all", undefined].includes(project.worktreeInputMode)) throw Error("Invalid worktreeInputMode");

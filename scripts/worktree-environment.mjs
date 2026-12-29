@@ -84,7 +84,7 @@ export function selectedInputs(grant, required = []) {
 
 // Copies exist only for one locked turn. No links into the original, no package manager
 // or repository setup scripts, no overwrite and no recursive deletion of worker files.
-export async function prepareInputs({ origin, target, inputs = [], required = [], mode = "all", sets = [], signal }) {
+export async function prepareInputs({ origin, target, inputs = [], required = [], mode = "all", sets = [], syncTrackedInputs = false, signal }) {
   const started = Date.now();
   validateInputs(inputs);
   validateInputs(required);
@@ -94,12 +94,28 @@ export async function prepareInputs({ origin, target, inputs = [], required = []
       throw Error("Redirected worktree input destination refused");
   };
   checkRoot();
+  const { records, overlays } = await trackedPlan(origin, target, required, syncTrackedInputs, signal);
+  const applied = [];
   const files = [];
   const dirs = new Set();
   let count = 0, bytes = 0;
   const cleanup = async () => {
     checkRoot();
     let retained = 0;
+    for (const item of applied) {
+      try {
+        const index = await runGitBuffer(target, ["--literal-pathspecs","diff","--cached","--quiet","HEAD","--",item.name]);
+        const head = await runGitBuffer(target, ["rev-parse","HEAD"]);
+        checkRoot();
+        const stat = inspect(target, item.name);
+        if (!head.ok || !head.stdout.equals(item.head) || !index.ok || !stat?.isFile() || stat.nlink !== 1 ||
+            stamp(stat) !== item.stamp || !fs.readFileSync(item.file).equals(item.desired)) {
+          retained++;
+          continue;
+        }
+        fs.writeFileSync(item.file, item.original);
+      } catch { retained++; }
+    }
     if (entries.length && files.length) {
       try { await ignored(target, entries); } catch { retained++; }
     }
@@ -181,16 +197,122 @@ export async function prepareInputs({ origin, target, inputs = [], required = []
   try {
     checkRoot();
     for (const { name } of entries) await copy(name);
+    if (overlays.length) {
+      const head = await runGitBuffer(target, ["rev-parse","HEAD"]);
+      if (!head.ok) throw Error("Missing worktree base");
+      checkRoot();
+      for (const item of overlays) {
+        const stat = inspect(target, item.name);
+        if (!stat?.isFile() || stat.nlink !== 1 || stamp(stat) !== item.initial)
+          throw Error("Input changed during preparation: " + item.name);
+        fs.writeFileSync(item.file, item.desired);
+        applied.push({ ...item, head: head.stdout, stamp: stamp(inspect(target, item.name)) });
+      }
+    }
+    await assertTrackedInputs(target, records);
+    await assertTrackedInputs(origin, records);
     const missing = required.filter(name => !inspect(target, name));
     if (missing.length) throw Error("Missing required worktree inputs: " + missing.join(", "));
     const warnings = [];
     if (fs.existsSync(path.join(target, "package.json")) && !fs.existsSync(path.join(target, "node_modules")) &&
         fs.existsSync(path.join(origin, "node_modules"))) warnings.push("node_modules present only in original checkout");
     const fingerprint = await inputFingerprint(target, inputs, signal);
-    return { cleanup, report: { mode, inputs, required, files: files.length, bytes, fingerprint,
+    if (inputs.length && fingerprint !== await inputFingerprint(origin, inputs, signal))
+      throw Error("Authorized dependencies changed during preparation. Retry with stable inputs.");
+    return { cleanup, report: { mode, inputs, required, tracked: records, files: files.length, bytes, fingerprint,
       durationMs: Date.now() - started, warnings } };
   } catch (error) {
     await cleanup();
     throw error;
   }
+}
+
+// A tracked input is a read-only overlay. It must never enter the worker patch.
+const hashBytes = data => createHash("sha256").update(data).digest("hex");
+
+async function trackedFiles(root, names) {
+  if (!names.length) return new Set();
+  const result = await runGitBuffer(root, ["--literal-pathspecs","ls-tree","-z","HEAD","--",...names]);
+  if (!result.ok) throw Error("Cannot inspect tracked inputs at HEAD");
+  return new Set(result.stdout.toString().split("\0").filter(line => /^100(644|755) blob /.test(line))
+    .map(line => line.slice(line.indexOf("\t") + 1)));
+}
+
+async function trackedPlan(origin, target, required, sync, signal) {
+  const records = [], stale = [], overlays = [];
+  if (!required.length) return { records, overlays };
+  const candidates = required.filter(name => inspect(target, name)?.isFile());
+  const tracked = await trackedFiles(target, candidates);
+  const requiredTracked = await trackedFiles(origin, required);
+  for (const name of requiredTracked) {
+    if (!tracked.has(name)) throw Error("Missing required tracked baseline: " + name);
+  }
+  const originTracked = requiredTracked;
+  let total = 0;
+  for (const name of candidates) {
+    if (!tracked.has(name)) continue;
+    signal?.throwIfAborted();
+    const from = inspect(origin, name), to = inspect(target, name);
+    if (!originTracked.has(name) || !from?.isFile()) throw Error("Missing tracked input in origin: " + name);
+    total += from.size + to.size;
+    if (total > 64 * 1024 * 1024) throw Error("Tracked input comparison exceeds 64 MiB");
+    const file = path.join(target, name);
+    const original = fs.readFileSync(file), desired = fs.readFileSync(path.join(origin, name));
+    const digest = hashBytes(desired);
+    const changed = !desired.equals(original);
+    records.push({ name, digest, synced: changed });
+    if (!changed) continue;
+    if (!sync) { stale.push(name); continue; }
+    const status = await runGitBuffer(target, ["--literal-pathspecs","status","--porcelain","-z","--",name]);
+    if (!status.ok || status.stdout.length || to.nlink !== 1 || path.relative(origin,target) === "")
+      throw Error("Refusing to overwrite existing worktree changes: " + name);
+    overlays.push({ name, file, original, desired, initial: stamp(to) });
+  }
+  if (stale.length) throw Error("Stale tracked inputs: " + stale.join(", ") +
+    ". Inspect local edits and set syncTrackedInputs:true for temporary read-only copies, or commit the baseline.");
+  return { records, overlays };
+}
+
+export async function assertTrackedInputs(origin, records = []) {
+  for (const { name, digest } of records) {
+    validateInputs([name]);
+    const stat = inspect(origin, name);
+    if (!stat?.isFile() || stat.size > 64 * 1024 * 1024 ||
+        hashBytes(fs.readFileSync(path.join(origin, name))) !== digest)
+      throw Error("Tracked input changed since verification: " + name + ". Re-run with the current baseline.");
+  }
+}
+
+export async function previewEnvironment(origin, grant, args) {
+  const required = args.requiredInputs ?? [];
+  validateInputs(required);
+  const inputs = selectedInputs(grant, required);
+  const errors = [], warnings = [], stale = [], missing = [];
+  const base = await runGitBuffer(origin, ["rev-parse","--verify","HEAD"]);
+  if (!base.ok) errors.push("Detached writers require a Git repository with a HEAD commit.");
+  const tracked = base.ok ? await trackedFiles(origin, required) : new Set();
+  for (const name of new Set([...required, ...inputs])) {
+    const stat = inspect(origin, name);
+    if (!stat) { missing.push(name); continue; }
+    if (tracked.has(name)) {
+      const r = await runGitBuffer(origin, ["--literal-pathspecs","diff","--quiet","HEAD","--",name]);
+      if (r.code === 1) stale.push(name);
+      else if (!r.ok) errors.push("Cannot compare " + name + " with HEAD");
+    } else if (!inputs.some(base => name === base || name.startsWith(base + "/"))) {
+      missing.push(name);
+    }
+  }
+  if (inputs.length && !missing.length) {
+    try {
+      const entries = inputs.map(name => ({ name, dir: inspect(origin, name).isDirectory() }));
+      if (entries.some(e => e.dir && path.posix.basename(e.name) !== "node_modules"))
+        throw Error("Use exact files or node_modules only");
+      await ignored(origin, entries);
+    } catch (error) { errors.push(error.message); }
+  }
+  if (missing.length) errors.push("Missing or unauthorized inputs: " + missing.join(", ") + ". Check host worktreeInputs.");
+  if (stale.length && !args.syncTrackedInputs) errors.push("Stale tracked inputs: " + stale.join(", ") + ". Review and opt in to syncTrackedInputs or commit first.");
+  if (fs.existsSync(path.join(origin,"node_modules")) && !inputs.includes("node_modules"))
+    warnings.push("node_modules is not copied in full. Declare exact dependencies.");
+  return { missing, stale, errors, warnings };
 }

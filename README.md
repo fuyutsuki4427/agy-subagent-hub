@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.15.4)
+# AGY Subagent Hub (`subagent-hub` v4.16.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,12 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.16.0 派单前输入与验证预检
+
+使用 `subagent_delegate({cwd,sandbox:"workspace-write",worktree:true,preflightOnly:true,requiredInputs:["src/fields.json"]})` 预览依赖、未提交差异和验证命令，无需启动模型。预览以 HEAD 为准，实际启动会再次核对隔离目录。核实后可加 `syncTrackedInputs:true` 仅临时同步清单内已跟踪的普通文件，合计比较上限 64 MiB。不要把待修改的文件列为只读输入。忽略的输入仍需单独授权。
+
+宿主可在项目策略中声明 `"verificationAliases":{"npm run calculator":"cargo build --release --locked --manifest-path calculator/Cargo.toml --target-dir calculator/target"}`。严格验证执行并核对展开后的独立命令，仍须至少一条测试。
 
 ## 4.15.4 执行诊断修正
 

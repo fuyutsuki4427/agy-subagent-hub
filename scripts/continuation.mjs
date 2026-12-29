@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 
 const immutable = [
   "sandbox", "allowedPaths", "forbiddenPaths", "allowUiPaths", "protectUi", "onViolation", "contractFiles",
-  "deliverables", "strictVerification", "verificationMode", "verificationCommands", "preset", "requiredInputs",
+  "deliverables", "strictVerification", "verificationMode", "verificationCommands", "preset", "requiredInputs", "syncTrackedInputs",
   "networkAccess", "extraWriteRoots", "isolateCaches", "route", "model", "reasoningEffort", "taskType",
   "upstreamJobIds", "dataPolicy", "highRisk", "selectedEvidence",
 ];

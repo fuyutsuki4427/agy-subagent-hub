@@ -425,6 +425,29 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
     } finally { await Promise.all([client.close(), fixed.close()]); }
   });
 
+  await test("Preflight aggregates problems before launch, overlays stay out of the patch and drift blocks integration", async () => {
+    const { cwd, start, store } = await fixture("tracked-input");
+    fs.writeFileSync(path.join(cwd,"spec.txt")," v2 \n");
+    const client = await start();
+    try {
+      const args = { ...targeted,cwd,prompt:"[CHECK-GOOD]",requiredInputs:["spec.txt"] };
+      const preview = await client.callTool("subagent_delegate",{...args,preflightOnly:true,
+        requiredInputs:["spec.txt","private/dictionary.json"],verificationCommands:["npm run calculator","npm test"]});
+      const report = JSON.parse(preview.content[0].text);
+      assert.equal(report.ready,false);
+      assert.equal(report.errors.length,3);
+      const result = await client.callTool("subagent_delegate",{...args,syncTrackedInputs:true});
+      assert.equal(result.isError,false,result.content[0].text);
+      const jobId = result.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+      const record = store.getJob(jobId);
+      assert.ok(record.environment.tracked[0].synced);
+      assert.deepEqual(record.changedFiles.map(f=>f.path),["app.txt"]);
+      fs.writeFileSync(path.join(cwd,"spec.txt"),"v3\n");
+      const check = await client.callTool("subagent_worktree_integrate",{jobId,mode:"check"});
+      assert.ok(check.structuredContent.blockers.some(b=>b.code==="input_drift"));
+    } finally { await client.close(); }
+  });
+
   await test("Candidate matrix applies only GOOD and BENIGN and detects target DRIFT using real Node tests", async () => {
     for (const variant of ["GOOD", "RED", "MIXED", "MISSING", "LATE", "DRIFT", "CONFLICT", "BENIGN"]) {
       const { cwd, run, start, store } = await fixture("candidate-" + variant);

@@ -124,3 +124,40 @@ test("Paging keeps surrogate pairs intact and reports the actual first page afte
   assert.equal(response.structuredContent.unread[1].resultOffset, 3999);
   assert.ok(Buffer.byteLength(JSON.stringify(response)) <= MAX_RESPONSE_BYTES);
 });
+
+import { assertTrackedInputs, previewEnvironment } from "./worktree-environment.mjs";
+import { resolveVerification, validateDelegateOptions } from "./delegate-policy.mjs";
+
+test("Tracked read-only overlays are explicit, temporary and drift checked", async t => {
+  const { origin, target } = fixture(t);
+  const required = ["package.json"];
+  const setup = { origin, target, required };
+  const local = path.join(origin,required[0]), remote = path.join(target,required[0]);
+  const base = fs.readFileSync(remote,"utf8");
+  fs.writeFileSync(local,'{"fields":54}');
+  const report = await previewEnvironment(origin, {}, {requiredInputs:[...required,"private/dictionary.json"]});
+  assert.equal(report.errors.length,2);
+  await assert.rejects(prepareInputs(setup),/Stale tracked/);
+  const prepared = await prepareInputs({...setup,syncTrackedInputs:true});
+  assert.equal(fs.readFileSync(remote,"utf8"),'{"fields":54}');
+  await prepared.cleanup();
+  assert.equal(fs.readFileSync(remote,"utf8"),base);
+  fs.writeFileSync(local,'{"fields":55}');
+  await assert.rejects(assertTrackedInputs(origin,prepared.report.tracked),/changed/);
+  const changed = await prepareInputs({...setup,syncTrackedInputs:true});
+  fs.writeFileSync(remote,"worker edit");
+  await assert.rejects(changed.cleanup(),/input changed/);
+  assert.equal(fs.readFileSync(remote,"utf8"),"worker edit");
+  await assert.rejects(prepareInputs({...setup,syncTrackedInputs:true}),/existing worktree changes/);
+});
+
+test("Only host aliases expand to verifiable strict standalone commands", () => {
+  const args = {verificationMode:"targeted",strictVerification:true,verificationCommands:["npm run calculator","npm test"]};
+  const grant = {cwd:os.tmpdir(), verificationAliases:{"npm run calculator":"cargo build --release"}};
+  assert.throws(()=>validateDelegateOptions(args),/verificationAliases/);
+  const expanded = resolveVerification(args,grant);
+  validateDelegateOptions(expanded);
+  assert.deepEqual(expanded.verificationCommands,["cargo build --release","npm test"]);
+  grant.verificationAliases["npm run calculator"]="cargo build && echo ok";
+  assert.throws(()=>loadPolicy({SUBAGENT_POLICY_JSON:JSON.stringify({projects:[grant]})}),/independent/);
+});

@@ -780,7 +780,7 @@ export function requiredCommandKinds(commands) {
     if (test.isTest && !test.ambiguousChained) return "test";
     if (!hasUnquotedShellChaining(cmd) &&
         /^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd)? (?:run )?(?:build|lint|check|typecheck)|cargo (?:check|build|clippy)|go (?:build|vet)|(?:npx )?tsc|dotnet build)(?:\s|$)/i.test(cmd)) return "check";
-    throw Error("Unsupported strict verificationCommands item #" + (index + 1) + ". Use standalone test or build/check commands.");
+    throw Error("Unsupported strict verificationCommands item #" + (index + 1) + ". Use standalone test or build/check commands such as cargo build and npm test. For custom scripts configure project verificationAliases.");
   });
   if (!kinds.includes("test")) throw Error("Strict targeted verification requires at least one recognized test command.");
   return kinds;
