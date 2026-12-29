@@ -1,4 +1,5 @@
 import { AUDIT_CONTEXT, validateAuditRequest } from "./audit-policy.mjs";
+import { requireDiscardApproval } from "./discard-approval.mjs";
 import { prepareInputs, assertTrackedInputs, previewEnvironment } from "./worktree-environment.mjs";
 import { buildWorkflowView } from "./workflow-view.mjs";
 import { evidenceSchema, evidenceExcerpt } from "./evidence.mjs";
@@ -18,7 +19,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
-import { orderWriters, writerBlockers } from "./integration-policy.mjs";
+import { orderWriters, writerBlockers, integrationRecovery } from "./integration-policy.mjs";
 import { HUB_VERSION as SERVER_VERSION } from "./version.mjs";
 import { fileURLToPath } from "node:url";
 import {
@@ -710,6 +711,9 @@ const TOOLS = [
             "'check' returns canApply, blockers and a non-destructive Git conflict & 3-way check; 'apply' applies all tracked, untracked, and committed worktree changes since worktreeBase into originRepoRoot; 'cherry-pick' cherry-picks committed revisions onto originRepoRoot.",
         },
         operationId: { type: "string", description: "Stable integration request ID for replay and reconciliation." },
+        controllerDecision: { type: "object", additionalProperties: false, required: ["snapshot","reason"],
+          description: "Verify a reviewed plan objection on the exact retained snapshot. Supply the check snapshot and concrete resolution.",
+          properties: { snapshot: { type: "string" }, reason: { type: "string" } } },
         targetMode: { type: "string", enum: ["apply", "cherry-pick"] },
         waitMs: WAIT_MS_PROPERTY,
         cleanupAfter: {
@@ -744,7 +748,7 @@ const TOOLS = [
         force: {
           type: "boolean",
           default: false,
-          description: "Pass true ONLY to allow Git to discard uncommitted changes inside the detached worktree.",
+          description: "Unaccepted changes require independent, one-use user approval for the exact snapshot. Never issue an approval yourself.",
         },
       },
       additionalProperties: false,
@@ -1837,6 +1841,7 @@ function createServer() {
     scopePolicy: job.scopePolicy,
     verificationMode: job.verificationMode,
     attempts: job.attempts,
+    controllerReviewable: job.controllerReviewable,
     outputSnapshot: job.outputSnapshot,
     snapshotSources: job.snapshotSources,
     seedTree: job.seedTree ?? null,
@@ -3590,6 +3595,9 @@ function createServer() {
         }
 
         if (/^\[PLAN_OBJECTION\]/.test(res.finalMessage?.trimStart() ?? "")) {
+          job.controllerReviewable = res.ok === true && createdFreshWorktree && !persist &&
+            !job.strictVerification && !job.snapshotSources?.length && effectiveScopePolicy.active &&
+            effectiveScopePolicy.onViolation === "fail" && !!args.allowedPaths?.length && !!args.deliverables?.length;
           job.failureKind = "decision_required";
           res = { ...res, ok: false, exitCode: 2, errors: [...(res.errors ?? []),
             "Controller decision required. Review the counterexample before resuming dependent tasks."] };
@@ -3847,6 +3855,8 @@ function createServer() {
 
         const verificationSignal = job.verificationTracker ? job.verificationTracker.snapshot() : null;
         job.verificationSignal = verificationSignal;
+        if (job.controllerReviewable && (scopeNote || job.scopeViolations.length || job.delivery?.missing?.length ||
+            !job.delivery?.required?.length || job.scopeRecovery)) job.controllerReviewable = false;
         const verified = verificationPassed(job);
         if (job.worktreePath && sandbox === "workspace-write") {
           const checkpoint = await worktreeCheckpoint(job.worktreePath);
@@ -5134,6 +5144,10 @@ function createServer() {
     if (!["check", "verify", "apply", "cherry-pick", "reconcile"].includes(mode)) {
       throw new Error(`subagent_worktree_integrate: unsupported mode "${String(mode)}" (expected check, verify, apply, or cherry-pick)`);
     }
+    const decision = args.controllerDecision;
+    if (decision && (mode !== "verify" || !jobId || sessionKey || args.targetMode === "cherry-pick" ||
+        decision.reason.trim().length < 8 || decision.reason.length > 600 || !/^[a-f0-9]{64}$/.test(decision.snapshot)))
+      throw Error("Use mode=verify with one jobId, the exact check snapshot and an 8–600 character resolution.");
     const cleanupAfter = args.cleanupAfter === true;
     if (!jobId && !sessionKey) {
       throw new Error("subagent_worktree_integrate: specify jobId or sessionKey");
@@ -5235,11 +5249,32 @@ function createServer() {
         block(latest.failureKind, "Inspect changed inputs or worktree edits and verify again.");
       if (latest?.failureKind === "environment")
         block("environment", "Repair missing worktree dependencies and verify retained changes.");
+      const grant = latest && projectGrant(policy, latest.originCwd || current.originRepoRoot);
+      const configCheck = grant?.candidateVerification;
+      const action = ["check", "verify"].includes(mode) ? args.targetMode ?? "apply" : mode;
+      const eligible = latest?.controllerReviewable === true && latest.failureKind === "decision_required" &&
+        latest.status === "failed" && latest.jobId === jobId && !!latest.outputSnapshot &&
+        !latest.scopeRecovery && !latest.scopeViolations?.length && !latest.delivery?.missing?.length &&
+        !!latest.delivery?.required?.length && writers.length === 1 && !latest.strictVerification &&
+        !previous && action === "apply" && !!configCheck?.smoke?.length;
+      if (decision && (!eligible || decision.snapshot !== latest.outputSnapshot))
+        throw Error("Controller recovery is unavailable or stale. Preserve edits and inspect the latest check.");
+      const savedDecision = latest?.candidate?.ok && latest.candidate.controllerDecision;
+      const recovery = eligible && (decision || (savedDecision?.snapshot === latest.outputSnapshot && savedDecision));
+      if (recovery) {
+        const diff = await collectFrozenGitDiff(current.worktreePath, current.worktreeBase);
+        if (!diff?.allChangedFiles || evaluatePathScope(diff.allChangedFiles,latest.scopePolicy,{
+          repoRoot:current.worktreePath,cwd:latest.cwd,coordinateSpace:"repo",
+        }).length) block("scope","Controller recovery requires a clean scope audit.");
+        const checkpoint = await worktreeCheckpoint(current.worktreePath);
+        if (checkpoint.fingerprint !== latest.outputSnapshot || checkpoint.overlap.length)
+          block("snapshot","Recovery snapshot changed. Retain and review it.");
+      }
       const deliveryGate = writers.some(writer => writer.delivery);
       if (deliveryGate) {
-        if (!latest?.ok || !latest.outputSnapshot || latest.delivery?.ok === false)
+        if (!recovery && (!latest?.ok || !latest.outputSnapshot || latest.delivery?.ok === false))
           block("delivery", "Incomplete delivery: finish the required changes and verify the worktree before integration.");
-        const previous = writers.slice(1).flatMap(writer => writer.delivery?.required ?? []);
+        const previous = writers.slice(recovery ? 0 : 1).flatMap(writer => writer.delivery?.required ?? []);
         if (previous.length) {
           const combined = await collectFrozenGitDiff(current.worktreePath, current.worktreeBase);
           const missing = await missingDeliverables(previous, { head: current.worktreeBase, repoRoot: current.worktreePath },
@@ -5251,8 +5286,8 @@ function createServer() {
       if (enforce && (!latest?.ok || !latest.strictVerification || !latest.outputSnapshot ||
           !verificationPassed(latest)))
         block("verification", "Strict verification requires a successful verified writer on the current worktree.");
-      const action = ["check", "verify"].includes(mode) ? args.targetMode ?? "apply" : mode;
-      blockers.push(...writerBlockers(writers, current, jobId, action));
+      blockers.push(...writerBlockers(writers, current, jobId, action)
+        .filter(b => !recovery || b.code !== "writer_not_successful"));
       let expectedSnapshot = enforce || deliveryGate ? latest?.outputSnapshot : null;
       let manualChanges = false;
       if (latest?.ok && !expectedSnapshot && latest.outputSnapshot) {
@@ -5266,13 +5301,11 @@ function createServer() {
           }).length) block("scope", "Manual changes need review: missing or out-of-scope change evidence.");
         }
       }
-      const grant = latest && projectGrant(policy, latest.originCwd || current.originRepoRoot);
       if (latest?.environment?.tracked?.length) {
         try { await assertTrackedInputs(latest.originCwd || current.originRepoRoot, latest.environment.tracked); }
         catch (error) { block("input_drift", error.message); }
       }
-      const configCheck = grant?.candidateVerification;
-      const risks = [];
+      const risks = recovery ? ["controller_recovery"] : [];
       let candidate, plan;
       if (writers.some(w => w.highRisk)) risks.push("high_risk");
       if (writers.some(w => w.snapshotSources?.length)) risks.push("composition");
@@ -5294,7 +5327,7 @@ function createServer() {
         else {
           try {
             plan = await candidatePlan(latest, grant, action);
-            if (latest.candidate?.key === plan.key && latest.candidate.ok) candidate = latest.candidate;
+            if (!decision && latest.candidate?.key === plan.key && latest.candidate.ok) candidate = latest.candidate;
             if (!candidate && mode !== "verify")
               block("candidate_required", "Run mode=verify for this target, patch and contract.");
           } catch (error) { block("candidate_unavailable", error.message); }
@@ -5333,6 +5366,10 @@ function createServer() {
           } catch (error) {
             candidate = { key: plan.key, mode: action, ok: false, error: error.message };
           }
+          if (recovery) candidate.controllerDecision = {
+            snapshot: latest.outputSnapshot, reason: displayCommand(recovery.reason).slice(0,600),
+            verificationJobId: verificationJob.id, reviewedAt: new Date().toISOString(),
+          };
           const [updated] = stateStore.patchJobsByPredicate(item => item.jobId === latest.jobId, item => { item.candidate = candidate; });
           if (!updated) throw Error("Could not persist candidate evidence");
           jobHistory.set(updated.jobId, updated);
@@ -5346,6 +5383,7 @@ function createServer() {
           block("snapshot", "Worktree changed since verification; re-run verification before integration.");
         res.canApply = blockers.length === 0;
         res.blockers = blockers;
+        if (blockers.length) res.recovery = integrationRecovery(latest, blockers, res, eligible);
         res.ok = res.canApply;
         if (!res.ok) res.error = blockers.map(b => b.reason).join(" ");
         if (latest?.failureKind) res.failureKind = latest.failureKind;
@@ -5357,7 +5395,7 @@ function createServer() {
         latestWriterId: latest?.jobId ?? null,
         operationId: operation?.id ?? null,
         risks, candidateRequired: required, candidate: candidate ?? null,
-        ...(required && !candidate ? { next: { mode: "verify", targetMode: action, jobId: latest?.jobId, waitMs: 0 } } : {}),
+        ...(required && !candidate && blockers.every(b => b.code === "candidate_required") ? { next: { mode: "verify", targetMode: action, jobId: latest?.jobId, waitMs: 0 } } : {}),
         verificationScope: candidate?.ok ? "candidate" : manualChanges ? "manual_changes" : enforce ? "source" : "manual_acceptance",
         targetVerified: false,
         ...(jobId ? { jobId } : {}), ...(sessionKey ? { sessionKey } : {}),
@@ -5544,6 +5582,12 @@ function createServer() {
       // Drain warm workers in this server before removing the directory.
       await warmPool.evictByCwdPrefix(worktreePath);
 
+      if (args.force === true && fs.existsSync(worktreePath)) {
+        const writer = worktreeWriters(targetKey)[0];
+        if (writer) assertJobConversationScope(writer, conversationId);
+        await requireDiscardApproval(config.dataDir, writer, stateStore.getWorktreeIntegration(targetKey),
+          stateStore.lastOperation(targetKey));
+      }
       const res = await removeDetachedWorktree({
         originRepoRoot,
         worktreePath,

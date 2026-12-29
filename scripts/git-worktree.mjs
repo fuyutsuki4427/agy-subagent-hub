@@ -914,10 +914,10 @@ export async function missingDeliverables(items, before, changes, continuationBa
   return missing;
 }
 
-export async function worktreeCheckpoint(worktreePath) {
+export async function worktreeCheckpoint(worktreePath, { includeIgnored = false } = {}) {
   const [head, status, index] = await Promise.all([
     probeHeadCommit(worktreePath),
-    runGitCapture(worktreePath, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all", "--ignored=matching"]),
+    runGitCapture(worktreePath, ["status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all", includeIgnored ? "--ignored=traditional" : "--ignored=matching"]),
     runGitBuffer(worktreePath, ["ls-files", "--stage", "-z"]),
   ]);
   if (!head.commit || !status.ok || !index.ok) throw new Error("Could not verify worktree HEAD, index and file state");
@@ -930,6 +930,14 @@ export async function worktreeCheckpoint(worktreePath) {
     const flags = entry.slice(0, 2);
     if (flags === "!!") {
       hasIgnored = true;
+      if (includeIgnored) {
+        const file = path.join(worktreePath,name);
+        const stat = fs.lstatSync(file);
+        if (!stat.isFile() || path.relative(worktreePath, fs.realpathSync.native(file)) !== path.normalize(name))
+          throw Error("Inspect non-regular ignored entries manually before discard");
+        digest.update(JSON.stringify([name,stat.size,stat.mode]));
+        for await (const chunk of fs.createReadStream(file)) digest.update(chunk);
+      }
       continue;
     }
     if (flags.includes("U") || flags === "AA" || flags === "DD") throw new Error("Resolve unmerged index entries first");

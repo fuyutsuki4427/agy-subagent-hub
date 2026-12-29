@@ -3,7 +3,7 @@ name: subagent-hub
 description: On /subagent-hub engineering requests, Gemini proactively dispatches GPT for discovery, implementation, tests or independent review as useful. Gemini plans, implements the frontend and independently verifies results.
 ---
 
-# Subagent Hub 4.16.0
+# Subagent Hub 4.17.0
 
 Before a detached implementation depending on local edits or private inputs, preview the intended delegate with preflightOnly:true. Inspect errors, warnings and expanded verificationCommands. Use syncTrackedInputs:true only for explicitly reviewed tracked read-only requiredInputs. Never remove required checks to silence an error. Untracked private data needs a host grant. Remove preflightOnly to dispatch.
 
@@ -74,3 +74,7 @@ Stop after coverage. No automatic review loops. After a fix, pass auditContext={
 For backend work and long jobs use [dispatch](references/dispatch.md#implementation-and-background-jobs). Use waitMs=0, required worktrees, narrow allowedPaths, protectUi=true and onViolation=fail. Prefer 2–3 parallel writers when independent scopes justify it. Verify before integration. Keep tightly coupled work together. No automatic privilege expansion. Local Qwen is opt-in. Never choose Astra high or above without explicit permission.
 
 Read only the relevant section when needed. [Batch, sessions, local tools and monitor](references/dispatch.md) · [Routing](references/models-and-cache.md) · [CLI](references/cli-and-ops.md) · [Desktop threads on explicit request](references/desktop-session-queue.md).
+
+## Retained writer recovery
+
+Follow check.recovery. Never copy, patch or cherry-pick around a failed gate. Resolve the counterexample against user requirements before controller takeover. For review_objection only, use mode:"verify" with controllerDecision:{snapshot,reason}, inspect combined tests, check again, then apply only if canApply. Preserve the original failure. Do not reopen dependent work until targetVerified and receiptSaved. Never issue or simulate a discard approval.

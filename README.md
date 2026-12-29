@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.16.0)
+# AGY Subagent Hub (`subagent-hub` v4.17.0)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,12 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.17.0 主控接管与清理保护
+
+对于只因方案异议暂停的独立写任务，先用 `mode:"check"` 读取恢复建议。核实反例、交付清单和范围后，以 `mode:"verify",controllerDecision:{snapshot,reason}` 提交当前快照和裁决依据。仅允许明确范围和交付清单完整、未启用严格验证且已配置宿主候选测试与冒烟测试的任务。组合验收在独立副本执行，原任务仍为失败。重新 check 通过才可 apply，目标复核通过后再清理。未配置项目验证时保留工作树续接，不得手工粘贴补丁绕过检查。
+
+未合入、有忽略文件或待复核的工作树，即使传入 `force:true` 也需用户在插件目录交互式运行 `node scripts/approve-discard.mjs JOB_ID [DATA_DIR]`，核对路径与快照后输入确认。该授权限当前快照一次，五分钟过期。审批命令本身不会清理。
 
 ## 4.16.0 派单前输入与验证预检
 

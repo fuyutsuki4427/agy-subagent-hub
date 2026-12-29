@@ -32,3 +32,19 @@ export function writerBlockers(writers, target, jobId, mode) {
   }
   return blockers;
 }
+
+export function integrationRecovery(writer, blockers, result, eligible) {
+  const codes = new Set(blockers.map(b => b.code));
+  const preserve = { preserveWorktree: true, noManualApply: true };
+  if (codes.size === 1 && codes.has("candidate_required"))
+    return { ...preserve, action: "verify", hint: "Verify the combined candidate, then check again." };
+  const stable = writer?.outputSnapshot && result.sourceStable && writer.outputSnapshot === result.snapshot;
+  if (eligible && stable && [...codes].every(code => ["delivery","writer_not_successful"].includes(code)))
+    return { ...preserve, action:"review_objection", snapshot:result.snapshot,
+      hint:"Review counterexample, full diff and deliverables. Use verify with controllerDecision only if resolved." };
+  if (stable && writer.continuationPolicy && !writer.scopeRecovery &&
+      [...codes].every(code => ["writer_not_successful","delivery","verification","environment"].includes(code)))
+    return { ...preserve, action:"continue", continueJobId:writer.jobId,
+      hint:"Repair missing inputs or delivery, then continue the retained writer with the original policy." };
+  return { ...preserve, action:"inspect", hint:"Resolve blockers and recheck. Do not apply a manual patch or force cleanup." };
+}

@@ -448,6 +448,60 @@ export async function testReleaseFlows({ test, createMcpClient, mockEnv, git, in
     } finally { await client.close(); }
   });
 
+  await test("Discard grants expire on ignored-file drift and cannot be replayed", async () => {
+    const { cwd, start, store, dataDir } = await fixture("discard-proof");
+    const { grantDiscard, discardIdentity } = await import("./discard-approval.mjs");
+    const client = await start();
+    try {
+      const result = await client.callTool("subagent_delegate",{...targeted,cwd,prompt:"[CHECK-RED]"});
+      const jobId = result.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+      const writer = store.getJob(jobId);
+      const drop = () => client.callTool("subagent_worktree_cleanup",{jobId,force:true});
+      const dir = path.join(writer.worktreePath,"private");
+      fs.mkdirSync(dir);
+      fs.writeFileSync(path.join(dir,"temp"),"old");
+      grantDiscard(dataDir, await discardIdentity(writer));
+      fs.writeFileSync(path.join(dir,"temp"),"new");
+      assert.match((await drop()).content[0].text,/approval required/);
+      fs.writeFileSync(path.join(dir,"temp"),"old");
+      assert.match((await drop()).content[0].text,/approval required/);
+      grantDiscard(dataDir, await discardIdentity(writer));
+      assert.equal(JSON.parse((await drop()).content[0].text).removed,true);
+    } finally { await client.close(); }
+  });
+
+  await test("Controller takeover binds objection, full delivery, candidate and target without rewriting failure", async () => {
+    for (const variant of ["GOOD","RED","MISSING","STRICT"]) {
+      const { cwd, start, store } = await fixture("takeover-" + variant);
+      const project = { cwd, candidateVerification:{tests:["critical.test.cjs"],smoke:["smoke.test.cjs"]} };
+      const client = await start({SUBAGENT_POLICY_JSON:JSON.stringify({projects:[project]})});
+      try {
+        const result = await client.callTool("subagent_delegate",{...targeted,cwd,
+          strictVerification:variant==="STRICT",
+          deliverables:[{path:"app.txt",added:variant==="MISSING"?"missing":"v2"}],
+          prompt:"[MOCK_OBJECTION] [CHECK-" + (variant==="RED"?"RED":"GOOD") + "]"});
+        const jobId = result.content[0].text.match(/Job: ([\da-f-]+)/)[1];
+        const integrate = (mode,extra) => client.callTool("subagent_worktree_integrate",{jobId,mode,...extra});
+        const check = (await integrate("check")).structuredContent;
+        assert.equal(check.canApply,false);
+        assert.equal((await integrate("apply")).isError,true);
+        const verify = snapshot => integrate("verify",{controllerDecision:{snapshot,reason:"Checked the input mismatch against the current target"},waitMs:30000});
+        assert.equal((await verify("0".repeat(64))).isError,true);
+        const verified = await verify(check.snapshot);
+        assert.equal(!verified.isError,variant==="GOOD",variant+" "+verified.content[0].text);
+        assert.equal((await integrate("check")).structuredContent.canApply,variant==="GOOD");
+        assert.equal(store.getJob(jobId).status,"failed");
+        if (variant==="GOOD") {
+          assert.equal(check.recovery.action,"review_objection");
+          const applied = (await integrate("apply")).structuredContent;
+          assert.ok(applied.targetVerified && applied.receiptSaved);
+          assert.equal(applied.candidate.controllerDecision.snapshot,check.snapshot);
+        } else assert.equal((await integrate("apply")).isError,true);
+        assert.equal(fs.readFileSync(path.join(cwd,"app.txt"),"utf8").trim(),variant==="GOOD"?"v2":"v1");
+      } finally { await client.close(); }
+    }
+  });
+
   await test("Candidate matrix applies only GOOD and BENIGN and detects target DRIFT using real Node tests", async () => {
     for (const variant of ["GOOD", "RED", "MIXED", "MISSING", "LATE", "DRIFT", "CONFLICT", "BENIGN"]) {
       const { cwd, run, start, store } = await fixture("candidate-" + variant);

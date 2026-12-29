@@ -55,6 +55,7 @@ import {
   isAuditTask,
   resolveRoutingConfig,
 } from "./routing-policy.mjs";
+import { grantDiscard, discardIdentity } from "./discard-approval.mjs";
 import { createStateStore } from "./state-store.mjs";
 import {
   cleanDiagnosticText,
@@ -2226,6 +2227,11 @@ ${cargo}"`;
   const integrationRoot = fs.mkdtempSync(path.join(os.tmpdir(), "subagent-hub-integration-"));
   const tmpImgDir = path.join(integrationRoot, "images");
   const tmpDataDir = path.join(integrationRoot, "data");
+  async function discardFixture(jobId) {
+    const writer = createStateStore({ dataDir: tmpDataDir }).getJob(jobId);
+    grantDiscard(tmpDataDir, await discardIdentity(writer));
+    return client.callTool("subagent_worktree_cleanup", { jobId, force: true });
+  }
   const tmpGitDir = path.join(integrationRoot, "git");
   const offlineServer = http.createServer((_req, res) => res.writeHead(503).end());
   let client;
@@ -3110,8 +3116,11 @@ ${cargo}"`;
       assert.equal(dirtyCleanup.isError, true);
       assert.equal(fs.existsSync(wtPath), true);
 
-      // 5. subagent_worktree_cleanup with force=true removes dirty worktree cleanly
-      const forcedCleanup = await client.callTool("subagent_worktree_cleanup", { jobId: wtJobId, force: true });
+      // 5. Force alone cannot discard an unaccepted snapshot.
+      const rejected = await client.callTool("subagent_worktree_cleanup", {jobId:wtJobId,force:true});
+      assert.match(rejected.content[0].text,/Discard approval required/);
+      assert.ok(fs.existsSync(wtPath));
+      const forcedCleanup = await discardFixture(wtJobId);
       assert.equal(forcedCleanup.isError ?? false, false, forcedCleanup.content[0].text);
       assert.equal(JSON.parse(forcedCleanup.content[0].text).removed, true);
       assert.equal(fs.existsSync(wtPath), false);
@@ -3612,7 +3621,7 @@ ${cargo}"`;
       assert.match(diagnosticTrace.content[0].text, /\[recovered\] error: render assertion failed/);
       assert.doesNotMatch(diagnosticTrace.content[0].text, /should-never-persist/);
       if (process.platform === "win32") assert.match(wtPayload.echo, /optional rg lookups/);
-      const wtClean = await client.callTool("subagent_worktree_cleanup", { jobId: wtJobId, force: true });
+      const wtClean = await discardFixture(wtJobId);
       assert.equal(wtClean.isError ?? false, false);
 
       // 3. tdd-hardening without test commands emits VerificationWarning
@@ -3700,7 +3709,7 @@ ${cargo}"`;
       assert.equal(fs.existsSync(path.join(detachedCwd, "src", "server", "api.js")), true);
       const detachedJobId = /Job: ([0-9a-f-]+)/.exec(detachedText)?.[1];
       assert.ok(detachedJobId);
-      const detachedCleanup = await client.callTool("subagent_worktree_cleanup", { jobId: detachedJobId, force: true });
+      const detachedCleanup = await discardFixture(detachedJobId);
       assert.equal(detachedCleanup.isError ?? false, false, detachedCleanup.content[0].text);
 
       // 6. subagent_sessions exposes preset, estimatedCostUsd, and scopeViolationsCount in recentJobs
@@ -4243,7 +4252,7 @@ ${cargo}"`;
       assert.equal(fs.existsSync(path.join(tmpGitDir, "derived.txt")), false);
       assert.equal(fs.existsSync(path.join(tasks[0].worktreePath, "derived.txt")), false);
       for (const task of tasks.slice(0, 3)) {
-        const cleaned = await client.callTool("subagent_worktree_cleanup", { jobId: task.jobId, force: true });
+        const cleaned = await discardFixture(task.jobId);
         assert.equal(cleaned.isError ?? false, false, cleaned.content[0].text);
         assert.equal(JSON.parse(cleaned.content[0].text).removed, true);
       }
@@ -4295,7 +4304,7 @@ ${cargo}"`;
       const joinedPayload = JSON.parse(dTasks[3].output.split("\n").at(-1));
       assert.equal(joinedPayload.reviewedFile, "A|A-B|A-C");
       for (const task of dTasks) {
-        const cleaned = await client.callTool("subagent_worktree_cleanup", { jobId: task.jobId, force: true });
+        const cleaned = await discardFixture(task.jobId);
         assert.equal(cleaned.isError ?? false, false, cleaned.content[0].text);
         assert.equal(JSON.parse(cleaned.content[0].text).removed, true);
       }

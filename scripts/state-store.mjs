@@ -258,6 +258,7 @@ function sanitizePersistedJob(raw) {
     continuationScope: raw.continuationScope ?? null,
     executionContract: raw.executionContract ?? null,
     highRisk: raw.highRisk === true,
+    controllerReviewable: raw.controllerReviewable === true,
     candidate: raw.candidate ?? null,
     targetCheck: raw.targetCheck ?? null,
     scopeRecovery: raw.scopeRecovery ?? null,
