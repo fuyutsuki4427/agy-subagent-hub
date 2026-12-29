@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.17.0)
+# AGY Subagent Hub (`subagent-hub` v4.17.1)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,10 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.17.1 调度台诊断与恢复建议
+
+任务时间线按任务、类型、命令和诊断内容合并重复记录，分别展示命令失败、重跑成功、网络事件和告警。可选查询未命中沿用独立统计。旧版空错误仅作提示，原始轨迹仍可查看。摘要最多展示八组，优先显示错误。任务结论保留原始状态，组合验证、补丁应用与目标复核分别显示。
 
 ## 4.17.0 主控接管与清理保护
 

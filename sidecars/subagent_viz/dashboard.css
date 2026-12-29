@@ -118,3 +118,7 @@
   .task-detail .meta-grid { grid-template-columns: minmax(0, 1fr); }
   .luna-panel { padding: 9px; }
 }
+
+.diagnostics { margin: 0 0 14px 20px; font-size: 13px; line-height: 1.65; overflow-wrap: anywhere; }
+.diagnostics summary { cursor: pointer; color: var(--text-dim); }
+.diagnostics details div { padding: 5px 0; }

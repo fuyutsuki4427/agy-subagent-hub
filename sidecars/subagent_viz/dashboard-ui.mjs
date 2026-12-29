@@ -147,13 +147,22 @@ export function createDashboard({
       line += step(task.processSteps.at(-1)?.ts, activity || '执行过程',
         ai?.summary ? 'Luna · ' + ai.summary : brief.lastAction, running ? 'working' : '');
     }
+    const diag = brief.diagnostics;
     const outcomeText = issue ? brief.issue || shortReply : shortReply;
-    line += step(task.finishedAt, end, ai?.issue || running ? '' : outcomeText,
+    line += step(task.finishedAt, diag?.label || end, ai?.issue || running ? '' : outcomeText,
       issue ? 'attention' : running ? 'working' : 'done');
-    if (issue || task.scopeViolationsCount) {
+    if ((issue && (ai?.issue || !diag?.advice)) || task.scopeViolationsCount) {
       const detail = task.scopeViolationsCount ? '写入范围提示 ' + task.scopeViolationsCount + ' 处。' : '';
       line += '<div class="incident">' + esc(detail + (ai?.issue ? 'Luna 解读 · ' + ai.issue :
         task.status === 'timed_out' ? '达到执行时限，请结合后续复核记录判断交付情况。' : '展开气泡对话查看原始返回。')) + '</div>';
+    }
+    if (diag?.advice || diag?.distinct) {
+      const rows = diag.groups.map(g => '<div><strong>' + esc(g.label) +
+        (g.count > 1 ? ' × ' + esc(g.count) : '') + '</strong>　' + esc(g.text) + '</div>').join('');
+      const more = diag.distinct > diag.groups.length ? '<div>其余记录请查看原始轨迹。</div>' : '';
+      line += '<div class="diagnostics">' + esc(diag.advice) + (rows ?
+        '<details data-fold="diagnostics"><summary>过程记录 ' + esc(diag.events) + ' 条 · 去重后 ' +
+        esc(diag.distinct) + ' 组</summary>' + rows + more + '</details>' : '') + '</div>';
     }
     for (const item of items.filter(item => ['parent_ack', 'parent_accept', 'steer', 'cancel'].includes(item.action))) {
       const label = item.action === 'parent_ack' ? 'Gemini 跟进' : item.action === 'parent_accept' ? 'Gemini 结论' : item.label;

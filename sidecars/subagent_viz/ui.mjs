@@ -2414,9 +2414,9 @@ export function buildUiHtml() {
         const preview = rawText.slice(0, 42);
         return '<details class="think-step-action"><summary>✎ 编辑了文件' + (preview ? (' · ' + esc(preview) + (rawText.length > 42 ? '…' : '')) : '') + '</summary><div class="think-step-code">' + esc(rawText) + '</div></details>';
       }
-      if (step.kind === 'steer' || step.kind === 'error' || step.kind === 'scope_violation') {
+      if (['steer', 'network', 'warning', 'error'].includes(step.kind) || step.kind === 'scope_violation') {
         const icon = step.kind === 'steer' ? '🧭' : '⚠';
-        return '<div class="think-step-action" style="color:' + (step.kind === 'error' ? 'var(--err)' : 'var(--warn)') + '">' + icon + ' ' + esc(rawText) + '</div>';
+        return '<div class="think-step-action" style="color:' + (step.kind === 'error' && rawText !== 'error:completed' ? 'var(--err)' : 'var(--warn)') + '">' + icon + ' ' + esc(rawText) + '</div>';
       }
       return '';
     }
@@ -2698,7 +2698,7 @@ export function buildUiHtml() {
           if (t.type === 'cmd') tagCls = badge.cls;
           else if (t.type === 'think') tagCls = 'b-purple';
           else if (t.type === 'patch' || t.type === 'diff') tagCls = 'b-ok';
-          else if (t.type === 'steer' || t.type === 'network') tagCls = 'b-warn';
+          else if (['steer', 'network', 'warning'].includes(t.type) || (t.type === 'error' && t.text === 'error:completed')) tagCls = 'b-warn';
           else if (t.type === 'error') tagCls = 'b-err';
 
           return \`
@@ -2718,6 +2718,7 @@ export function buildUiHtml() {
           ['patch', '修改'],
           ['steer', '纠偏'],
           ['error', '错误'],
+          ['warning', '告警'],
         ].map(([k, lbl]) =>
           '<button type="button" class="chip' + (state.traceFilter === k ? ' active' : '') + '" data-trace-filter="' + k + '">' + lbl + '</button>'
         ).join('');
@@ -3064,7 +3065,7 @@ export function buildUiHtml() {
             <div class="meta-item"><span class="meta-k">命令执行</span><span class="meta-v">\${t.cmdTotal || 0} 次 · \${t.cmdNoMatch || 0} 未匹配 · \${t.cmdRecovered || 0} 重跑成功 · \${t.cmdFailed || 0} 其他非零退出</span></div>
             <div class="meta-item"><span class="meta-k">思考推理块</span><span class="meta-v">\${t.think || 0} 段</span></div>
             <div class="meta-item"><span class="meta-k">文件改动 / Diff</span><span class="meta-v">\${t.patch || 0} 次</span></div>
-            <div class="meta-item"><span class="meta-k">中途纠偏 / 错误</span><span class="meta-v">steer \${t.steer || 0} · err \${t.error || 0}</span></div>
+            <div class="meta-item"><span class="meta-k">中途纠偏 / 诊断去重</span><span class="meta-v">纠偏 \${t.steer || 0} · 异常 \${t.error || 0} · 告警 \${t.warning || 0}</span></div>
           </div>
         </div>
 

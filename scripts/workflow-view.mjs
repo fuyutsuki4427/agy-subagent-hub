@@ -5,10 +5,11 @@ function stepView(job, op, step) {
   const candidate = job?.candidate;
   const applied = !!op?.after;
   let next;
-  if (job?.failureKind === "decision_required") next = "主控裁决方案异议";
-  else if (state === "reconcile" || op?.phase === "prepared" || op?.phase === "applied") next = "核对副作用";
+  if (state === "reconcile" || op?.phase === "prepared" || op?.phase === "applied") next = "核对副作用";
   else if (applied && target && !target.ok) next = target.pending ? "目标待复核" : "目标复核失败";
   else if (applied) next = target?.ok ? "目标测试通过，待验收" : "目标待验收";
+  else if (candidate?.controllerDecision) next = candidate.ok ? "组合验证通过，重新检查合入" : "修复组合验证";
+  else if (job?.failureKind === "decision_required") next = "主控裁决方案异议";
   else if (state === "waiting_dependencies") next = "等待前置任务";
   else if (state === "queued" || state === "leased") next = "等待执行";
   else if (state === "running") next = "执行中";
@@ -27,7 +28,7 @@ function timing(job, op) {
   const queue = Date.parse(job.queuedAt);
   const first = job.attempts?.[0];
   const measured = job.attempts?.filter(a => a.end != null && a.start != null);
-  const fail = job.trace?.find(e => e.type === "failure" || e.type === "error");
+  const fail = job.trace?.find(e => e.type === "failure" || (e.type === "error" && e.text !== "error:completed"));
   return {
     queueMs: Number.isFinite(queue) ? Math.max(0, start - queue) : null,
     preparationMs: first ? Math.max(0, first.start - start) : null,

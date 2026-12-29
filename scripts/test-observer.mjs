@@ -8,7 +8,9 @@ import { createStateStore } from './state-store.mjs';
 import { createCodexVizCollector } from '../sidecars/subagent_viz/data-collector.mjs';
 import { createObserver } from '../sidecars/subagent_viz/observer.mjs';
 import { createLunaClient } from '../sidecars/subagent_viz/translator.mjs';
-import { observationKey } from '../sidecars/subagent_viz/task-view.mjs';
+import { createDashboard } from '../sidecars/subagent_viz/dashboard-ui.mjs';
+import { buildWorkflowView } from './workflow-view.mjs';
+import { observationKey, summarizeDiagnostics } from '../sidecars/subagent_viz/task-view.mjs';
 
 function workspace(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hub-observer-'));
@@ -212,4 +214,59 @@ test('Translations and observer requests share one relay slot and skip cancelled
   assert.equal(peak, 1);
   assert.equal(results[1].status, 'rejected');
   assert.deepEqual(received, ['translation', 'question']);
+});
+
+test('Dashboard groups legacy placeholders and config warnings without changing review status or raw records', t => {
+  const { dir, store, env } = workspace(t);
+  const trace = ['error:completed', 'error:completed', 'unrecognized configuration setting <img>', 'unrecognized configuration setting <img>']
+    .map((text,i) => ({ text, type: i < 2 ? 'error' : 'warning', ts: at(i+1) }));
+  store.upsertJob({ jobId: 'review', cwd: dir, model: 'astra', status: 'completed', ok: true,
+    startedAt: at(1), finishedAt: at(6), trace });
+  const collector = createCodexVizCollector(env);
+  const snapshot = collector.collect();
+  const flow = snapshot.threads[0];
+  const turn = flow.turns[0];
+  assert.equal(snapshot.traceStats.rawErrors, 2);
+  assert.equal(snapshot.traceStats.error, 0);
+  assert.equal(snapshot.traceStats.warning, 2);
+  assert.equal(flow.trace.length, 4);
+  assert.equal(turn.brief.issue, '');
+  assert.equal(turn.ok, true);
+  const dashboard = createDashboard({ fmtTime: () => '', esc: x => String(x).replaceAll('<','&lt;') });
+  const html = dashboard.summary(flow,turn);
+  assert.match(html, /旧版空记录 × 2/);
+  assert.match(html, /配置告警 × 2/);
+  assert.doesNotMatch(html, /<img>/);
+  collector.saveSettings({ metadataOnly: true });
+  const privateTurn = collector.collect().threads[0].turns[0];
+  assert.equal(privateTurn.brief.diagnostics.events,0);
+  assert.doesNotMatch(JSON.stringify(privateTurn.brief), /unrecognized/);
+});
+
+test('Diagnostics keep distinct commands, failures and reruns separate and bound the display', () => {
+  const cmd = (text, state) => ({ kind:'cmd', text, diagnostic:{state, summary:'same'}, exitCode:1 });
+  const job = { status:'failed', failureKind:'environment', canContinue:true, processSteps:[
+    cmd('lookup','no_match'), cmd('a','recovered'), cmd('a','failed'), cmd('b','failed'), cmd('a','failed'),
+    {kind:'network',text:'reconnecting'},
+  ] };
+  const d = summarizeDiagnostics(job);
+  assert.deepEqual([d.events,d.distinct,d.errors,d.groups[0].count],[5,4,2,2]);
+  assert.match(d.advice,/preflightOnly.*续接/);
+  assert.equal(d.groups.filter(g => g.kind === 'recovered').length,1);
+  job.processSteps.push(...Array.from({length:20},(_,i)=>cmd('x'+i,'failed')));
+  assert.equal(summarizeDiagnostics(job).groups.length,8);
+});
+
+test('Objection keeps the failed writer status and advances guidance only with verification evidence', () => {
+  const job = { jobId:'writer', status:'failed', failureKind:'decision_required', candidate:{controllerDecision:{},ok:true} };
+  const operations = [];
+  const get = () => buildWorkflowView({recentOperations:()=>operations},[job],{runs:[]}).display.get(job.jobId);
+  assert.match(get().next,/组合验证通过/);
+  operations.push({writer:job.jobId, after:{}, phase:'complete', targetCheck:{ok:false}});
+  assert.equal(get().next,'目标复核失败');
+  operations[0].targetCheck.ok = true;
+  const d = summarizeDiagnostics({...job,workflow:get()});
+  assert.equal(d.label,'方案异议');
+  assert.match(d.advice,/目标测试通过/);
+  assert.equal(get().state,'failed');
 });

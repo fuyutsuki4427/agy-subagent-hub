@@ -86,8 +86,65 @@ function taskTitle(job) {
   return job.stepId || text;
 }
 
+const guidance = new Map([
+  ['environment', ['环境或输入缺失', '用 preflightOnly 检查依赖和文件授权，补齐后重新预检。']],
+  ['decision_required', ['方案异议', '核对反例和交付清单，按合入检查的恢复建议处理，禁止手工套用补丁。']],
+  ['scope', ['超出写入范围', '核查越界文件和回滚记录，确认允许修改的范围。']],
+  ['snapshot_changed', ['工作树已变化', '重新检查差异并验证最新快照。']],
+  ['input_integrity', ['输入完整性异常', '保留现场，核对输入和主仓版本后重新预检。']],
+  ['delivery', ['交付不完整', '对照交付清单补齐缺项，再执行验证。']],
+  ['test_failed', ['测试失败', '查看失败的测试输出，修复后重跑同一条测试。']],
+  ['verification', ['验证证据不足', '核对验证命令与最后一次编辑时间，单独重跑要求的测试。']],
+  ['timed_out', ['执行超时', '检查最后进度和网络重试，先核对已写入的改动。']],
+  ['interrupted', ['执行中断', '核对进程和工作树状态，避免重复派单。']],
+  ['cancelled', ['已取消', '核对已产生的修改。']],
+]);
+
+// Deduplicate only within one worker. Never infer acceptance from a successful retry.
+export function summarizeDiagnostics(job) {
+  const grouped = new Map();
+  let events = 0;
+  function record(kind, label, text, identity = text) {
+    events++;
+    const key = JSON.stringify([kind, identity]);
+    const existing = grouped.get(key);
+    if (existing) existing.count++;
+    else grouped.set(key, { kind, label, text: compact(text, 240), count: 1 });
+  }
+  for (const step of job.processSteps || []) {
+    const text = String(step.text || '').trim();
+    if (step.kind === 'cmd' && Number.isInteger(step.exitCode) && step.exitCode !== 0) {
+      const d = step.diagnostic;
+      if (d?.state === 'no_match') continue;
+      const recovered = d?.state === 'recovered';
+      const cmd = d?.command || text;
+      record(recovered ? 'recovered' : 'error', recovered ? '重跑成功' : '命令失败',
+        [d?.summary, cmd].filter(Boolean).join(' · '), [cmd, step.exitCode, d?.summary]);
+    } else if (step.kind === 'error' && text === 'error:completed') {
+      record('warning', '旧版空记录', '未记录错误详情，请核对最终状态。');
+    } else if (step.kind === 'warning') {
+      record('warning', /unrecognized configuration setting/i.test(text) ? '配置告警' : '告警', text);
+    } else if (step.kind === 'error') record('error', '执行错误', text);
+    else if (step.kind === 'network') record('network', '网络事件', text);
+    else if (step.kind === 'scope_violation') record('error', '范围检查', text);
+  }
+  const all = [...grouped.values()];
+  const errors = all.filter(g => g.kind === 'error');
+  const warnings = all.filter(g => g.kind === 'warning').length;
+  const groups = errors.concat(all.filter(g => g.kind !== 'error')).slice(0, 8);
+  const failed = !job.ok && job.status !== 'running';
+  let [label, advice] = failed ? guidance.get(job.status) || guidance.get(job.failureKind) ||
+    ['执行异常', '核对原始返回和最后一条失败记录。'] : ['', ''];
+  if (failed && (job.workflow?.applied || job.workflow?.operationId || job.reviewedCandidate)) {
+    advice = job.workflow?.next || '复核组合验证和目标状态。';
+  } else if (failed && job.canContinue) advice += ' 已保留工作树，可检查后续接。';
+  if (!failed && warnings && all.some(g => g.label === '配置告警')) advice = '检查宿主提示的未识别配置项。';
+  return { label, advice, events, distinct: all.length, errors: errors.length, warnings, groups };
+}
+
 export function summarizeTask(job) {
-  const actions = job.processSteps.filter(step => step.kind !== 'think');
+  const actions = job.processSteps.filter(step => step.kind !== 'think' && !(step.kind === 'error' && step.text === 'error:completed'));
+  const diagnostics = job.diagnostics || summarizeDiagnostics(job);
   const replies = job.interactions.filter(item => item.action === 'parent_accept' || item.action === 'parent_ack');
   return {
     title: taskTitle(job) || '任务 ' + job.jobId.slice(0, 8),
@@ -97,7 +154,8 @@ export function summarizeTask(job) {
     edits: actions.filter(step => step.kind === 'patch').length,
     lastAction: compact(actions.at(-1)?.textZh || actions.at(-1)?.text, 144),
     subject: compact(job.promptZh || job.prompt, 160),
-    issue: compact(job.error || actions.findLast(step => step.kind === 'error')?.text, 250),
+    diagnostics,
+    issue: compact(job.error || actions.findLast(step => step.kind === 'error' && step.text !== 'error:completed')?.text || diagnostics.label, 250),
     followup: compact(replies.at(-1)?.text, 200),
     fileCount: job.changedFiles?.length ?? 0,
   };
@@ -121,7 +179,7 @@ export function observationKey(flow) {
   const parts = flow.turns.map(t => {
     const { commands, edits, issue, followup, fileCount, handoff } = t.brief;
     return [t.jobId, t.status, t.phase, commands, edits, issue, followup, fileCount, handoff,
-      t.scopeViolationsCount, t.processSteps.findLast(step => step.kind !== 'think')?.ts];
+      t.brief.diagnostics, t.scopeViolationsCount, t.processSteps.findLast(step => step.kind !== 'think')?.ts];
   });
   return createHash('sha256').update(JSON.stringify([flow.id, flow.projectKey, flow.style, flow.request, parts])).digest('hex');
 }

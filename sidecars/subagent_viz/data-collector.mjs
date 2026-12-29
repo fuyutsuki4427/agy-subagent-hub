@@ -21,7 +21,7 @@ import { createStateStore, isOwnerAlive, writeJsonAtomic } from '../../scripts/s
 import { resolvePriceMultiplier } from '../../scripts/workflow-guards.mjs';
 import { createTranslator, createLunaClient, TRANSLATION_MODEL } from './translator.mjs';
 import { createObserver, styles } from './observer.mjs';
-import { requestTimeline, summarizeRequest, summarizeTask, observationKey, linkRecovery } from './task-view.mjs';
+import { requestTimeline, summarizeRequest, summarizeTask, summarizeDiagnostics, observationKey, linkRecovery } from './task-view.mjs';
 import { HUB_VERSION } from '../../scripts/version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -451,6 +451,8 @@ function extractProcessSteps(trace = []) {
       }
       case 'steer':
       case 'error':
+      case 'warning':
+      case 'network':
       case 'scope_violation':
         steps.push({ kind: type, text: raw, ts });
         break;
@@ -1749,6 +1751,7 @@ export function createCodexVizCollector(env = process.env) {
               : existing?.changedFiles || [],
           error: settings.metadataOnly ? null : resolvedError,
           failureKind: pJob.failureKind,
+          reviewedCandidate: !!pJob.candidate?.controllerDecision,
           unreadChars: pJob.unread?.remainingChars || 0,
           scopeViolationsCount: Number(pJob.scopeViolationsTotal ?? pJob.scopeViolationsCount ?? 0),
           prompt: settings.metadataOnly ? null : existing?.prompt || (pJob.prompt ? boundInteractionText(pJob.prompt) : null),
@@ -1918,7 +1921,7 @@ export function createCodexVizCollector(env = process.env) {
       patch: 0,
       search: 0,
       steer: 0,
-      error: 0,
+      error: 0, warning: 0, rawErrors: 0,
     };
 
     function addUsage(sample) {
@@ -1997,7 +2000,7 @@ export function createCodexVizCollector(env = process.env) {
         } else if (tr.type === 'steer') {
           traceStats.steer += 1;
         } else if (tr.type === 'error') {
-          traceStats.error += 1;
+          traceStats.rawErrors += 1;
         }
       }
     }
@@ -2014,6 +2017,9 @@ export function createCodexVizCollector(env = process.env) {
     translator.attachCachedTranslations(visibleJobs);
     for (const job of visibleJobs) {
       job.processSteps = extractProcessSteps(job.trace);
+      job.diagnostics = summarizeDiagnostics(job);
+      traceStats.error += job.diagnostics.errors;
+      traceStats.warning += job.diagnostics.warnings;
       for (const step of job.processSteps) {
         if (!isTranslatableProcessStep(step)) continue;
         const textZh = translator.getCached(step.text);
