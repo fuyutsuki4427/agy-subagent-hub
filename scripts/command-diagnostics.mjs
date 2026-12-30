@@ -2,9 +2,40 @@ import { createHash } from "node:crypto";
 import { cleanDiagnosticText } from "./subprocess-utils.mjs";
 
 export const WINDOWS_COMMAND_GUIDANCE = [
-  "On Windows PowerShell, run optional searches separately. For optional rg lookups only, exit 1 means no matches; preserve exit 2 and other errors.",
-  "Use Test-Path -LiteralPath for optional paths. Use explicit paths or rg -g filters instead of Bash brace expansion or wildcard file arguments. Inspect failures before retrying.",
+  "Use PowerShell (fastsh disabled). Report sandbox setup failures promptly.",
+  "Run optional rg lookups separately. Only for these, exit 1 means no matches. Preserve exit 2 and other errors.",
+  "Check optional paths with Test-Path -LiteralPath. Use paths or rg -g, avoid braces and wildcard arguments. Inspect failures before retrying.",
 ].join(" ");
+
+// A completed model turn can contain only failed process launches. Resource
+// enumeration is discovery, not proof that the agent read any files.
+export function createCommandHealth() {
+  let launchFailures = 0;
+  let executed = false;
+  return {
+    observe(item) {
+      if (item.type === "commandExecution" || item.type === "command_execution") {
+        const code = item.exitCode ?? item.exit_code;
+        if (code === -1) launchFailures++;
+        else if (Number.isInteger(code) || item.status === "completed") executed = true;
+        return;
+      }
+      if (item.status !== "completed" || item.success === false || item.error) return;
+      if (item.type === "fileChange" || item.type === "file_change") executed = true;
+      if (["mcpToolCall", "dynamicToolCall", "mcp_tool_call"].includes(item.type) &&
+          item.tool && !/list_mcp_resource/.test(item.tool) && !item.result?.isError) executed = true;
+    },
+    failure() {
+      if (!launchFailures || executed) return null;
+      return {
+        category: "access-policy",
+        sandboxFailure: true,
+        message: "All command attempts returned exit=-1 (" + launchFailures +
+          "). Check the sandbox setup helper and proxy/firewall settings before retrying.",
+      };
+    },
+  };
+}
 
 const MAX_COMMAND = 16_384;
 const MAX_SUMMARY = 640;

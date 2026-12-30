@@ -1,5 +1,5 @@
 import { reportedTestCount } from "./verification-report.mjs";
-import { displayCommand, failureDiagnostic } from "./command-diagnostics.mjs";
+import { createCommandHealth, displayCommand, failureDiagnostic } from "./command-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { StringDecoder } from "node:string_decoder";
@@ -340,6 +340,7 @@ export function createCodexWire({
   let lastPartialAnswer;
   let lastUnphasedAnswer;
   let actionCount = 0;
+  let commandHealth = createCommandHealth();
   let turnErrors = [];
   let latestTokenUsage; // { total, last, modelContextWindow }
   let baselineTotalTokens; // snapshot of total breakdown at start of current turn (for warm-pool turn deltas)
@@ -828,7 +829,10 @@ export function createCodexWire({
       const kind = extractActivityKind(item);
       touchTurnActivity(kind ?? "activity");
       if (kind !== null && typeof item.id === "string" && item.id.length > 0) {
-        if (isCountedActionKind(kind)) actionCount += 1;
+        if (isCountedActionKind(kind)) {
+          actionCount += 1;
+          commandHealth.observe(item);
+        }
         let detail = formatActivityDetail(item, "completed");
         if (item.type === "reasoning") {
           detail ||= reasoningSummaryBuffers.get(item.id)?.trim().slice(0, 1_200);
@@ -1124,6 +1128,7 @@ export function createCodexWire({
     lastPartialAnswer = undefined;
     lastUnphasedAnswer = undefined;
     actionCount = 0;
+    commandHealth = createCommandHealth();
     turnErrors = [];
     diagnostic = undefined;
     observationOrder = 0;
@@ -1389,10 +1394,13 @@ export function createCodexWire({
         };
       }
 
+      const blocked = commandHealth.failure();
+      if (blocked) turnErrors.push(blocked.message);
       return {
         turnId: activeTurnId,
-        status,
-        stopReason: "completed",
+        status: blocked ? "failed" : status,
+        stopReason: blocked ? "failed" : "completed",
+        ...(blocked ? { failure: blocked } : {}),
         finalMessage,
         actionCount,
         usage,

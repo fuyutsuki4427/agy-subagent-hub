@@ -3594,7 +3594,9 @@ function createServer() {
           }
         }
 
-        if (/^\[PLAN_OBJECTION\]/.test(res.finalMessage?.trimStart() ?? "")) {
+        if (res.failure?.sandboxFailure) {
+          job.failureKind = "sandbox";
+        } else if (/^\[PLAN_OBJECTION\]/.test(res.finalMessage?.trimStart() ?? "")) {
           job.controllerReviewable = res.ok === true && createdFreshWorktree && !persist &&
             !job.strictVerification && !job.snapshotSources?.length && effectiveScopePolicy.active &&
             effectiveScopePolicy.onViolation === "fail" && !!args.allowedPaths?.length && !!args.deliverables?.length;

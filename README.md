@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.17.2)
+# AGY Subagent Hub (`subagent-hub` v4.17.3)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,12 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.17.3 Windows 沙箱启动与任务状态
+
+Windows 宿主缺少 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY 时，Hub 会核对当前用户启用的系统代理和 Codex 沙箱登记的端口。仅当系统代理为单一的 `127.0.0.1:端口` 且与登记的唯一端口相同时，才为本次 Codex 命令环境补充 HTTP_PROXY。显式设置任一代理变量（包括空值）即可跳过自动补充。
+
+如果整轮命令都返回 `exit=-1` 且没有成功的文件变更或其他有效工具执行，Hub 将任务标记为失败。仅列出 MCP 资源或模板无法证明读到了文件。遇到 `[Failure: sandbox]` 时，先检查 Codex 沙箱日志中的初始化错误和代理端口，再重试任务。
 
 ## 4.17.2 子代理轮次结束后的压缩
 

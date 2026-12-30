@@ -25,7 +25,9 @@ import {
   ALLOWED_REASONING_EFFORTS,
   normalizeModel,
   normalizeReasoningEffort,
+  parseJsonlEvents,
   planReview,
+  sandboxProxyOverride,
 } from "./codex-runner.mjs";
 import {
   captureGitSnapshot,
@@ -532,13 +534,20 @@ if (process.argv.includes("--mock-app-server")) {
             },
           });
         }
+        if (textInput.includes("[SANDBOX_BLOCKED]")) {
+          send({ jsonrpc: "2.0", method: "item/completed", params: {
+            threadId: params.threadId, turnId,
+            item: { id: "resources", type: "mcpToolCall", tool: "list_mcp_resources", status: "completed" },
+          }});
+        }
         send({
           jsonrpc: "2.0",
           method: "item/completed",
           params: {
             threadId: params.threadId,
             turnId,
-            item: { id: "cmd_1", type: "commandExecution", command: "rg foo", exitCode: 0, status: "completed" },
+            item: { id: "cmd_1", type: "commandExecution", command: "rg foo",
+              exitCode: textInput.includes("[SANDBOX_BLOCKED]") ? -1 : 0, status: "completed" },
           },
         });
         send({
@@ -2340,6 +2349,34 @@ ${cargo}"`;
         assert.equal((await host.callTool("subagent_wait", { jobId }, { conversation_id: conv })).isError, true);
         assert.equal((await host.callTool("subagent_wait", { jobId })).isError, false);
       } finally { await host.close(); }
+    });
+
+    await test("Windows shell proxy requires matching active loopback settings and no inherited override", () => {
+      const settings = "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:8192\r\n";
+      assert.equal(sandboxProxyOverride({}, [8192], settings), 'shell_environment_policy.set.HTTP_PROXY="http://127.0.0.1:8192"');
+      for (const ports of [[], [8193], [8192, 8193], null])
+        assert.equal(sandboxProxyOverride({}, ports, settings), undefined);
+      for (const env of [{ https_proxy: "" }, { ALL_PROXY: "custom" }, { Http_Proxy: "custom" }])
+        assert.equal(sandboxProxyOverride(env, [8192], settings), undefined);
+      for (const value of ["localhost:8192", "remote:8192", "127.0.0.1:8192;other"])
+        assert.equal(sandboxProxyOverride({}, [8192], settings.replace("127.0.0.1:8192", value)), undefined);
+      assert.equal(sandboxProxyOverride({}, [8192], settings.replace("0x1", "0x0")), undefined);
+    });
+
+    await test("CLI detects failed launches while preserving recovered commands and ordinary nonzero exits", () => {
+      const events = (...codes) => parseJsonlEvents(codes.map(exit_code =>
+        JSON.stringify({ type: "item.completed", item: { type: "command_execution", exit_code } })).join("\n"));
+      assert.equal(events(-1, -1).failure.sandboxFailure, true);
+      for (const result of [events(), events(1), events(-1, 0), events(0, -1)]) assert.equal(result.failure, undefined);
+    });
+
+    await test("Scout fails when all launches fail despite resource discovery and a final answer", async () => {
+      const result = await client.callTool("subagent_delegate", {
+        cwd: tmpGitDir, prompt: "[SANDBOX_BLOCKED] trace app.txt", preset: "scout", waitMs: 20000,
+      });
+      assert.equal(result.isError, true, result.content[0].text);
+      assert.match(result.content[0].text, /All command attempts returned exit=-1/);
+      assert.match(result.content[0].text, /\[Failure: sandbox\]/);
     });
 
     await test("Async writers yield to independent work, then allow blocking collection", async () => {

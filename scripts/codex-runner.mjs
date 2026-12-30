@@ -1,4 +1,5 @@
 import { auditInstructions, validateAuditRequest } from "./audit-policy.mjs";
+import { createCommandHealth } from "./command-diagnostics.mjs";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -181,6 +182,38 @@ const DISABLED_FEATURES = [
 
 const DEFAULT_WINDOWS_SANDBOX_CLI_DIRS = [];
 
+// The offline sandbox compares shell proxy ports with its provisioned firewall
+// rules. A GUI parent may omit the proxy variables inherited by Codex Desktop.
+function hasProxyOverride(env) {
+  return Object.keys(env).some(key => /^(?:http|https|all)_proxy$/i.test(key));
+}
+
+export function sandboxProxyOverride(env, ports, settings) {
+  if (hasProxyOverride(env)) return;
+  if (!Array.isArray(ports) || ports.length !== 1) return;
+  if (!/^\s*ProxyEnable\s+REG_DWORD\s+0x1\s*$/im.test(settings)) return;
+  const match = /^\s*ProxyServer\s+REG_SZ\s+127\.0\.0\.1:(\d{1,5})\s*$/im.exec(settings);
+  const port = Number(match?.[1]);
+  if (port !== ports[0] || port < 1 || port > 65535) return;
+  return 'shell_environment_policy.set.HTTP_PROXY="http://127.0.0.1:' + port + '"';
+}
+
+function windowsSandboxProxy() {
+  if (process.platform !== "win32" || hasProxyOverride(process.env)) return;
+  const home = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
+  try {
+    const marker = JSON.parse(fs.readFileSync(path.join(home, ".sandbox", "setup_marker.json"), "utf8"));
+    if (marker.proxy_ports?.length !== 1) return;
+    const settings = execFileSync(path.join(process.env.SystemRoot, "System32", "reg.exe"), [
+      "query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", "/f", "Proxy*", "/v",
+    ], { encoding: "utf8", windowsHide: true, timeout: 1000, stdio: ["ignore", "pipe", "ignore"] });
+    return sandboxProxyOverride(process.env, marker.proxy_ports, settings);
+  } catch {
+    // Older Codex builds and managed desktops may not expose either source.
+    return undefined;
+  }
+}
+
 /**
  * Resolve sandbox-readable CLI tool directories via `SUBAGENT_EXTRA_PATH` or `CODEX_EXTRA_PATH`
  * so Windows sandboxed subagents can run extra CLI binaries (e.g. `rg.exe`, `rtk.exe`, `python.exe`)
@@ -288,6 +321,8 @@ export function buildLaunchFlags(
     configOverrides.push(`model_reasoning_effort="${reasoningEffort}"`);
   }
   configOverrides.push("notify=[]");
+  const proxy = windowsSandboxProxy();
+  if (proxy) configOverrides.push(proxy);
   for (const name of mcpServerNames) {
     const tomlKey = /^[A-Za-z0-9_-]+$/.test(name) ? name : JSON.stringify(name);
     configOverrides.push(`mcp_servers.${tomlKey}.enabled=false`);
@@ -350,6 +385,7 @@ export function computeTelemetry(usage) {
  * @param {string} rawStdout
  */
 export function parseJsonlEvents(rawStdout) {
+  const health = createCommandHealth();
   const lines = rawStdout.split(/\r?\n/).filter((l) => l.trim().length > 0);
   let threadId = null;
   let usage = null;
@@ -391,6 +427,7 @@ export function parseJsonlEvents(rawStdout) {
       errors.push(evt.error.message);
     } else if (evt.type === "item.completed" && evt.item) {
       const item = evt.item;
+      health.observe(item);
       if (item.type === "agent_message" && item.text) {
         messages.push(item.text);
       } else if (item.type === "reasoning" && item.text) {
@@ -410,10 +447,12 @@ export function parseJsonlEvents(rawStdout) {
     }
   }
 
+  const failure = health.failure();
   return {
     threadId,
     turnCount,
     actionCount: actions.length,
+    ...(failure ? { failure } : {}),
     finalMessage: messages.at(-1) ?? "",
     allMessages: messages,
     reasoning,
@@ -646,6 +685,8 @@ async function spawnCodex(
     const outcome = await child.done;
     const code = outcome?.exitCode ?? (timedOut ? 124 : 1);
     const parsed = parseJsonlEvents(stdout);
+    const blocked = !timedOut && !aborted && code === 0 && parsed.failure;
+    if (blocked) parsed.errors.push(blocked.message);
     const durationMs = Date.now() - startedAt;
     const errors = timedOut
       ? [
@@ -657,10 +698,10 @@ async function spawnCodex(
         : parsed.errors;
 
     return {
-      ok: !timedOut && !aborted && code === 0,
+      ok: !timedOut && !aborted && code === 0 && !blocked,
       timedOut,
       aborted,
-      exitCode: timedOut ? 124 : code,
+      exitCode: timedOut ? 124 : blocked ? 1 : code,
       model: meta.model,
       reasoningEffort: meta.reasoningEffort,
       sandbox: meta.sandbox ?? "read-only",
