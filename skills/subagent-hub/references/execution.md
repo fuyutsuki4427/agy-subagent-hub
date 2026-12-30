@@ -1,4 +1,6 @@
-# Execution policy · 4.17.3
+# Execution policy · 4.17.4
+
+Strict targeted Node tests in the task cwd infer `node_modules` when package.json has non-optional dependencies or devDependencies. Preview with `preflightOnly:true`. Full copies require a project grant even in required mode. Explicit `node_modules/...` requiredInputs select a narrower plan. For retained environment failures, inspect the diff and pass the check result's `recovery.request` to `subagent_delegate` after repairing inputs.
 
 For a retained writer use continueJobId with inheritPolicy=true and a new instruction. Only verify unchanged, complete edits with strict targeted tests via verifyOnly=true. Repair missing host inputs first. Check contract changes and inspect scope or input-integrity failures before continuing. In worktreeInputMode=required declare exact requiredInputs covered by the project's grant.
 

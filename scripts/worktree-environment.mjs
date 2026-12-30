@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { runGitBuffer } from "./git-worktree.mjs";
+import { classifyTestCommand } from "./workflow-guards.mjs";
 
 const MAX_BYTES = 1024 ** 3;
 const MAX_ENTRIES = 60_000;
@@ -82,18 +83,53 @@ export function selectedInputs(grant, required = []) {
   return [...selected].filter(name => allowed.some(base => name === base || name.startsWith(base + "/")));
 }
 
+const nodeTestTools = new Set(["node", "npm", "pnpm", "yarn", "bun", "npx", "pnpx", "bunx",
+  "vitest", "jest", "mocha", "ava", "tap", "playwright", "cypress"]);
+
+// Infer inputs at preparation time so a retained job keeps its original execution contract.
+function verificationInputs(root, origin, required, { strictVerification, verificationCommands }) {
+  validateInputs(required);
+  if (!strictVerification || !Array.isArray(verificationCommands) ||
+      required.some(name => name.startsWith("node_modules/"))) return required;
+  const needsNode = verificationCommands.some(command => {
+    if (typeof command !== "string") return false;
+    const test = classifyTestCommand(command);
+    return !test.ambiguousChained && !test.subCwd && nodeTestTools.has(test.bin);
+  });
+  if (!needsNode || !inspect(root, "package.json")?.isFile()) return required;
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8").replace(/^\uFEFF/, ""));
+  const packages = { ...manifest.dependencies, ...manifest.devDependencies };
+  for (const name of Object.keys(manifest.optionalDependencies ?? {})) delete packages[name];
+  const names = Object.keys(packages);
+  if (!names.length) return required;
+  const missing = names.filter(name => {
+    if (!/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) || !name.split("/").every(safePart))
+      throw Error("Invalid dependency name in package.json");
+    return !inspect(origin, "node_modules/" + name + "/package.json")?.isFile();
+  });
+  if (missing.length) throw Error("Restore dependencies in the original checkout's node_modules before retrying: " +
+    missing.slice(0, 10).join(", "));
+  return required.includes("node_modules") ? required : [...required, "node_modules"];
+}
+
 // Copies exist only for one locked turn. No links into the original, no package manager
 // or repository setup scripts, no overwrite and no recursive deletion of worker files.
-export async function prepareInputs({ origin, target, inputs = [], required = [], mode = "all", sets = [], syncTrackedInputs = false, signal }) {
+export async function prepareInputs({ origin, target, inputs = [], required = [], mode = "all", sets = [],
+  syncTrackedInputs = false, verification = {}, signal }) {
   const started = Date.now();
   validateInputs(inputs);
-  validateInputs(required);
   const targetRoot = fs.realpathSync.native(target);
   const checkRoot = () => {
     if (fs.lstatSync(target).isSymbolicLink() || path.relative(targetRoot, fs.realpathSync.native(target)))
       throw Error("Redirected worktree input destination refused");
   };
   checkRoot();
+  const manifestRoot = syncTrackedInputs && required.includes("package.json") ? origin : target;
+  required = verificationInputs(manifestRoot, origin, required, verification);
+  validateInputs(required);
+  if (required.includes("node_modules") && !inputs.includes("node_modules") && !inspect(target, "node_modules"))
+    throw Error('Missing required worktree inputs: node_modules. Add "node_modules" to host worktreeInputs for ' +
+      origin + ' and reload the Hub, then retry. For scoped dependencies declare exact authorized requiredInputs.');
   const { records, overlays } = await trackedPlan(origin, target, required, syncTrackedInputs, signal);
   const applied = [];
   const files = [];
@@ -284,10 +320,15 @@ export async function assertTrackedInputs(origin, records = []) {
 }
 
 export async function previewEnvironment(origin, grant, args) {
-  const required = args.requiredInputs ?? [];
-  validateInputs(required);
-  const inputs = selectedInputs(grant, required);
+  let required = args.requiredInputs ?? [];
   const errors = [], warnings = [], stale = [], missing = [];
+  try {
+    required = verificationInputs(origin, origin, required, args);
+    validateInputs(required);
+  } catch (error) {
+    return { missing, stale, errors: [error.message], warnings };
+  }
+  const inputs = selectedInputs(grant, required);
   const base = await runGitBuffer(origin, ["rev-parse","--verify","HEAD"]);
   if (!base.ok) errors.push("Detached writers require a Git repository with a HEAD commit.");
   const tracked = base.ok ? await trackedFiles(origin, required) : new Set();
@@ -314,5 +355,5 @@ export async function previewEnvironment(origin, grant, args) {
   if (stale.length && !args.syncTrackedInputs) errors.push("Stale tracked inputs: " + stale.join(", ") + ". Review and opt in to syncTrackedInputs or commit first.");
   if (fs.existsSync(path.join(origin,"node_modules")) && !inputs.includes("node_modules"))
     warnings.push("node_modules is not copied in full. Declare exact dependencies.");
-  return { missing, stale, errors, warnings };
+  return { required, missing, stale, errors, warnings };
 }

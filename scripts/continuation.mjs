@@ -43,7 +43,16 @@ export function checkExecution(source, current) {
 
 export function recoveryAction(job) {
   if (job.scopeRecovery || ["input_integrity", "snapshot_changed", "scope"].includes(job.failureKind)) return "inspect";
-  if (job.failureKind === "environment") return "repair_environment";
-  if (job.delivery?.missing?.length || !job.strictVerification || job.verificationMode !== "targeted") return "continue";
-  return ["test_failed", "verification"].includes(job.failureKind) ? "verify_only" : "continue";
+  if (!job.delivery?.missing?.length && job.strictVerification && job.verificationMode === "targeted" &&
+      ["environment", "test_failed", "verification"].includes(job.failureKind)) return "verify_only";
+  return job.failureKind === "environment" ? "repair_environment" : "continue";
+}
+
+export function recoveryRequest(job) {
+  if (!job.continuationPolicy || !job.executionContract?.fields) return;
+  const action = recoveryAction(job);
+  if (action === "inspect") return;
+  const request = { continueJobId: job.jobId ?? job.id, inheritPolicy: true, waitMs: 0 };
+  if (action === "verify_only") request.verifyOnly = true;
+  return request;
 }

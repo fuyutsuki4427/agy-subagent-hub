@@ -6,7 +6,7 @@ import { evidenceSchema, evidenceExcerpt } from "./evidence.mjs";
 import { createIntent, inspectIntent, targetFacts } from "./integration-intent.mjs";
 import { stableDigest } from "./run-store.mjs";
 import { candidatePlan, verifyCandidate, assertCandidateCurrent, confirmTarget } from "./candidate-verification.mjs";
-import { executionContract, inheritExecution, checkExecution, recoveryAction } from "./continuation.mjs";
+import { executionContract, inheritExecution, checkExecution, recoveryAction, recoveryRequest } from "./continuation.mjs";
 import { loadPolicy, relaySpending, projectGrant, combineDataPolicy, enforceDataPolicy, executionAccess, reserveRelay, budgetStatus, maintain, deniesRelay, policyReport } from "./execution-policy.mjs";
 import { setTimeout as delayRetry } from "node:timers/promises";
 import { createNetworkBudget, delegateSeconds, graceSeconds, canRetryReview, networkReason } from "./network-recovery.mjs";
@@ -3415,13 +3415,13 @@ function createServer() {
           const grant = projectGrant(policy, requestedCwd);
           const authorized = grant?.worktreeInputs ?? [];
           try {
-            if (authorized.length || args.requiredInputs?.length) {
+            if (authorized.length || args.requiredInputs?.length || job.strictVerification) {
               const rel = path.relative(job.originRepoRoot, requestedCwd);
               const expected = path.resolve(job.worktreePath, rel);
               if (isOutsideRelativePath(rel) || path.relative(expected, fs.realpathSync.native(runCwd)))
                 throw Error("Input paths require a matching, non-redirected detached working directory");
             }
-            inputs = await prepareInputs({ origin: requestedCwd, target: runCwd, inputs: authorized, syncTrackedInputs: args.syncTrackedInputs,
+            inputs = await prepareInputs({ origin: requestedCwd, target: runCwd, inputs: authorized, verification: args, syncTrackedInputs: args.syncTrackedInputs,
               mode: grant?.worktreeInputMode, sets: grant?.worktreeInputSets, required: args.requiredInputs, signal: signalUntilDeadline(job.controller.signal, deadlineAt) });
           } catch (error) {
             job.failureKind = error.code === "INPUT_INTEGRITY" ? "input_integrity" : "environment";
@@ -3960,13 +3960,10 @@ function createServer() {
 
         if (job.failureKind) formattedResult.content[0].text += "\n[Failure: " + job.failureKind + "]";
         if (job.continuationPolicy && !res.aborted) {
-          const next = recoveryAction(job);
-          const resume = { continueJobId: job.id, inheritPolicy: true, waitMs: 0 };
-          if (next === "verify_only") resume.verifyOnly = true;
-          if (next !== "inspect" && job.executionContract?.fields)
-            formattedResult.content[0].text += "\n[Recovery " + next + "] " + JSON.stringify(resume);
+          const resume = recoveryRequest(job);
           if (job.failureKind === "environment") formattedResult.content[0].text +=
-            "\nFix host worktreeInputs first. Keep this tree. For strict targeted tests use verifyOnly:true with the original commands.";
+            "\nRepair missing dependencies and host worktreeInputs first. Keep the edits and review the diff before retrying.";
+          if (resume) formattedResult.content[0].text += "\n[Recovery " + recoveryAction(job) + "] " + JSON.stringify(resume);
           formattedResult.content[0].text += "\n[Retained worktree] Inspect before cleanup. To continue, use subagent_delegate with continueJobId=" + job.id +
             (job.scopeRecovery
               ? "\n[Scope recovery] Changes rolled back. Only if authorized, append exactly these files in order to original allowedPaths: " +
@@ -3992,6 +3989,8 @@ function createServer() {
             job.continuationScope = source.continuationScope;
             job.delivery = source.delivery;
             msg += " Retained unchanged edits. Retry with continueJobId=" + job.id;
+            const resume = recoveryRequest(job);
+            if (resume) msg += "\n[Recovery " + recoveryAction(job) + "] " + JSON.stringify(resume);
           } else if (createdFreshWorktree && checkpoint && !checkpoint.dirty && !checkpoint.hasIgnored && checkpoint.headCommit === job.worktreeBase) {
             const cleaned = await removeDetachedWorktree({ originRepoRoot: job.originRepoRoot,
               worktreePath: job.worktreePath, dataDir: config.dataDir, force: false }).catch(() => null);

@@ -440,7 +440,8 @@ if (process.argv.includes("--mock-app-server")) {
             },
           });
         }
-        if (textInput.includes("[NODE_INPUTS]")) {
+        if (textInput.includes("[NODE_INPUTS]") ||
+            (textInput.includes("Verification only.") && textInput.includes("node --test tests/*.test.ts"))) {
           const ready = ["node_modules/three/index.js", "private/dictionary.json"].every(file => fs.existsSync(path.join(t.cwd, file)));
           if (textInput.includes("[MUTATE_VERIFY]")) fs.appendFileSync(path.join(t.cwd, "app.txt"), "unexpected");
           send({ jsonrpc: "2.0", method: "item/completed", params: {
@@ -2769,11 +2770,16 @@ ${cargo}"`;
       const failed = await client.callTool("subagent_delegate", task);
       const message = failed.content[0].text;
       assert.match(message, /Failure: environment/);
+      const recovery = JSON.parse(message.match(/\[Recovery verify_only\] (.+)/)[1]);
+      assert.equal(recovery.verifyOnly, true);
       const continueJobId = message.match(/continueJobId=([\w-]+)/)[1];
       const work = message.match(/Worktree: ([^\]\n]+)/)[1];
       const check = await client.callTool("subagent_worktree_integrate", { jobId: continueJobId, mode: "check" });
       assert.equal(check.structuredContent.clean, true);
       assert.equal(check.structuredContent.canApply, false);
+      assert.equal(check.structuredContent.recovery.action, "verify_only");
+      assert.equal(check.structuredContent.recovery.preserveWorktree, true);
+      assert.deepEqual(check.structuredContent.recovery.request, recovery);
       assert.deepEqual(check.structuredContent.blockers.map(b => b.code), ["environment", "delivery", "verification", "writer_not_successful"]);
       const peer = createMcpClient({ ...mockEnv, SUBAGENT_POLICY_JSON: JSON.stringify({ projects: [{ cwd, worktreeInputs }] }) },
         ["--data-dir", tmpDataDir]);
@@ -2782,7 +2788,7 @@ ${cargo}"`;
         const retry = { ...task, prompt: "[NODE_INPUTS] retest", verifyOnly: true, continueJobId };
         const mismatch = await peer.callTool("subagent_delegate", { ...retry, verificationCommands: ["npm test"] });
         assert.equal(mismatch.isError, true);
-        const result = await peer.callTool("subagent_delegate", retry);
+        const result = await peer.callTool("subagent_delegate", { ...recovery, waitMs: 20000 });
         assert.equal(result.isError, false, result.content[0].text);
         assert.ok(result.content[0].text.includes(work));
         for (const name of worktreeInputs) assert.equal(fs.existsSync(path.join(work, name)), false);
@@ -2798,6 +2804,17 @@ ${cargo}"`;
           continueJobId: another.content[0].text.match(/continueJobId=([\w-]+)/)[1] });
         assert.match(changed.content[0].text, /Failure: snapshot_changed/);
         assert.doesNotMatch(changed.content[0].text, /continueJobId=/);
+        fs.writeFileSync(path.join(cwd, "package.json"), JSON.stringify({ dependencies: { three: "1" } }));
+        fs.writeFileSync(path.join(cwd, "node_modules/three/package.json"), "{}");
+        run("add", "package.json");
+        run("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Declare dependency");
+        const blocked = await client.callTool("subagent_delegate", task);
+        assert.match(blocked.content[0].text, /Environment preflight.*node_modules.*worktreeInputs/);
+        assert.doesNotMatch(blocked.content[0].text, /Actions:|Retained worktree/);
+        const authorized = await peer.callTool("subagent_delegate", { ...task, prompt: "[NODE_INPUTS] [EDIT_FILE]" });
+        assert.equal(authorized.isError, false, authorized.content[0].text);
+        const authorizedTree = authorized.content[0].text.match(/Worktree: ([^\]\n]+)/)[1];
+        assert.ok(!fs.existsSync(path.join(authorizedTree, "node_modules")));
       } finally { await peer.close(); }
     });
 

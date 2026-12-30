@@ -32,6 +32,42 @@ function fixture(t) {
   return { origin, target, inputs: ["private/dictionary.json", "node_modules"] };
 }
 
+test("Strict Node tests infer project dependencies in preview and temporary required-mode preparation", async t => {
+  const { origin, target } = fixture(t);
+  const verification = { strictVerification: true, verificationCommands: ["node --test tests/*.test.js"] };
+  const manifest = JSON.stringify({ dependencies: { three: "1" }, optionalDependencies: { optional: "1" } });
+  for (const dir of [origin, target]) fs.writeFileSync(path.join(dir, "package.json"), manifest);
+  const denied = await previewEnvironment(origin, {}, verification);
+  assert.deepEqual(denied.missing, ["node_modules"]);
+  await assert.rejects(prepareInputs({ origin, target, verification }), /node_modules.*worktreeInputs/);
+  const grant = { worktreeInputs: ["node_modules"], worktreeInputMode: "required" };
+  const preview = await previewEnvironment(origin, grant, verification);
+  assert.deepEqual(preview.errors, []);
+  assert.deepEqual(preview.required, ["node_modules"]);
+  const prepared = await prepareInputs({ origin, target, verification, mode: "required", inputs: grant.worktreeInputs });
+  assert.deepEqual(prepared.report.required, preview.required);
+  assert.ok(fs.existsSync(path.join(target, "node_modules/three/index.js")));
+  await prepared.cleanup();
+  assert.ok(!fs.existsSync(path.join(target, "node_modules")));
+  fs.unlinkSync(path.join(origin, "node_modules/three/package.json"));
+  await assert.rejects(prepareInputs({ origin, target, verification, inputs: grant.worktreeInputs }), /Restore dependencies.*three/);
+});
+
+test("Node inference respects narrow inputs, non-Node tests and optional verification", async t => {
+  const { origin } = fixture(t);
+  fs.writeFileSync(path.join(origin, "package.json"), JSON.stringify({ devDependencies: { three: "1" } }));
+  const args = { strictVerification: true, verificationCommands: ["npm.cmd test"] };
+  assert.deepEqual((await previewEnvironment(origin, {}, args)).missing, ["node_modules"]);
+  for (const overrides of [{ strictVerification: false }, { verificationCommands: ["go test ./..."] },
+    { verificationCommands: ["echo npm test"] }, { verificationCommands: ["node --test && npm test"] }]) {
+    assert.deepEqual((await previewEnvironment(origin, {}, { ...args, ...overrides })).required, []);
+  }
+  const requiredInputs = ["node_modules/three/index.js"];
+  const narrow = await previewEnvironment(origin, { worktreeInputs: requiredInputs }, { ...args, requiredInputs });
+  assert.deepEqual(narrow.required, requiredInputs);
+  assert.deepEqual(narrow.errors, []);
+});
+
 test("Only explicit project input paths, without aliases, traversal or overlap", () => {
   for (const inputs of [["../private"], [".git/config"], ["C:/temp"], ["private\\key"], ["*"], ["."],
     ["aux.txt"], ["folder./file"], ["node_modules", "NODE_MODULES/p"], ["/tmp"], ["sub:file"], Array(25).fill("f")]) {

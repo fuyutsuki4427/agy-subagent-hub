@@ -1,4 +1,4 @@
-# AGY Subagent Hub (`subagent-hub` v4.17.3)
+# AGY Subagent Hub (`subagent-hub` v4.17.4)
 
 <p align="center">
   <img src="assets/logo.svg" alt="AGY Subagent Hub Logo" width="96" height="96" />
@@ -7,6 +7,14 @@
 **Subagent Hub** 是 Antigravity 的子代理调度插件。Gemini 负责需求沟通、详细实施方案、前端开发与测试和最终验收，Hub 负责调度 Codex 与本地 Strata、传递任务结果、隔离 Git 工作树，并在调度台展示进度。
 
 [安装与配置](#安装与配置--installation) · [第一次使用](#第一次使用) · [多任务示例](#有代码依赖的批次) · [等待与续读](#等待认领与续读) · [运行测试](#运行测试--running-tests) · [操作手册](skills/subagent-hub/references/cli-and-ops.md)
+
+## 4.17.4 隔离工作树的 Node.js 测试预检
+
+隔离写任务开启 `strictVerification:true` 并指定 `targeted` 测试时，Hub 会识别当前目录的 `node --test`、`npm test`、Jest、Vitest 等命令。若 `package.json` 声明了非可选的直接依赖或开发依赖，Hub 会检查原目录中的依赖清单，并将 `node_modules` 加入本轮必需输入。用 `preflightOnly:true` 可预览 `required` 和缺失项。
+
+项目已授权 `worktreeInputs:["node_modules"]` 时，按需模式也会准备临时副本。缺少授权或依赖时，任务在调用模型前停止。只需部分文件的测试可显式声明 `requiredInputs` 中的 `node_modules/...` 路径，按原有精确授权准备。子目录测试请在对应项目目录派发。
+
+遇到环境失败，先修复依赖并检查保留的改动。严格定向测试且交付检查没有缺项时，可从失败回执或 `subagent_worktree_integrate(mode:"check")` 的 `recovery.request` 取得 `verifyOnly:true` 复验参数。复验复用原工作树和测试命令，改动漂移会阻止验收。
 
 ## 4.17.3 Windows 沙箱启动与任务状态
 
@@ -116,7 +124,7 @@ Gemini 根据任务边界、风险、已有证据、交接成本和预算决定�
 
 ### 让隔离工作树具备测试条件
 
-项目如果依赖 Git 忽略的本地文件，在单次委派或批次的写步骤中声明 `requiredInputs`。路径相对该任务的 `cwd`。使用 `worktree:true` 和 `worktreePolicy:"required"`。Hub 在启动模型前检查这些路径，缺失时报告 `[Environment preflight]`。只在原目录存在 `node_modules` 时，未声明为必需的依赖会产生提示，不会阻止无依赖的任务。
+项目如果依赖 Git 忽略的本地文件，在单次委派或批次的写步骤中声明 `requiredInputs`。路径相对该任务的 `cwd`。使用 `worktree:true` 和 `worktreePolicy:"required"`。Hub 在启动模型前检查这些路径，缺失时报告 `[Environment preflight]`。未触发 Node.js 依赖推断且未声明必需输入时，仅在原目录存在的 `node_modules` 会产生提示。
 
 ~~~json
 {

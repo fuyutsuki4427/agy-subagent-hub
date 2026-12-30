@@ -1,4 +1,5 @@
 import { normalizeCwdKey } from "./local-path-guard.mjs";
+import { recoveryRequest } from "./continuation.mjs";
 
 export function orderWriters(records) {
   return records.sort((a, b) => {
@@ -43,8 +44,13 @@ export function integrationRecovery(writer, blockers, result, eligible) {
     return { ...preserve, action:"review_objection", snapshot:result.snapshot,
       hint:"Review counterexample, full diff and deliverables. Use verify with controllerDecision only if resolved." };
   if (stable && writer.continuationPolicy && !writer.scopeRecovery &&
-      [...codes].every(code => ["writer_not_successful","delivery","verification","environment"].includes(code)))
+      [...codes].every(code => ["writer_not_successful","delivery","verification","environment"].includes(code))) {
+    const request = recoveryRequest(writer);
+    if (request?.verifyOnly)
+      return { ...preserve, action: "verify_only", continueJobId: writer.jobId, request,
+        hint: "Check retained edits and repair missing inputs first. Run subagent_delegate with request to retest unchanged edits." };
     return { ...preserve, action:"continue", continueJobId:writer.jobId,
       hint:"Repair missing inputs or delivery, then continue the retained writer with the original policy." };
+  }
   return { ...preserve, action:"inspect", hint:"Resolve blockers and recheck. Do not apply a manual patch or force cleanup." };
 }

@@ -745,7 +745,7 @@ export function classifyTestCommand(rawCmd) {
   }
   const normalizedCmd = unwrapped.replace(/\s+/g, " ").trim().toLowerCase();
   const normalizedKey = subCwd ? `${subCwd.replace(/\\/g, "/").toLowerCase()}::${normalizedCmd}` : normalizedCmd;
-  return { isTest: true, ambiguousChained: chained, key: normalizedKey, subCwd, testCommand: JSON.stringify([subCwd, unwrapped]) };
+  return { isTest: true, bin, ambiguousChained: chained, key: normalizedKey, subCwd, testCommand: JSON.stringify([subCwd, unwrapped]) };
 }
 
 export function isCargoBuild(command) {

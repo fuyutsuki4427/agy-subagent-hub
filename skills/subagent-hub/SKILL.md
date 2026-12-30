@@ -3,7 +3,9 @@ name: subagent-hub
 description: On /subagent-hub engineering requests, Gemini proactively dispatches GPT for discovery, implementation, tests or independent review as useful. Gemini plans, implements the frontend and independently verifies results.
 ---
 
-# Subagent Hub 4.17.3
+# Subagent Hub 4.17.4
+
+Preview detached strict targeted Node tests with `preflightOnly:true`. Check inferred `required` and project grants. Repair dependencies first on environment failure. Inspect retained changes and use the returned `verifyOnly` request for complete edits before considering a rewrite.
 
 Before a detached implementation depending on local edits or private inputs, preview the intended delegate with preflightOnly:true. Inspect errors, warnings and expanded verificationCommands. Use syncTrackedInputs:true only for explicitly reviewed tracked read-only requiredInputs. Never remove required checks to silence an error. Untracked private data needs a host grant. Remove preflightOnly to dispatch.
 
